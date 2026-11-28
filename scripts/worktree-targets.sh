@@ -1,16 +1,18 @@
 #!/bin/sh
 # Inspect per-worktree Cargo targets, explicitly prune confirmed orphans, and
-# sweep stale build output out of live targets.
+# sweep stale build output out of live targets. With --idle-days, a live
+# target that no build touched for that many days is emptied whole.
 set -eu
 
 usage() {
-    echo "Usage: $0 target-root [--prune | --sweep [--days N] [--delete]]" >&2
+    echo "Usage: $0 target-root [--prune | --sweep [--days N] [--idle-days N] [--delete]]" >&2
     exit 2
 }
 
 [ "$#" -ge 1 ] || usage
 mode=list
 days=14
+idle_days=""
 delete=0
 root_arg=$1
 shift
@@ -23,23 +25,37 @@ while [ "$#" -gt 0 ]; do
             days=$2
             shift
             ;;
+        --idle-days)
+            [ "$#" -ge 2 ] || usage
+            idle_days=$2
+            shift
+            ;;
         --delete) delete=1 ;;
         *) usage ;;
     esac
     shift
 done
-if [ "$mode" != sweep ] && { [ "$delete" = 1 ] || [ "$days" != 14 ]; }; then
+if [ "$mode" != sweep ] && { [ "$delete" = 1 ] || [ "$days" != 14 ] || [ -n "$idle_days" ]; }; then
     usage
 fi
-case $days in
-    '' | *[!0-9]* | 0)
-        echo "Days must be a whole number above 0: $days" >&2
-        exit 2
-        ;;
-esac
+for count in "$days" ${idle_days:+"$idle_days"}; do
+    case $count in
+        '' | *[!0-9]* | 0)
+            echo "Days must be a whole number above 0: $count" >&2
+            exit 2
+            ;;
+    esac
+done
 set -- "$root_arg"
 if [ ! -d "$1" ]; then
     echo "Target root does not exist: $1" >&2
+    exit 1
+fi
+# A folder that exists but cannot be listed would look empty, and the run
+# would end with nothing done and no error. On macOS this is what a job
+# started by launchd meets when it has no access to an external drive.
+if ! find "$1" -mindepth 1 -maxdepth 1 -print >/dev/null; then
+    echo "Cannot read the target root: $1" >&2
     exit 1
 fi
 scripts_dir=$(cd "$(dirname "$0")" && pwd -P)
@@ -125,10 +141,46 @@ cargo_locks() {
         -print
 }
 
+# True when no file in the target changed in
+# the last $idle_days days, so no build used it in that time. It reads the
+# age of files only: the sweep's own removals change folder times. A
+# target that holds only its marker has nothing to clean.
+idle() {
+    [ -n "$idle_days" ] &&
+        [ -n "$(find "$1" -mindepth 1 -maxdepth 1 ! -name .loomdsp-worktree-target -print | head -n 1)" ] &&
+        [ -z "$(find "$1" -type f -mtime "-$idle_days" -print 2>/dev/null | head -n 1)" ]
+}
+
+# Empty one idle live target under Cargo's locks, as `cargo clean` would,
+# but keep its ownership marker, so it stays this repository's and the
+# worktree builds into it again with no setup. The worktree itself is
+# never touched.
+clean_idle() {
+    entry=$1
+    status=0
+    if [ "$delete" = 1 ]; then
+        with_cargo_locks "$(cargo_locks "$entry")" \
+            find "$entry" -mindepth 1 -maxdepth 1 ! -name .loomdsp-worktree-target \
+            -exec rm -rf {} + || status=$?
+        verb=cleaned
+    else
+        with_cargo_locks "$(cargo_locks "$entry")" true || status=$?
+        verb='would clean'
+    fi
+    case $status in
+        0) printf '%s\t%s\t%s\n' "$verb" "$size" "$entry" ;;
+        75) printf 'busy\t%s\n' "$entry" ;;
+        *)
+            printf 'clean failed\t%s\n' "$entry"
+            return 1
+            ;;
+    esac
+}
+
 # Sweep one live target under Cargo's locks. A sweep never removes the
-# target itself, only stale folders inside it, and only those nothing
-# changed in for $days days, so a build that starts later loses nothing it
-# made recently.
+# target itself, only stale folders and unused object files inside it, and
+# only folders nothing changed in for $days days, so a build that starts
+# later loses nothing it made recently. An idle target is cleaned instead.
 sweep() {
     entry=$1
     if [ "$delete" = 1 ]; then
@@ -138,6 +190,10 @@ sweep() {
     fi
     # Recheck just before reading or removing anything, as prune does.
     owned_target "$entry" && is_live "$worktree" "$entry" || return 0
+    if idle "$entry"; then
+        clean_idle "$entry"
+        return
+    fi
     status=0
     if [ "$sweep_mode" = delete ]; then
         with_cargo_locks "$(cargo_locks "$entry")" \
@@ -161,12 +217,32 @@ sweep() {
     esac
 }
 
+# A target an earlier prune renamed and did not finish removing: a plain
+# folder named .deleting- and a target's 16-digit key. Only a prune makes
+# these, after its checks passed, so the next prune removes the rest.
+unfinished() {
+    name=${1##*/}
+    key=${name#.deleting-}
+    [ "$name" != "$key" ] && [ "${#key}" -eq 16 ] && [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    case $key in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+}
+
 # One failed sweep does not stop the others; the exit status reports it.
 find "$target_root" -mindepth 1 -maxdepth 1 -print | {
     failed=0
     while IFS= read -r entry; do
         size=$(du -sh "$entry" 2>/dev/null | awk '{ print $1 }')
-        if owned_target "$entry"; then
+        if unfinished "$entry"; then
+            printf 'unfinished\t%s\t%s\n' "$size" "$entry"
+            if [ "$mode" = prune ]; then
+                rm -rf "$entry"
+                printf 'finished\t%s\n' "$entry"
+            elif [ "$mode" = list ]; then
+                printf 'would finish\t%s\n' "$entry"
+            fi
+        elif owned_target "$entry"; then
             if is_live "$worktree" "$entry"; then
                 printf 'active\t%s\t%s\t%s\n' "$size" "$entry" "$worktree"
                 if [ "$mode" = sweep ]; then
@@ -178,7 +254,16 @@ find "$target_root" -mindepth 1 -maxdepth 1 -print | {
                     # Recheck immediately before deletion. Never follow a target
                     # directory symlink or remove a target still in use.
                     if owned_target "$entry" && ! is_live "$worktree" "$entry"; then
-                        rm -rf "$entry"
+                        # Rename first, so a prune cut off halfway leaves a
+                        # folder that says what it is, and the next prune
+                        # finishes it, instead of an unmarked half that
+                        # shows as unknown.
+                        doomed="$target_root/.deleting-${entry##*/}"
+                        if [ -d "$doomed" ] && [ ! -L "$doomed" ]; then
+                            rm -rf "$doomed"
+                        fi
+                        mv "$entry" "$doomed"
+                        rm -rf "$doomed"
                         printf 'pruned\t%s\n' "$entry"
                     fi
                 elif [ "$mode" = list ]; then

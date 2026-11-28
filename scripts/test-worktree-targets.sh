@@ -46,6 +46,19 @@ for uname in MINGW64_NT-10.0 MSYS_NT-10.0 CYGWIN_NT-10.0; do
     fi
 done
 rm -r "$worktree/scripts"
+# Only macOS packs debug info, since there the default leaves object files
+# behind on every rebuild; on Linux the setting would change the build.
+LOOM_UNAME=Darwin "$scripts_dir/setup-worktree-target.sh" "$targets" "$worktree" >/dev/null
+grep -Fxq '[profile.dev]' "$config"
+grep -Fxq 'split-debuginfo = "packed"' "$config"
+grep -Fxq 'debug = "line-tables-only"' "$config"
+for uname in Linux MINGW64_NT-10.0; do
+    LOOM_UNAME=$uname "$scripts_dir/setup-worktree-target.sh" "$targets" "$worktree" >/dev/null
+    if grep -q 'split-debuginfo' "$config"; then
+        echo "setup packed debug info on $uname" >&2
+        exit 1
+    fi
+done
 
 # A symlink to the same managed directory must still be rejected by setup.
 mv "$target" "$scratch/real target"
@@ -98,12 +111,43 @@ grep -Fq "orphan	" "$scratch/dry-run.txt"
 grep -Fq "would prune	$target" "$scratch/dry-run.txt"
 [ -d "$target" ]
 
+# A prune cut off partway left a renamed half; the dry run names it, and
+# the next prune finishes it. A look-alike that is a symlink or has no
+# hex key is not touched.
+half="$targets/.deleting-0123456789abcdef"
+mkdir -p "$half/debug"
+printf 'half\n' > "$half/debug/left"
+mkdir "$targets/.deleting-not-a-key"
+ln -s "$scratch/unrelated" "$targets/.deleting-fedcba9876543210"
+"$scripts_dir/worktree-targets.sh" "$targets" > "$scratch/dry-run.txt"
+grep -Fq "would finish	$half" "$scratch/dry-run.txt"
+[ -d "$half" ]
 "$scripts_dir/worktree-targets.sh" "$targets" --prune > "$scratch/prune.txt"
 grep -Fq "pruned	$target" "$scratch/prune.txt"
+grep -Fq "finished	$half" "$scratch/prune.txt"
 [ ! -e "$target" ]
+[ ! -e "$half" ]
+[ ! -e "$targets/.deleting-$key" ]
+[ -d "$targets/.deleting-not-a-key" ]
+[ -L "$targets/.deleting-fedcba9876543210" ]
 [ -f "$targets/unmarked legacy/build" ]
 [ -f "$scratch/unrelated/build" ]
 [ -f "$targets/$foreign_key/.loomdsp-worktree-target" ]
 [ -L "$targets/symlink target" ]
+
+# A target root that exists but cannot be read is an error, not an empty
+# root, so a job without access to the drive does not end as a success.
+# Root reads any folder, so the check means nothing there.
+if [ "$(id -u)" != 0 ]; then
+    mkdir "$scratch/unreadable root"
+    chmod 000 "$scratch/unreadable root"
+    if "$scripts_dir/worktree-targets.sh" "$scratch/unreadable root" > "$scratch/unreadable.txt" 2>&1; then
+        chmod 700 "$scratch/unreadable root"
+        echo 'an unreadable target root passed' >&2
+        exit 1
+    fi
+    chmod 700 "$scratch/unreadable root"
+    grep -Fq 'Cannot read the target root' "$scratch/unreadable.txt"
+fi
 
 printf 'worktree target tests passed\n'
