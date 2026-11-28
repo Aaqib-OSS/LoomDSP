@@ -24,14 +24,15 @@
 //! - It runs background work on threads, captures frames offscreen, and
 //!   ends the loop when the app quits.
 //!
-//! Plan step 2.2 (`docs/dev/leaving-iced-plan.md`) says what each part is
-//! for. The shell is a driver, so it reads the clock and passes the moment
+//! The ui-layer spec (`docs/design/ui-layer.md`, section 2) says what each
+//! part is for. The shell is a driver, so it reads the clock and passes the moment
 //! in; the runtime never does.
 
 mod access;
 mod events;
 mod gpu;
 mod pacing;
+mod steps;
 
 pub use gpu::GpuError;
 pub use pacing::Redraw;
@@ -41,22 +42,22 @@ use crate::draw::Panels;
 use crate::driver::Driver;
 use crate::effect::{Choice, ClipboardText, FileRequest, Image, Job, NoGpu, Question, Reply};
 use crate::event::{AccessEvent, DriverEvent, WindowState};
-use crate::routing::Target;
 use crate::runtime::{Next, Runtime};
 use crate::waker::Waker;
 use events::Held;
 use gpu::Gpu;
 use loom_ui_core::{Cursor, Size};
-use pacing::{Drawn, FrameKind, Pacing, Wait};
+use pacing::{Drawn, FrameKind, Pacing};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+use steps::{Steps, with_parts};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{StartCause, WindowEvent as WinitEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -83,14 +84,12 @@ pub struct Frame<'a> {
     pub capture: bool,
 }
 
-/// What the layers lend each call: the app to read, the routing target to
-/// use, a waker to post messages with, and the window as the runtime
-/// knows it. A message posted here runs on a turn of its own.
-pub struct Parts<'a, A: App, T> {
+/// What the layers lend each call: the app to read, a waker to post
+/// messages with, and the window as the runtime knows it. A message posted
+/// here runs on a turn of its own.
+pub struct Parts<'a, A: App> {
     /// The app, to read.
     pub app: &'a A,
-    /// The routing target.
-    pub target: &'a mut T,
     /// Posts messages for the next turn.
     pub waker: &'a Waker<A::Message>,
     /// The window as the runtime knows it.
@@ -100,36 +99,19 @@ pub struct Parts<'a, A: App, T> {
     pub panels: Panels<'a, A>,
 }
 
-pub use crate::event::Ime;
-
-/// The pointer, as the layers want it shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pointer {
-    /// Shown, with this shape.
-    Icon(Cursor),
-    /// Hidden, as while typing in some fields.
-    Hidden,
-}
+use crate::event::Ime;
 
 /// What the layers ask of the window. `None` keeps what it was.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Report {
-    /// The pointer.
-    pub cursor: Option<Pointer>,
-    /// The input method.
-    pub ime: Option<Ime>,
     /// When they want a frame.
     pub redraw: Redraw,
-    /// The layers hold a message that must run in a turn of its own, after
-    /// the messages already queued. The shell runs those, then asks
-    /// [`Layers::alone`] for it.
-    pub alone: bool,
     /// Input the layers hold for the runtime, in order: a control
     /// channel's scripted keys and pointer steps. The shell gives each one
     /// to the runtime as [`DriverEvent::Input`], one turn each, as it gives
     /// a real event, so a scripted event goes where a real one would: the
     /// runtime's Tab, its panel keys and fields, a custom element, then the
-    /// target (ui-layer.md, section 6, rule 6; section 10, rule 6).
+    /// app's shortcuts (ui-layer.md, section 6, rule 6; section 10, rule 6).
     pub input: Vec<ScriptedInput>,
 }
 
@@ -163,100 +145,8 @@ impl From<loom_ui_core::Event> for ScriptedInput {
     }
 }
 
-/// What the shell remembers of the input method between reports: what
-/// the layers last asked for, since they report only a change, and what
-/// the window was last set to.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct ImeMemory {
-    /// The layers' last report, or `None` if they never sent one.
-    layers: Option<Ime>,
-    /// What the window was last set to.
-    applied: Option<Ime>,
-    /// The runtime's own field had the input method at the last report.
-    ours: bool,
-}
-
-/// The input method to set on the window now, or `None` when it is set
-/// already (ui-layer.md, section 8, rule 4). The runtime's own field comes
-/// first: while `runtime` is `Some` it wins over the layers. Otherwise the
-/// layers' last report holds, and with none, the input method is off, so
-/// the window never keeps a field's area after the field lets go.
-/// `reported` is what the layers reported this time, if anything.
-///
-/// When the runtime's field takes the input method over, the layers' last
-/// report is forgotten as Off: taking the focus released the layers' own
-/// field (section 6, rule 1), and they may never report that, since they
-/// report only a change. So the shell never brings back an area for a
-/// field that no longer has focus.
-fn ime_to_apply(memory: &mut ImeMemory, runtime: Option<Ime>, reported: Option<Ime>) -> Option<Ime> {
-    if reported.is_some() {
-        memory.layers = reported;
-    }
-    let ours = runtime.is_some();
-    if ours && !memory.ours {
-        memory.layers = Some(Ime::Off);
-    }
-    memory.ours = ours;
-    let want = runtime.or(memory.layers).unwrap_or(Ime::Off);
-    if memory.applied == Some(want) {
-        return None;
-    }
-    memory.applied = Some(want);
-    Some(want)
-}
-
-/// What the shell remembers of the pointer's shape between reports: the
-/// layers' last report, since they report only a change, and what the
-/// window was last set to.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct CursorMemory {
-    /// The layers' last report, or `None` if they never sent one.
-    layers: Option<Pointer>,
-    /// What the window was last set to.
-    applied: Option<Pointer>,
-}
-
-/// The pointer to show now, or `None` when it shows already. The runtime's
-/// shape comes first: while `runtime` is `Some` it wins over the layers,
-/// so a custom element's drag keeps its shape over a toolkit's part.
-/// Otherwise the layers' last report holds, and with none, the plain
-/// arrow, so a shape a custom element asked for never outlasts it.
-/// `reported` is what the layers reported this time, if anything.
-fn cursor_to_apply(memory: &mut CursorMemory, runtime: Option<Cursor>, reported: Option<Pointer>) -> Option<Pointer> {
-    if reported.is_some() {
-        memory.layers = reported;
-    }
-    let want = runtime
-        .map(Pointer::Icon)
-        .or(memory.layers)
-        .unwrap_or(Pointer::Icon(Cursor::Default));
-    if memory.applied == Some(want) {
-        return None;
-    }
-    memory.applied = Some(want);
-    Some(want)
-}
-
-/// What the window needs to do to show `pointer`, when it was `hidden`
-/// before: the cursor to set, and whether to show or hide the pointer.
-/// A hidden pointer is shown again only when it leaves `Hidden`, since
-/// setting a cursor does not show it.
-fn pointer_calls(hidden: &mut bool, pointer: Pointer) -> (Option<CursorIcon>, Option<bool>) {
-    match pointer {
-        Pointer::Icon(cursor) => {
-            let show = std::mem::replace(hidden, false).then_some(true);
-            (Some(icon(cursor)), show)
-        }
-        Pointer::Hidden if *hidden => (None, None),
-        Pointer::Hidden => {
-            *hidden = true;
-            (None, Some(false))
-        }
-    }
-}
-
 /// What winit calls `cursor`. This is the only place our shapes meet
-/// winit's, so no winit type is in what the layers report.
+/// winit's.
 fn icon(cursor: Cursor) -> CursorIcon {
     match cursor {
         Cursor::Default => CursorIcon::Default,
@@ -288,14 +178,14 @@ pub struct Opened<'a> {
 }
 
 /// What draws the window: everything the app shows, in order.
-pub trait Layers<A: App, T> {
+pub trait Layers<A: App> {
     /// The window and its GPU are ready. Called once, before the first
     /// turn, the first frame, and the window is shown.
-    fn open(&mut self, _parts: Parts<'_, A, T>, _opened: &Opened<'_>) {}
+    fn open(&mut self, _parts: Parts<'_, A>, _opened: &Opened<'_>) {}
 
     /// A window event, as winit gave it. Called before the shell turns it
     /// into the runtime's events, so the app's side can keep its own copy.
-    fn window_event(&mut self, _parts: Parts<'_, A, T>, _event: &WinitEvent) {}
+    fn window_event(&mut self, _parts: Parts<'_, A>, _event: &WinitEvent) {}
 
     /// A real pointer event, with where the pointer is, before the runtime
     /// routes it: the layers may let it through, hold it back, or route
@@ -306,7 +196,7 @@ pub trait Layers<A: App, T> {
     /// passes.
     fn pointer_gate(
         &mut self,
-        _parts: Parts<'_, A, T>,
+        _parts: Parts<'_, A>,
         _event: &loom_ui_core::Event,
         _pointer: Option<loom_ui_core::Point>,
     ) -> Gate {
@@ -315,19 +205,13 @@ pub trait Layers<A: App, T> {
 
     /// Draws a whole frame into `frame.view`, the clear included. Called
     /// for the window and for a capture, so it never assumes the screen.
-    fn draw(&mut self, parts: Parts<'_, A, T>, frame: &Frame<'_>);
+    fn draw(&mut self, parts: Parts<'_, A>, frame: &Frame<'_>);
 
     /// What the layers want of the window now. Asked after each turn and
     /// each frame, with the parts, so the layers can post what the window's
     /// events gave them since.
-    fn report(&mut self, _parts: Parts<'_, A, T>) -> Report {
+    fn report(&mut self, _parts: Parts<'_, A>) -> Report {
         Report::default()
-    }
-
-    /// The message the last [`Report::alone`] promised, once the messages
-    /// queued before it have run. The layers may change the target first.
-    fn alone(&mut self, _parts: Parts<'_, A, T>) -> Option<A::Message> {
-        None
     }
 }
 
@@ -391,22 +275,20 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Runs `app` in a window until it quits, with `target` routing its
-/// elements, `layers` drawing, and `services` for the clipboard and
+/// Runs `app` in a window until it quits, with `layers` drawing, and `services` for the clipboard and
 /// dialogs. Call it from the main thread, as the window systems require.
-pub fn run<A, T, L, S>(app: A, target: T, layers: L, services: S, options: Options<A::Message>) -> Result<(), Error>
+pub fn run<A, L, S>(app: A, layers: L, services: S, options: Options<A::Message>) -> Result<(), Error>
 where
     A: App,
     A::Message: Send + 'static,
-    T: Target<A::Message>,
-    L: Layers<A, T>,
+    L: Layers<A>,
     S: Services<A::Message>,
 {
     let event_loop = EventLoop::<ShellEvent>::with_user_event()
         .build()
         .map_err(|error| Error::EventLoop(error.to_string()))?;
     let mut handler = Handler {
-        start: Some((app, target)),
+        start: Some(app),
         layers,
         driver: ShellDriver {
             services,
@@ -420,12 +302,9 @@ where
         options,
         live: None,
         held: Held::default(),
-        hidden: false,
-        cursor: CursorMemory::default(),
-        ime: ImeMemory::default(),
         shown: false,
         pacing: Pacing::default(),
-        scripted: std::collections::VecDeque::new(),
+        steps: Steps::default(),
         error: None,
     };
     event_loop
@@ -456,19 +335,19 @@ impl From<accesskit_winit::Event> for ShellEvent {
 }
 
 /// The window and what lives with it, once the event loop resumes.
-struct Live<A: App, T> {
+struct Live<A: App> {
     /// The window.
     window: Arc<Window>,
     /// Its GPU.
     gpu: Gpu,
-    /// The runtime, holding the app and the target.
-    runtime: Runtime<A, T>,
+    /// The runtime, holding the app.
+    runtime: Runtime<A>,
 }
 
 /// The shell's event loop handler.
-struct Handler<A: App, T, L, S> {
-    /// The app and target, until the window exists.
-    start: Option<(A, T)>,
+struct Handler<A: App, L, S> {
+    /// The app, until the window exists.
+    start: Option<A>,
     /// What draws.
     layers: L,
     /// What carries out the runtime's effects.
@@ -478,47 +357,33 @@ struct Handler<A: App, T, L, S> {
     /// How the window starts.
     options: Options<A::Message>,
     /// The window, once made.
-    live: Option<Live<A, T>>,
+    live: Option<Live<A>>,
     /// The pointer and modifiers, between events.
     held: Held,
-    /// The pointer is hidden.
-    hidden: bool,
-    /// The pointer's shape, between reports.
-    cursor: CursorMemory,
-    /// The input method, between reports.
-    ime: ImeMemory,
+    /// What the window was last set to, and the layers' input still to run.
+    steps: Steps,
     /// A frame has been shown in the window, so a capture has one to show.
     shown: bool,
     /// The redraw rule.
     pacing: Pacing,
-    /// Input the layers reported for the runtime, not yet given to it.
-    scripted: std::collections::VecDeque<ScriptedInput>,
     /// What stopped the loop, if anything failed.
     error: Option<Error>,
 }
 
-impl<A, T, L, S> Handler<A, T, L, S>
+impl<A, L, S> Handler<A, L, S>
 where
     A: App,
     A::Message: Send + 'static,
-    T: Target<A::Message>,
-    L: Layers<A, T>,
+    L: Layers<A>,
     S: Services<A::Message>,
 {
     /// Makes the window hidden, its GPU, and the runtime; draws the first
     /// frame; then shows the window.
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Error> {
-        let Some((app, target)) = self.start.take() else {
+        let Some(app) = self.start.take() else {
             return Ok(());
         };
-        let spec = app.window();
-        let mut attributes = Window::default_attributes()
-            .with_title(spec.title.clone())
-            .with_inner_size(LogicalSize::new(self.options.size.width, self.options.size.height))
-            .with_visible(false);
-        if let Some(min) = spec.min_size {
-            attributes = attributes.with_min_inner_size(LogicalSize::new(min.width, min.height));
-        }
+        let attributes = steps::attributes(&app.window(), self.options.size);
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -540,7 +405,7 @@ where
             }
         });
         self.driver.window = Some(window.clone());
-        let runtime = Runtime::new(app, target, state, wake);
+        let runtime = Runtime::new(app, state, wake);
         // The screen reader's adapter, while the window is still hidden, as
         // AccessKit requires (section 7, rule 11). A screen reader that
         // starts gets the last whole tree at once; its actions and its
@@ -559,9 +424,6 @@ where
             runtime,
         });
         {
-            let waker = live.runtime.waker();
-            let state = live.runtime.window();
-            let (app, target, panels) = live.runtime.parts();
             let opened = Opened {
                 window: &live.window,
                 adapter: &live.gpu.adapter,
@@ -569,16 +431,7 @@ where
                 queue: &live.gpu.device.queue,
                 format: live.gpu.device.format,
             };
-            self.layers.open(
-                Parts {
-                    app,
-                    target,
-                    waker: &waker,
-                    window: state,
-                    panels,
-                },
-                &opened,
-            );
+            with_parts(&mut live.runtime, |parts| self.layers.open(parts, &opened));
             let waker = live.runtime.waker();
             for message in std::mem::take(&mut self.options.first) {
                 waker.send(message);
@@ -599,7 +452,7 @@ where
 
     /// Runs one turn with `first`, and the turns its waiting messages need,
     /// and asks for the frame they want.
-    fn run(&mut self, first: impl FnOnce(&mut Runtime<A, T>, &mut ShellDriver<A::Message, S>) -> Next) {
+    fn run(&mut self, first: impl FnOnce(&mut Runtime<A>, &mut ShellDriver<A::Message, S>) -> Next) {
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -614,59 +467,39 @@ where
         let Some(live) = self.live.as_mut() else {
             return Gate::Pass;
         };
-        let waker = live.runtime.waker();
-        let window = live.runtime.window();
-        let (app, target, panels) = live.runtime.parts();
-        self.layers.pointer_gate(
-            Parts {
-                app,
-                target,
-                waker: &waker,
-                window,
-                panels,
-            },
-            event,
-            pointer,
-        )
+        steps::gate(&mut live.runtime, &mut self.layers, event, pointer)
     }
 
     /// Captures what was asked, applies the layers' report, and ends the
-    /// loop once the app has quit. While the layers hold a message to run
-    /// alone, runs it and asks them again, in a loop, so the stack stays
-    /// flat however many come.
+    /// loop once the app has quit.
     fn after(&mut self, event_loop: &ActiveEventLoop) {
         loop {
-            while self.report(event_loop) {
-                self.alone();
-            }
+            self.report(event_loop);
             // Then the layers' input, one turn each, as the window's own
             // would come, with what each turn reports applied after it.
             let quit = self.driver.exit || self.live.as_ref().is_none_or(|live| live.runtime.exited());
-            let Some(ScriptedInput { event, at }) = self.scripted.pop_front().filter(|_| !quit) else {
+            let Some(event) = self.steps.next_scripted(quit, self.held.pointer) else {
                 break;
             };
-            let pointer = at.or(self.held.pointer);
-            self.run(|runtime, driver| runtime.handle(DriverEvent::Input { event, pointer }, Instant::now(), driver));
+            self.run(|runtime, driver| runtime.handle(event, Instant::now(), driver));
         }
     }
 
     /// One pass of [`after`](Self::after): the captures, then the layers'
-    /// report applied. True when the layers hold a message to run alone
-    /// and the app has not quit.
-    fn report(&mut self, event_loop: &ActiveEventLoop) -> bool {
+    /// report applied.
+    fn report(&mut self, event_loop: &ActiveEventLoop) {
         let Some(live) = self.live.as_mut() else {
-            return false;
+            return;
         };
         for reply in due_captures(self.shown, &mut self.driver.captures) {
             let waker = live.runtime.waker();
             let window = live.runtime.window();
-            let (app, target, panels) = live.runtime.parts();
+            let (app, panels) = live.runtime.parts();
             let layers = &mut self.layers;
             let image = gpu::capture(&live.gpu.device, live.window.inner_size(), window.scale, |frame| {
                 layers.draw(
                     Parts {
                         app,
-                        target,
                         waker: &waker,
                         window,
                         panels,
@@ -676,28 +509,12 @@ where
             });
             waker.send(reply.give(image.ok_or(NoGpu)));
         }
-        let report = {
-            let waker = live.runtime.waker();
-            let window = live.runtime.window();
-            let (app, target, panels) = live.runtime.parts();
-            self.layers.report(Parts {
-                app,
-                target,
-                waker: &waker,
-                window,
-                panels,
-            })
-        };
-        if let Some(pointer) = cursor_to_apply(&mut self.cursor, live.runtime.cursor(), report.cursor) {
-            let (icon, visible) = pointer_calls(&mut self.hidden, pointer);
-            if let Some(icon) = icon {
-                live.window.set_cursor(icon);
-            }
-            if let Some(visible) = visible {
-                live.window.set_cursor_visible(visible);
-            }
+        let (layers, pacing) = (&mut self.layers, &mut self.pacing);
+        let calls = self.steps.report(&mut live.runtime, layers, pacing, self.driver.exit);
+        if let Some(cursor) = calls.cursor {
+            live.window.set_cursor(icon(cursor));
         }
-        match ime_to_apply(&mut self.ime, live.runtime.ime(), report.ime) {
+        match calls.ime {
             Some(Ime::Off) => live.window.set_ime_allowed(false),
             Some(Ime::On { area }) => {
                 live.window.set_ime_allowed(true);
@@ -708,30 +525,11 @@ where
             }
             None => {}
         }
-        if self.pacing.layers(report.redraw) {
+        if calls.redraw {
             live.window.request_redraw();
         }
-        self.scripted.extend(report.input);
-        if self.driver.exit || live.runtime.exited() {
+        if calls.exit {
             event_loop.exit();
-            return false;
-        }
-        report.alone
-    }
-
-    /// Runs what is queued, then the layers' message in a turn of its own,
-    /// so no queued message sees what the layers changed for it.
-    fn alone(&mut self) {
-        let Some(live) = self.live.as_mut() else {
-            return;
-        };
-        let nexts = alone_turns(&mut live.runtime, &mut self.layers, &mut self.driver);
-        let mut redraw = false;
-        for next in &nexts {
-            redraw |= self.pacing.turn(next);
-        }
-        if redraw {
-            live.window.request_redraw();
         }
     }
 
@@ -741,12 +539,7 @@ where
         let Some(live) = self.live.as_mut() else {
             return;
         };
-        let event = match kind {
-            FrameKind::Asked => None,
-            FrameKind::Animation => Some(DriverEvent::Frame),
-            FrameKind::System => Some(DriverEvent::RedrawRequested),
-        };
-        if let Some(event) = event {
+        if let Some(event) = steps::frame_event(kind) {
             // This frame is the one the turn says to draw, so the turn asks
             // for no other, and an animation's next frame is asked for
             // after this one.
@@ -755,13 +548,12 @@ where
         }
         let waker = live.runtime.waker();
         let window = live.runtime.window();
-        let (app, target, panels) = live.runtime.parts();
+        let (app, panels) = live.runtime.parts();
         let layers = &mut self.layers;
         let drawn = live.gpu.frame(window.size, window.scale, &live.window, |frame| {
             layers.draw(
                 Parts {
                     app,
-                    target,
                     waker: &waker,
                     window,
                     panels,
@@ -809,12 +601,11 @@ where
     }
 }
 
-impl<A, T, L, S> ApplicationHandler<ShellEvent> for Handler<A, T, L, S>
+impl<A, L, S> ApplicationHandler<ShellEvent> for Handler<A, L, S>
 where
     A: App,
     A::Message: Send + 'static,
-    T: Target<A::Message>,
-    L: Layers<A, T>,
+    L: Layers<A>,
     S: Services<A::Message>,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -854,21 +645,7 @@ where
         if let Some((adapter, _)) = self.driver.access.as_mut() {
             adapter.process_event(&live.window, &event);
         }
-        {
-            let waker = live.runtime.waker();
-            let window = live.runtime.window();
-            let (app, target, panels) = live.runtime.parts();
-            self.layers.window_event(
-                Parts {
-                    app,
-                    target,
-                    waker: &waker,
-                    window,
-                    panels,
-                },
-                &event,
-            );
-        }
+        with_parts(&mut live.runtime, |parts| self.layers.window_event(parts, &event));
         match &event {
             WinitEvent::RedrawRequested => {
                 let kind = self.pacing.frame_begins();
@@ -900,41 +677,13 @@ where
             // applies now.
             self.after(event_loop);
         }
-        'events: for converted in converted {
-            let ask = |shell: &mut Self| match &converted {
-                DriverEvent::Input {
-                    event: event @ loom_ui_core::Event::Pointer(_),
-                    pointer,
-                } => shell.gate(event, *pointer),
-                _ => Gate::Pass,
-            };
-            // The input the layers hold goes first, one turn each; then
-            // the gate is asked again, so what the layers do for the real
-            // event itself comes after that input, not before it.
-            let mut gate = ask(self);
-            loop {
-                match gate {
-                    Gate::Pass => break,
-                    Gate::Hold => continue 'events,
-                    Gate::After(first) => {
-                        for ScriptedInput { event, at } in first {
-                            let pointer = at.or(self.held.pointer);
-                            self.turn(event_loop, DriverEvent::Input { event, pointer });
-                        }
-                        gate = ask(self);
-                    }
-                }
-            }
-            self.turn(event_loop, converted);
-        }
+        steps::gated_turns(converted, self.held.pointer, self, Self::gate, |shell, event| {
+            shell.turn(event_loop, event)
+        });
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(match self.pacing.wait() {
-            Wait::Sleep => ControlFlow::Wait,
-            Wait::Until(at) => ControlFlow::WaitUntil(at),
-            Wait::Poll => ControlFlow::Poll,
-        });
+        event_loop.set_control_flow(steps::control_flow(self.pacing.wait()));
     }
 }
 
@@ -949,10 +698,10 @@ fn due_captures<R>(shown: bool, captures: &mut Vec<R>) -> Vec<R> {
 /// Runs one turn with `first`, then a turn for each batch of messages
 /// still waiting, and gives what is next once they have all run. A turn
 /// that drew keeps its draw.
-fn settle<A: App, T: Target<A::Message>, D: Driver<A::Message>>(
-    runtime: &mut Runtime<A, T>,
+fn settle<A: App, D: Driver<A::Message>>(
+    runtime: &mut Runtime<A>,
     driver: &mut D,
-    first: impl FnOnce(&mut Runtime<A, T>, &mut D) -> Next,
+    first: impl FnOnce(&mut Runtime<A>, &mut D) -> Next,
 ) -> Next {
     let mut next = first(runtime, driver);
     while next.again && !runtime.exited() {
@@ -963,43 +712,6 @@ fn settle<A: App, T: Target<A::Message>, D: Driver<A::Message>>(
         };
     }
     next
-}
-
-/// The turns of a [`Report::alone`]: what is queued, then the layers'
-/// message by itself. The layers are asked for it only after the queued
-/// messages have run, so what they change for it (such as the target's
-/// focus) is not seen by those. Gives what each turn said is next.
-fn alone_turns<A, T, L, D>(runtime: &mut Runtime<A, T>, layers: &mut L, driver: &mut D) -> Vec<Next>
-where
-    A: App,
-    T: Target<A::Message>,
-    L: Layers<A, T>,
-    D: Driver<A::Message>,
-{
-    let mut nexts = vec![settle(runtime, driver, |runtime, driver| {
-        runtime.handle(DriverEvent::Woken, Instant::now(), driver)
-    })];
-    if runtime.exited() {
-        return nexts;
-    }
-    let message = {
-        let waker = runtime.waker();
-        let window = runtime.window();
-        let (app, target, panels) = runtime.parts();
-        layers.alone(Parts {
-            app,
-            target,
-            waker: &waker,
-            window,
-            panels,
-        })
-    };
-    if let Some(message) = message {
-        nexts.push(settle(runtime, driver, |runtime, driver| {
-            runtime.deliver(message, Instant::now(), driver)
-        }));
-    }
-    nexts
 }
 
 /// How long one frame lasts on the display `window` is on now.

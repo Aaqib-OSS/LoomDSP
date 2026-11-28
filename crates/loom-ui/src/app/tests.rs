@@ -1,7 +1,6 @@
 use super::*;
 use crate::event::DriverEvent;
 use crate::headless::Harness;
-use crate::routing::NoTarget;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -54,7 +53,6 @@ impl App for Minimal {
 fn an_app_with_the_defaults_sleeps_and_ignores_window_events() {
     let mut harness = Harness::new(
         Minimal::default(),
-        NoTarget,
         WindowState::new(Size::new(10.0, 10.0)),
         Instant::now(),
     );
@@ -70,7 +68,6 @@ fn an_app_with_the_defaults_sleeps_and_ignores_window_events() {
 fn the_context_gives_a_waker_and_the_window() {
     let mut harness = Harness::new(
         Minimal::default(),
-        NoTarget,
         WindowState::new(Size::new(320.0, 200.0)),
         Instant::now(),
     );
@@ -89,8 +86,8 @@ fn the_context_gives_a_waker_and_the_window() {
     assert_eq!(harness.app().windows, [WindowState::new(Size::new(320.0, 200.0))]);
 }
 
-/// A context made outside a runtime, as the bridge to Iced and a test
-/// stepping one app make them, gives back what it was made with.
+/// A context made outside a runtime, as a test stepping one app makes it,
+/// gives back what it was made with.
 #[test]
 fn a_context_made_by_hand_reads_back_what_it_was_given() {
     let (sender, _queue) = mpsc::channel::<Msg>();
@@ -146,7 +143,7 @@ fn the_context_says_whether_the_layout_is_current() {
         count: 0,
         laid_out: Vec::new(),
     };
-    let mut harness = crate::headless::Harness::new(app, crate::NoTarget, window, Instant::now());
+    let mut harness = crate::headless::Harness::new(app, window, Instant::now());
     harness.lay_out(&mut Mono::default());
     harness.send(());
     harness.send(());
