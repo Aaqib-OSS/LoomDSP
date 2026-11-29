@@ -69,6 +69,10 @@ pub(crate) struct Window {
     /// The focus stops in focus order, after the last [`Window::lay_out`]
     /// (`order.rs`).
     stops: Vec<UiId>,
+    /// The stops Tab passes over ([`crate::Element::focus_target`]), in
+    /// focus order: still stops, for a press, a focus effect, or a screen
+    /// reader's Focus (`order.rs`).
+    skipped_by_tab: Vec<UiId>,
     /// For each stop, in the same order: the panel and the group record of
     /// its radio group, and whether it is the chosen radio, or `None` when
     /// it is no radio in a group (`order.rs`).
@@ -99,6 +103,22 @@ pub(crate) struct Window {
     /// the app mutably, and kept until the next build, so the tree read
     /// inside `update` is this copy.
     pub(crate) custom_nodes: std::collections::BTreeMap<UiId, Vec<crate::custom::CustomNode>>,
+    /// The live value table (`live.rs`; section 3, rule 7), which the app
+    /// writes and live text elements read when they paint and when their
+    /// nodes are built.
+    pub(crate) live: crate::live::LiveValues,
+    /// Each custom element's node build, as a number that moves whenever
+    /// [`Window::custom_nodes`] gets a new list for it: its bounds follow
+    /// a pan or a zoom, and its live readings, so a new build is what
+    /// changes its converted parts (`order.rs`, [`Window::part_cache`]).
+    pub(crate) custom_generation: std::collections::BTreeMap<UiId, u64>,
+    /// The custom elements' parts as tree nodes, by the element's UI ID,
+    /// from the last conversion, with what it was made from: a send with
+    /// the same element build, clips, and scale reuses them (`order.rs`).
+    pub(crate) part_cache: std::cell::RefCell<std::collections::BTreeMap<UiId, order::PartCache>>,
+    /// The keys and node IDs of the parts converted for the nodes being
+    /// gathered now ([`crate::AccessNodes`]'s `part_keys`).
+    pub(crate) part_keys: std::cell::RefCell<Vec<(UiId, order::PartKey, Vec<accesskit::NodeId>)>>,
     /// The custom elements' nodes that break section 7, rule 2, as a
     /// release build reports them: the element's UI ID with the node's
     /// path, and the problem.
@@ -247,6 +267,7 @@ impl Default for Window {
             laid_out_at: None,
             panic_on_mistake: cfg!(debug_assertions),
             stops: Vec::new(),
+            skipped_by_tab: Vec::new(),
             fields: crate::field::Fields::default(),
             scrolled: false,
             select: None,
@@ -256,6 +277,10 @@ impl Default for Window {
             reveal: None,
             caret_reveal: None,
             custom_nodes: std::collections::BTreeMap::new(),
+            live: crate::live::LiveValues::default(),
+            custom_generation: std::collections::BTreeMap::new(),
+            part_cache: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            part_keys: std::cell::RefCell::new(Vec::new()),
             custom_problems: Vec::new(),
         }
     }
@@ -480,7 +505,27 @@ impl Window {
         self.laid_out_at = Some(size);
         self.order_stops();
         self.sync_fields();
+        self.sweep_live();
         laid
+    }
+
+    /// Drops each live value whose element this layout no longer holds, as
+    /// the node ID table sweeps the IDs no build asked for: the table stays
+    /// the size of the window, and an element that comes back shows no old
+    /// reading before the app writes a new one (section 3, rule 7).
+    fn sweep_live(&mut self) {
+        let mut shown = std::collections::BTreeSet::new();
+        for key in &self.order {
+            let layout = &self.records[key].layout;
+            for (index, element) in layout.records().iter().enumerate() {
+                if let Some(id) = &element.id
+                    && layout.text(index).is_some_and(|text| text.live)
+                {
+                    shown.insert(id.clone());
+                }
+            }
+        }
+        self.live.retain(|id| shown.contains(id));
     }
 
     /// Gives the fields what this layout found: each field's text, style,
@@ -862,6 +907,7 @@ impl Window {
                 hovered,
                 pressed,
                 scale,
+                live: &self.live,
             };
             painted.elements += record
                 .layout
@@ -899,10 +945,16 @@ impl Window {
             let records = record.layout.records();
             (0..records.len()).find_map(|index| {
                 let paint = record.layout.text(index)?;
-                if paint.text != text {
+                let element = &records[index];
+                // A live text shows the table's words, not its sample.
+                let shows = if paint.live {
+                    element.id.as_ref().and_then(|id| self.live.text(id)).unwrap_or("")
+                } else {
+                    paint.text
+                };
+                if shows != text {
                     return None;
                 }
-                let element = &records[index];
                 // The text sits in the content box, inside any padding.
                 let inside = match element.clip {
                     Some(clip) => element.content.intersection(clip)?,
@@ -1057,7 +1109,7 @@ impl Window {
     }
 }
 
-mod order;
+pub(crate) mod order;
 pub(crate) mod scroll;
 /// What of a multi-line field the containers around it bring into view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

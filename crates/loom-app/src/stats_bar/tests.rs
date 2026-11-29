@@ -11,7 +11,8 @@ use loom_ui_core::{Key, Modifiers, Point, UiId};
 /// its rows and no patch info fields, and an error kept in the bar.
 fn ui_with_error() -> Ui {
     let mut ui = Ui::open("subtractive.ron");
-    ui.app_mut().session.selection = [4].into_iter().collect();
+    // Selected as the canvas selects, so the canvas takes the focus.
+    ui.send(Message::Canvas(loom_canvas::CanvasEvent::Select(vec![4])));
     ui.app_mut().alerts.error(alerts::Cause::File, "save failed");
     ui.redraw();
     ui
@@ -84,10 +85,6 @@ fn the_bar_reports_its_items_and_the_status() {
     let status = tree.node_by_id(&stats_id().with("status"));
     assert_eq!(status.role(), KitRole::Status);
     assert!(status.value().is_some_and(|text| text.contains("gone")));
-
-    assert!(crate::a11y::tree::is_live_bar_item(&stats_id().with("load")));
-    assert!(crate::a11y::tree::is_live_bar_item(&stats_id().with("dropouts")));
-    assert!(!crate::a11y::tree::is_live_bar_item(&stats_id().with("midi")));
 }
 
 /// The × is a button named by its hover text, a focus stop. A click, Enter,
@@ -113,7 +110,7 @@ fn the_x_dismisses_by_pointer_key_and_screen_reader() {
             "enter" | "space" => {
                 // From nothing: no tile selected either, or the canvas
                 // holds the keys and walks its tiles (section 6, rule 1).
-                ui.app_mut().session.selection.clear();
+                ui.send(Message::Canvas(loom_canvas::CanvasEvent::Select(Vec::new())));
                 ui.redraw();
                 ui.tap(Key::Tab, Modifiers::SHIFT);
                 assert_eq!(
@@ -273,7 +270,11 @@ fn tab_reads_the_canvas_patch_info_the_bar_then_the_toolbar() {
     let new = crate::toolbar::toolbar_id().with("new");
     let mut from_nothing = ui_with_patch_info(true);
     tap(&mut from_nothing, Key::Tab);
-    assert_eq!(at(&mut from_nothing), (None, None), "from nothing, nothing of ours");
+    assert_eq!(
+        at(&mut from_nothing),
+        (None, Some(crate::canvas::canvas_id())),
+        "from nothing, the canvas"
+    );
     assert!(
         !from_nothing.app().session.selection.is_empty(),
         "the canvas took it, as before"
@@ -364,6 +365,9 @@ fn the_app_stops_are_the_runtimes() {
         .focus_stops()
         .iter()
         .filter(|stop| !stop.is_under(&inspector))
+        // The canvas is a stop that Tab passes over, reached as the
+        // window's home, and none of the app's lists.
+        .filter(|stop| **stop != crate::canvas::canvas_id())
         .cloned()
         .collect();
     assert_eq!(runtime, ui.app().our_stops());
@@ -451,7 +455,7 @@ fn a_screen_readers_focus_moves_the_keyboard_to_the_x() {
         target_node: node,
         data: None,
     };
-    let _ = ui.deliver(Message::A11y(crate::a11y::Event::Action(request)));
+    let _ = ui.accessibility(loom_ui::AccessEvent::Action(request));
     ui.redraw();
     assert_eq!(
         ui.runtime().focused().cloned(),
@@ -512,45 +516,30 @@ fn focus_on_the_x_takes_the_keyboard_from_the_canvas() {
     assert!(ui.app().alerts.kept().is_empty(), "Enter on the × dismissed the error");
 }
 
-/// A change made while a tree rebuild is in flight reaches the screen
-/// reader: a rebuild asked for while one is on its way is run once that
-/// one is sent, so an autosave's warning that arrives then is in the tree
-/// the follow-up sends.
+/// A warning that arrives while a screen reader listens reaches it in
+/// the next update: the runtime builds again after the turn that changed
+/// the stats bar, and sends only what changed.
 #[test]
-fn a_warning_during_a_rebuild_reaches_the_next_tree() {
-    use crate::a11y::{Event, Touch};
+fn a_warning_reaches_a_listening_screen_reader() {
     let reads_warning = |tree: &accesskit::TreeUpdate| {
         tree.nodes
             .iter()
             .any(|(_, node)| node.value().is_some_and(|value| value.contains("Autosave failed")))
     };
     let mut ui = Ui::open("subtractive.ron");
-    let _ = ui.deliver(Message::A11y(Event::Activated));
-    ui.redraw();
-    let _ = ui.take_sent_trees();
-    let _ = ui.take_sent_changes();
-    // A rebuild goes out, and the warning comes while it is on its way.
-    ui.app_mut().a11y_after(Touch::Changed);
-    ui.app_mut().alerts.warn("Autosave failed");
-    ui.app_mut().a11y_after(Touch::Changed);
-    // The app answers the window's questions after an update, and in the
-    // window every question is asked in one. This test asked from outside,
-    // so one update carries the answers.
-    ui.send(Message::Tick);
-    for _ in 0..4 {
-        ui.redraw();
-    }
-    let sent = ui.take_sent_trees();
-    // Exactly one more, not "at least": a rebuild that kept asking for
-    // itself would also send two or more.
-    assert_eq!(sent.len(), 2, "the rebuild and exactly one more");
+    ui.reader_starts();
     assert!(
-        sent.last().is_some_and(reads_warning),
-        "the follow-up tree reads the warning"
+        ui.take_sent_changes().first().is_some_and(|first| first.tree.is_some()),
+        "the reader's first update is the whole tree"
     );
+    ui.app_mut().alerts.warn("Autosave failed");
+    ui.send(Message::Tick);
+    ui.redraw();
+    let changes = ui.take_sent_changes();
+    assert!(changes.iter().any(reads_warning), "the warning reached the adapter");
     assert!(
-        ui.take_sent_changes().iter().any(reads_warning),
-        "the warning reached the adapter"
+        changes.iter().all(|update| update.tree.is_none()),
+        "a change, not the whole tree again"
     );
 }
 
@@ -573,7 +562,7 @@ fn focus_on_the_x_cancels_a_canvas_focus_still_on_its_way() {
             target_node: node,
             data: None,
         };
-        let _ = ui.deliver(Message::A11y(crate::a11y::Event::Action(request)));
+        let _ = ui.accessibility(loom_ui::AccessEvent::Action(request));
     }
     ui.redraw();
     assert_eq!(ui.app().a11y.focus(), None, "the canvas did not take the keys back");
@@ -590,9 +579,13 @@ fn focus_on_the_x_cancels_a_canvas_focus_still_on_its_way() {
 #[test]
 fn shift_tab_with_a_tile_selected_walks_the_canvas() {
     let mut ui = ui_with_error();
-    assert!(ui.app().canvas_has_keys(), "tile 4 is selected");
+    assert!(ui.app().canvas_has_focus(), "tile 4 is selected");
     ui.tap(Key::Tab, Modifiers::SHIFT);
-    assert_eq!(ui.runtime().focused(), None, "the bar's × was not entered");
+    assert_eq!(
+        ui.runtime().focused(),
+        Some(&crate::canvas::canvas_id()),
+        "the bar's × was not entered"
+    );
     assert_eq!(ui.app().session.selection.len(), 1, "the canvas selected a tile");
     assert_ne!(ui.app().session.selection, [4].into_iter().collect(), "another one");
 }
@@ -609,4 +602,78 @@ fn the_x_is_reached_from_a_selected_tile_by_escape_then_shift_tab() {
     assert!(ui.app().session.selection.is_empty(), "Escape let the selection go");
     ui.tap(Key::Tab, Modifiers::SHIFT);
     assert_eq!(ui.runtime().focused(), Some(&x));
+}
+
+/// While audio plays, the load and the dropouts are live values, which a
+/// screen reader hears at most every 250 ms; the other readings are plain
+/// text (ui-layer.md, section 7, rule 7). A fake host plays, so no real
+/// device is named.
+#[test]
+fn the_load_and_the_dropouts_are_live_values() {
+    use crate::devices::fake::{self, Fake};
+    let dir = crate::recovery::tests::TempDir::new("stats-live");
+    let fake = std::rc::Rc::new(Fake::new(&[fake::device("Fake A")], &["Keys"]));
+    let args = crate::Args {
+        no_audio: false,
+        no_recovery: true,
+        devices: crate::devices::Options {
+            preferences: Some(dir.join(crate::preferences::FILE_NAME)),
+            ..crate::devices::Options::default()
+        },
+        ..crate::tests::app_args()
+    };
+    let app = crate::App::boot_with(args, std::rc::Rc::new(fake::Shared(fake.clone())));
+    assert!(app.session.engine.stream.is_playing(), "the fake device plays");
+    let mut ui = Ui::with_app(app);
+    let _ = ui.a11y_tree();
+    let live = ui.runtime().access_nodes().live;
+    assert!(live.contains(&ui.node_of(&stats_id().with("load"))));
+    assert!(live.contains(&ui.node_of(&stats_id().with("dropouts"))));
+    assert!(!live.contains(&ui.node_of(&stats_id().with("audio"))));
+    assert!(!live.contains(&ui.node_of(&stats_id().with("patch"))));
+    // The node carries the reading from the live value table, not the
+    // sample the bar keeps room for.
+    ui.send(crate::Message::AudioPoll);
+    let tree = ui.a11y_tree();
+    let load = tree.node_by_id(&stats_id().with("load"));
+    let text = load.value().expect("the load has a value").to_string();
+    assert!(text.starts_with("load "), "{text}");
+    assert_ne!(text, crate::snapshot::LOAD_SAMPLE);
+}
+
+/// While audio plays, a new dropout count leaves the bar's panel model as
+/// it was, so the bar is not rebuilt, and goes to the live value table
+/// instead: the item keeps its sample's room, and its words are the
+/// reading (ui-layer.md, section 3, rule 7). A fake host plays.
+#[test]
+fn a_new_reading_leaves_the_bar_model_alone() {
+    use crate::devices::fake::{self, Fake};
+    let dir = crate::recovery::tests::TempDir::new("stats-reading");
+    let fake = std::rc::Rc::new(Fake::new(&[fake::device("Fake A")], &["Keys"]));
+    let args = crate::Args {
+        no_audio: false,
+        no_recovery: true,
+        devices: crate::devices::Options {
+            preferences: Some(dir.join(crate::preferences::FILE_NAME)),
+            ..crate::devices::Options::default()
+        },
+        ..crate::tests::app_args()
+    };
+    let mut app = crate::App::boot_with(args, std::rc::Rc::new(fake::Shared(fake.clone())));
+    assert!(app.session.engine.stream.is_playing(), "the fake device plays");
+    let now = std::time::Instant::now();
+    app.alerts.note_dropouts(5, now);
+    let before = app.bar_panel_model();
+    app.alerts.note_dropouts(6, now);
+    assert_eq!(app.bar_panel_model(), before, "the model is the same");
+    let reading = app.live_readings().iter().find_map(|effect| match effect {
+        loom_ui::Effect::LiveText(id, text) if *id == stats_id().with("dropouts") => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(reading.as_deref(), Some("dropouts 6"), "the reading goes to the table");
+    assert_eq!(
+        crate::snapshot::dropouts_text(12_345),
+        crate::snapshot::DROPOUTS_SAMPLE,
+        "within its sample"
+    );
 }

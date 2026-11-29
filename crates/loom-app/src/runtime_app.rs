@@ -26,10 +26,14 @@ impl loom_ui::App for App {
         // The app keeps a copy of what has the keyboard, for what reads it
         // outside `update`; the runtime's own word is the context's.
         let message = match message {
-            Message::FocusMoved(_) => Message::FocusMoved(cx.focused().cloned()),
+            Message::FocusMoved(_) => Message::FocusMoved(cx.focused().map(crate::canvas::focus_stop)),
             message => message,
         };
-        App::update(self, message, cx).and(extra)
+        let effects = App::update(self, message, cx).and(extra);
+        // The live readings go to the runtime's table after every update;
+        // one that did not change changes nothing there.
+        let effects = effects.and(self.live_readings());
+        self.canvas_takes_focus(effects, cx)
     }
 
     fn view(&self, view: &mut loom_ui::View) {
@@ -137,23 +141,23 @@ impl loom_ui::App for App {
             .or_else(|| self.test_field_event(id, event))
     }
 
-    /// The UI ID the node `node` names, from the tree's own table.
-    fn access_target(&self, node: accesskit::NodeId) -> Option<UiId> {
-        self.a11y_ui_id(node)
-    }
-
     /// A SetValue on a field of the inspector's rows is the app's, which
     /// commits it as one undo step.
     fn commits_set_value(&self, field: &UiId) -> bool {
         self.inspector_commits_set_value(field)
     }
 
-    /// What a field reports to a screen reader changed: the tree is built
-    /// again, only while a screen reader listens.
-    fn access_changed(&self) -> Option<Message> {
-        self.a11y
-            .is_active()
-            .then_some(Message::A11y(crate::a11y::Event::FieldChanged))
+    /// The overlay that owns the input, by the one answer the pointer
+    /// reads too (`Overlays::owner`; section 7, rule 27).
+    fn access_owner(&self) -> Option<UiId> {
+        self.ours_overlay().map(|(_, _, id)| id)
+    }
+
+    /// Where the keys act while no field has them, on a part that is no
+    /// stop of the runtime's: the jump list's highlighted option, or an
+    /// inspector action (`a11y.rs`).
+    fn access_focus(&self) -> Option<UiId> {
+        self.a11y_focus()
     }
 
     /// A key press under an open question: the question's keys
@@ -222,8 +226,11 @@ impl loom_ui::App for App {
 
     /// The runtime's focus moved: the app keeps one copy of what has the
     /// keyboard (`FocusMoved`).
+    /// A move between the canvas's parts is no move of the app's: it keeps
+    /// the canvas as its copy of the focus (`canvas::focus_stop`).
     fn focus_moved(&self, focus: Option<&UiId>) -> Option<Message> {
-        Some(Message::FocusMoved(focus.cloned()))
+        let stop = focus.map(crate::canvas::focus_stop);
+        (stop != self.focus).then(|| Message::FocusMoved(stop))
     }
 
     fn window(&self) -> WindowSpec {
@@ -257,7 +264,6 @@ impl loom_ui::App for App {
                 InputOwner::Canvas => loom_ui::Layer::Canvas,
                 _ => loom_ui::Layer::Overlays,
             },
-            canvas_focused: self.canvas_has_keys(),
             // The canvas is the window's home, and Tab from nothing
             // reaches it first (section 6, rule 2).
             home_first: true,
@@ -269,7 +275,12 @@ impl loom_ui::App for App {
     fn accessibility_event(&self, event: &loom_ui::AccessEvent) -> Option<Message> {
         Some(Message::A11y(match event {
             loom_ui::AccessEvent::Activated => crate::a11y::Event::Activated,
-            loom_ui::AccessEvent::Action(request) => crate::a11y::Event::Action(request.clone()),
+            loom_ui::AccessEvent::Request { request, target } => crate::a11y::Event::Action {
+                request: request.clone(),
+                target: target.clone(),
+            },
+            // A request on a node the tree does not hold names nothing.
+            loom_ui::AccessEvent::Action(_) => return None,
             loom_ui::AccessEvent::Deactivated => crate::a11y::Event::Deactivated,
         }))
     }

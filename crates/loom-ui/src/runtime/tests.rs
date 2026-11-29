@@ -917,11 +917,13 @@ fn a_screen_readers_action_is_a_message_and_the_tree_reaches_the_driver() {
     );
 }
 
-/// An app with no accessibility tree wants no message for a screen
-/// reader's event, so its turn runs no update (the default
-/// `App::accessibility_event`).
+/// A screen reader that starts listening is the runtime's to answer: the
+/// app's default `App::accessibility_event` wants no message, so no update
+/// runs, and the runtime sends the window's tree itself once the window is
+/// laid out, with the window as its root and its focus (section 7; plan for
+/// leaving Iced, P6).
 #[test]
-fn an_app_with_no_tree_hears_no_screen_reader() {
+fn the_runtime_answers_a_screen_reader_that_starts() {
     let mut runtime = Runtime::new(
         TestApp::default(),
         WindowState::new(Size::new(100.0, 100.0)),
@@ -930,8 +932,15 @@ fn an_app_with_no_tree_hears_no_screen_reader() {
     let mut driver = Headless::new();
     let event = DriverEvent::Accessibility(crate::AccessEvent::Activated);
     runtime.handle(event, Instant::now(), &mut driver);
+    assert_eq!(runtime.counts().updates, 0, "the app hears nothing");
+    runtime.lay_out(&mut crate::layout::tests::Mono::default());
+    runtime.handle(DriverEvent::Woken, Instant::now(), &mut driver);
+    let tree = driver.accessibility().expect("the runtime sent the tree");
+    let root = tree.tree.as_ref().expect("the whole tree names its root").root;
+    assert_eq!(tree.focus, root, "focus on the window while nothing has it");
+    let window = tree.nodes.iter().find(|(id, _)| *id == root).expect("the root's node");
+    assert_eq!(window.1.role(), accesskit::Role::Window);
     assert_eq!(runtime.counts().updates, 0);
-    assert!(driver.accessibility().is_none());
 }
 
 /// What the combobox test app hears.
@@ -945,8 +954,6 @@ enum ComboMsg {
     Focus(UiId),
     /// Show the panel in this layer, under the input layer or not.
     Below(bool),
-    /// The canvas takes the keyboard, or lets it go.
-    Canvas(bool),
     /// A click on this element.
     Clicked(UiId),
     /// From now on the app takes Escape first too, as a browser's closes it.
@@ -964,7 +971,6 @@ struct Combo {
     heard: Vec<ComboMsg>,
     search: String,
     below: bool,
-    canvas: bool,
     /// The app takes Escape too, as a browser's closes it.
     takes_escape: bool,
 }
@@ -981,10 +987,6 @@ impl App for Combo {
             ComboMsg::Focus(id) => Effects::focus(id.clone()),
             ComboMsg::Below(below) => {
                 self.below = *below;
-                Effects::none()
-            }
-            ComboMsg::Canvas(on) => {
-                self.canvas = *on;
                 Effects::none()
             }
             ComboMsg::TakeEscape => {
@@ -1033,7 +1035,6 @@ impl App for Combo {
     fn input(&self) -> crate::app::InputState {
         crate::app::InputState {
             layer: if self.below { Layer::Question } else { Layer::Overlays },
-            canvas_focused: self.canvas,
             home_first: false,
         }
     }
@@ -1229,7 +1230,6 @@ impl App for Opener {
     fn input(&self) -> crate::app::InputState {
         crate::app::InputState {
             layer: if self.open { Layer::Overlays } else { Layer::Canvas },
-            canvas_focused: false,
             home_first: false,
         }
     }
@@ -1297,16 +1297,6 @@ fn a_quiet_focus_never_quiets_another() {
     );
 }
 
-/// While the canvas has the keyboard, no element takes a key first: the
-/// canvas's keys are its own (section 6, rule 1).
-#[test]
-fn nothing_takes_a_key_first_while_the_canvas_has_the_keyboard() {
-    let mut harness = combo();
-    harness.send(ComboMsg::Canvas(true));
-    harness.step(press(Key::Down));
-    assert!(taken(&harness).is_empty());
-}
-
 /// Escape with a Space held on a button inside the element cancels the
 /// button's click, as everywhere (section 3, rule 4), before the element
 /// that takes Escape first can: releasing Space then clicks nothing.
@@ -1342,3 +1332,509 @@ fn escape_cancels_a_held_space_before_it_is_taken_first() {
 }
 
 mod hooks;
+
+/// An app whose one panel shows a live reading, moved by each message.
+#[derive(Default)]
+struct Meter {
+    reading: u32,
+}
+
+impl App for Meter {
+    type Message = ();
+
+    fn update(&mut self, (): (), _cx: &Context<'_, ()>) -> Effects<()> {
+        self.reading += 1;
+        Effects::none()
+    }
+
+    fn view(&self, view: &mut crate::view::View) {
+        use crate::access::Access;
+        use crate::element::Element;
+        view.panel_with(UiId::panel("bar"), Layer::Panels, &self.reading, |reading| {
+            let text = format!("load {reading}%");
+            Element::text(text.clone(), crate::layout::tests::STYLE)
+                .key("load")
+                .access(Access::label(text).live())
+        });
+    }
+
+    fn window(&self) -> crate::app::WindowSpec {
+        crate::app::WindowSpec::default()
+    }
+}
+
+/// The values a screen reader got for the meter, oldest first.
+fn meter_values(harness: &mut Harness<Meter>) -> Vec<String> {
+    let load = harness.node_id(&UiId::panel("bar").with("load"));
+    harness
+        .driver_mut()
+        .take_accessibility_changes()
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .filter(|(id, _)| *id == load)
+        .filter_map(|(_, node)| node.value().map(str::to_owned))
+        .collect()
+}
+
+/// A live reading reaches a screen reader at most every 250 ms, and the
+/// last one always goes: the runtime wakes when the cap ends. Its deadline
+/// is never in the past, so a cap that falls due while a layout is stale
+/// waits for that layout, which nudges the loop, and never spins it
+/// (section 7, rule 7).
+#[test]
+fn a_live_reading_is_capped_and_its_deadline_never_spins() {
+    let mut harness = Harness::new(
+        Meter::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let _ = meter_values(&mut harness);
+    harness.send(());
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    assert_eq!(
+        meter_values(&mut harness),
+        ["load 1%"],
+        "after a quiet spell it goes at once"
+    );
+    harness.advance(Duration::from_millis(50));
+    let next = harness.send(());
+    // The panel is stale until it is laid out: no deadline in the past.
+    assert!(next.deadline.is_none_or(|at| at > harness.now()));
+    harness.lay_out(mono);
+    let next = harness.step(DriverEvent::Woken);
+    assert!(meter_values(&mut harness).is_empty(), "inside the cap it waits");
+    let due = next.deadline.expect("the runtime wakes when the cap ends");
+    assert!(due > harness.now() && due <= harness.now() + Duration::from_millis(250));
+    harness.advance(Duration::from_millis(300));
+    assert_eq!(meter_values(&mut harness), ["load 2%"], "the last reading goes");
+    assert!(harness.next().deadline.is_none(), "and nothing waits");
+}
+
+/// Two buttons and a label whose text follows a count, for the tree's
+/// sends: the app answers no focus move (`App::focus_moved` gives no
+/// message, as by default).
+#[derive(Default)]
+struct Pair {
+    count: u32,
+}
+
+impl App for Pair {
+    type Message = ();
+
+    fn update(&mut self, (): (), _cx: &Context<'_, ()>) -> Effects<()> {
+        self.count += 1;
+        Effects::none()
+    }
+
+    fn view(&self, view: &mut crate::view::View) {
+        use crate::access::{Access, Action, Role};
+        use crate::element::Element;
+        view.panel_with(UiId::panel("pair"), Layer::Panels, &self.count, |count| {
+            let button = |key: &'static str| {
+                Element::text(key, crate::layout::tests::STYLE)
+                    .key(key)
+                    .focusable()
+                    .access(Access::new(Role::Button, key).action(Action::Click))
+            };
+            Element::column([
+                button("a"),
+                button("b"),
+                Element::text(format!("count {count}"), crate::layout::tests::STYLE)
+                    .key("count")
+                    .access(Access::label(format!("count {count}"))),
+            ])
+        });
+    }
+
+    fn window(&self) -> crate::app::WindowSpec {
+        crate::app::WindowSpec::default()
+    }
+}
+
+/// A harness for [`Pair`] with a screen reader listening and its first
+/// tree taken.
+fn pair_listening() -> Harness<Pair> {
+    let mut harness = Harness::new(
+        Pair::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    harness
+}
+
+/// A focus move is sent to a screen reader though the app answers it with
+/// no message: the tree is built from what it last read, and the focus is
+/// part of that (section 7, rule 5).
+#[test]
+fn a_focus_move_the_app_does_not_answer_is_still_sent() {
+    let mut harness = pair_listening();
+    let mono = &mut crate::layout::tests::Mono::default();
+    for key in ["a", "b"] {
+        harness.step(press(Key::Tab));
+        harness.lay_out(mono);
+        harness.step(DriverEvent::Woken);
+        let node = harness.node_id(&UiId::panel("pair").with(key));
+        let sent = harness.driver_mut().take_accessibility_changes();
+        assert!(
+            sent.iter().any(|update| update.focus == node),
+            "focus on {key} was sent"
+        );
+    }
+}
+
+/// A layout the driver runs through `Runtime::parts`, as a frame does, is
+/// sent on the next turn: a label that changed reaches the screen reader
+/// with no other change to mark the tree.
+#[test]
+fn a_layout_through_the_parts_is_sent_on_the_next_turn() {
+    let mut harness = pair_listening();
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.send(());
+    harness.parts().1.lay_out(mono);
+    harness.step(DriverEvent::Presented);
+    let count = harness.node_id(&UiId::panel("pair").with("count"));
+    let sent = harness.driver_mut().take_accessibility_changes();
+    assert!(
+        sent.iter()
+            .flat_map(|update| update.nodes.iter())
+            .any(|(id, node)| *id == count && node.value() == Some("count 1")),
+        "{sent:?}"
+    );
+}
+
+/// Two panels whose order in the view flips, with neither model changing.
+#[derive(Default)]
+struct Flip {
+    flipped: bool,
+}
+
+impl App for Flip {
+    type Message = ();
+
+    fn update(&mut self, (): (), _cx: &Context<'_, ()>) -> Effects<()> {
+        self.flipped = !self.flipped;
+        Effects::none()
+    }
+
+    fn view(&self, view: &mut crate::view::View) {
+        use crate::access::Access;
+        use crate::element::Element;
+        let mut panel = |key: &'static str| {
+            view.panel_with(UiId::panel(key), Layer::Panels, &key, |key| {
+                Element::text(*key, crate::layout::tests::STYLE)
+                    .key("label")
+                    .access(Access::label(*key))
+            });
+        };
+        if self.flipped {
+            panel("two");
+            panel("one");
+        } else {
+            panel("one");
+            panel("two");
+        }
+    }
+
+    fn window(&self) -> crate::app::WindowSpec {
+        crate::app::WindowSpec::default()
+    }
+}
+
+/// Panels that change their order with no model changing are sent in the
+/// new order: the tree is built again for a new composition.
+#[test]
+fn a_new_order_of_panels_is_sent() {
+    let mut harness = Harness::new(
+        Flip::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    let window = harness.node_id(&UiId::panel("window"));
+    let one = harness.node_id(&UiId::panel("one").with("label"));
+    let two = harness.node_id(&UiId::panel("two").with("label"));
+    harness.send(());
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let sent = harness.driver_mut().take_accessibility_changes();
+    let children = sent
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .find(|(id, _)| *id == window)
+        .map(|(_, node)| node.children().to_vec())
+        .expect("the window is sent with its new order");
+    let place = |id| {
+        children
+            .iter()
+            .position(|child| *child == id)
+            .expect("both panels are there")
+    };
+    assert!(place(two) < place(one), "{children:?}");
+}
+
+/// A bar with one live text, whose reading the app writes to the live
+/// value table, never to its panel's model. `None` hides the reading, or
+/// shows it again.
+#[derive(Default)]
+struct Reading {
+    hidden: bool,
+}
+
+impl App for Reading {
+    type Message = Option<u32>;
+
+    fn update(&mut self, load: Option<u32>, _cx: &Context<'_, Option<u32>>) -> Effects<Option<u32>> {
+        match load {
+            Some(load) => Effects::live_text(UiId::panel("bar").with("load"), format!("load {load}%")),
+            None => {
+                self.hidden = !self.hidden;
+                Effects::none()
+            }
+        }
+    }
+
+    fn view(&self, view: &mut crate::view::View) {
+        use crate::access::Access;
+        use crate::element::Element;
+        view.panel_with(UiId::panel("bar"), Layer::Panels, &self.hidden, |&hidden| {
+            if hidden {
+                return Element::text("nothing", crate::layout::tests::STYLE);
+            }
+            Element::live_text("load 999%", crate::layout::tests::STYLE)
+                .key("load")
+                .access(Access::label("load 999%").live())
+        });
+    }
+
+    fn window(&self) -> crate::app::WindowSpec {
+        crate::app::WindowSpec::default()
+    }
+}
+
+/// A live text's reading comes from the live value table: writing it
+/// rebuilds no panel and asks for a frame, its node carries the reading,
+/// and a screen reader hears a new one at most every 250 ms (section 3,
+/// rule 7; section 7, rule 7).
+#[test]
+fn a_live_text_reads_the_table_and_rebuilds_nothing() {
+    let mut harness = Harness::new(
+        Reading::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    let load = harness.node_id(&UiId::panel("bar").with("load"));
+    let values = |harness: &mut Harness<Reading>| -> Vec<String> {
+        harness
+            .driver_mut()
+            .take_accessibility_changes()
+            .iter()
+            .flat_map(|update| update.nodes.iter())
+            .filter(|(id, _)| *id == load)
+            .filter_map(|(_, node)| node.value().map(str::to_owned))
+            .collect()
+    };
+
+    let changed = harness.runtime().counts().panels_changed;
+    let next = harness.send(Some(3));
+    assert!(next.draw, "a new reading asks for a frame");
+    assert_eq!(
+        harness.runtime().counts().panels_changed,
+        changed,
+        "and rebuilds no panel"
+    );
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    assert_eq!(values(&mut harness), ["load 3%"], "the node carries the reading");
+
+    harness.advance(Duration::from_millis(50));
+    harness.send(Some(4));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    assert!(values(&mut harness).is_empty(), "inside the cap it waits");
+    harness.advance(Duration::from_millis(250));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    assert_eq!(values(&mut harness), ["load 4%"], "and goes when the cap ends");
+    assert_eq!(harness.runtime().counts().panels_changed, changed);
+}
+
+/// Before the app writes a reading, a live text shows nothing and its node
+/// has no value: never its sample, which would read as a real value. An
+/// element that goes and comes back has lost its reading, as the layout
+/// sweeps the values of elements it no longer holds (section 3, rule 7).
+#[test]
+fn a_live_text_shows_nothing_before_a_reading_and_after_it_comes_back() {
+    let mut harness = Harness::new(
+        Reading::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    let load = UiId::panel("bar").with("load");
+    let value = |harness: &mut Harness<Reading>, mono: &mut crate::layout::tests::Mono| {
+        let tree = harness.accessibility_tree(mono);
+        let node = harness.node_id(&load);
+        tree.nodes
+            .iter()
+            .find(|(id, _)| *id == node)
+            .map(|(_, node)| node.value().unwrap_or_default().to_owned())
+    };
+    harness.lay_out(mono);
+    assert_eq!(
+        value(&mut harness, mono).as_deref(),
+        Some(""),
+        "no reading yet: no value"
+    );
+    harness.send(Some(7));
+    harness.lay_out(mono);
+    assert_eq!(value(&mut harness, mono).as_deref(), Some("load 7%"));
+
+    harness.send(None);
+    harness.lay_out(mono);
+    assert_eq!(value(&mut harness, mono), None, "the element is gone");
+    harness.send(None);
+    harness.lay_out(mono);
+    assert_eq!(
+        value(&mut harness, mono).as_deref(),
+        Some(""),
+        "back, with no old reading"
+    );
+}
+
+/// A reading that arrives inside the cap, with nothing else after it, still
+/// reaches the screen reader when the cap ends: the send that skipped its
+/// build set a deadline, and that deadline alone, with no other event or
+/// message, sends it (section 7, rule 7).
+#[test]
+fn a_held_reading_goes_out_by_the_deadline_alone() {
+    let mut harness = Harness::new(
+        Reading::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let load = harness.node_id(&UiId::panel("bar").with("load"));
+    harness.send(Some(1));
+    harness.lay_out(mono);
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+
+    harness.advance(Duration::from_millis(50));
+    let next = harness.send(Some(2));
+    let due = next.deadline.expect("the held reading sets a deadline");
+    assert!(
+        due > harness.now() && due <= harness.now() + Duration::from_millis(250),
+        "{due:?}"
+    );
+    assert!(
+        harness.driver_mut().take_accessibility_changes().is_empty(),
+        "inside the cap nothing is sent"
+    );
+    // Only time passes: `advance` steps no event but the deadlines.
+    harness.advance(Duration::from_millis(300));
+    let sent: Vec<String> = harness
+        .driver_mut()
+        .take_accessibility_changes()
+        .iter()
+        .flat_map(|update| update.nodes.iter())
+        .filter(|(id, _)| *id == load)
+        .filter_map(|(_, node)| node.value().map(str::to_owned))
+        .collect();
+    assert_eq!(sent, ["load 2%"], "the deadline sent the held reading");
+}
+
+/// Where a live text shows is found by its reading, not by its sample,
+/// which it never shows (section 10, rule 6).
+#[test]
+fn a_live_text_is_found_by_its_reading() {
+    let mut harness = Harness::new(
+        Reading::default(),
+        WindowState::new(Size::new(400.0, 300.0)),
+        Instant::now(),
+    );
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.send(Some(3));
+    harness.lay_out(mono);
+    assert!(
+        harness.runtime().text_bounds("load 3%").is_some(),
+        "the reading is found"
+    );
+    assert!(
+        harness.runtime().text_bounds("load 999%").is_none(),
+        "the sample is not"
+    );
+}
+
+/// A panel keyed as the window's root, with a node of its own: the root
+/// stays the runtime's, and no two nodes share a node ID.
+#[derive(Default)]
+struct RootKeyed;
+
+impl App for RootKeyed {
+    type Message = ();
+
+    fn update(&mut self, (): (), _cx: &Context<'_, ()>) -> Effects<()> {
+        Effects::none()
+    }
+
+    fn view(&self, view: &mut crate::view::View) {
+        use crate::access::{Access, Role};
+        use crate::element::Element;
+        view.panel_with(UiId::panel("window"), Layer::Panels, &(), |()| {
+            Element::text("hello", crate::layout::tests::STYLE)
+                .key("hello")
+                .access(Access::label("hello"))
+                .panel_node(Access::new(Role::Group, "Main"))
+        });
+    }
+
+    fn window(&self) -> crate::app::WindowSpec {
+        crate::app::WindowSpec::default()
+    }
+}
+
+/// A panel keyed as the window's root gives no node of its own, so its
+/// node never takes the root's ID (section 4, rule 4).
+#[test]
+fn a_panel_keyed_as_the_root_shares_no_node_id() {
+    let mut harness = Harness::new(RootKeyed, WindowState::new(Size::new(400.0, 300.0)), Instant::now());
+    let mono = &mut crate::layout::tests::Mono::default();
+    harness.lay_out(mono);
+    let tree = harness.accessibility_tree(mono);
+    let mut ids: Vec<_> = tree.nodes.iter().map(|(id, _)| *id).collect();
+    let all = ids.len();
+    ids.sort_unstable_by_key(|id| id.0);
+    ids.dedup();
+    assert_eq!(ids.len(), all, "no node ID twice");
+    let root = tree.tree.as_ref().expect("a whole tree").root;
+    let window = tree
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == root)
+        .expect("the root")
+        .1
+        .clone();
+    assert!(!window.children().contains(&root), "the root is not its own child");
+}

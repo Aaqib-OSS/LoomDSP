@@ -40,8 +40,10 @@
 
 use crate::{App, Message};
 use loom_canvas::{CanvasInput, CanvasModel, CanvasRenderer, FrameCache, Reaction};
-use loom_ui::{Custom, CustomEvent, CustomGpu, CustomKind, Gpu, Layer, Moment, Out, Pass, Used};
-use loom_ui_core::{Cursor, Event, Point, PointerEvent, UiId};
+use loom_ui::{
+    AccessRequest, Custom, CustomEvent, CustomGpu, CustomKind, CustomNodes, Gpu, Layer, Moment, Out, Pass, Used,
+};
+use loom_ui_core::{Cursor, Event, IdKey, Point, PointerEvent, Rect, UiId};
 use std::time::Instant;
 
 /// The shortcut keys the canvas hears on its next sync, numbered so the
@@ -83,6 +85,17 @@ pub(crate) fn canvas_id() -> UiId {
     UiId::panel("canvas")
 }
 
+/// The focus stop `id` names, as the app keeps its copy of the focus: the
+/// canvas for any part inside it, whose focused part the app follows by
+/// the canvas's own events (`a11y.focus`, the selection), else `id`.
+pub(crate) fn focus_stop(id: &UiId) -> UiId {
+    if id.is_under(&canvas_id()) {
+        canvas_id()
+    } else {
+        id.clone()
+    }
+}
+
 /// The canvas's state, which the runtime keeps by [`canvas_id`].
 pub(crate) struct CanvasElement {
     /// Its input state: the camera, focus, gestures, and timing.
@@ -112,6 +125,26 @@ pub(crate) struct CanvasElement {
     /// was ticked for already. The edit group's deadline is the app's and
     /// moves only in the update after the tick (`EditGroupDue`).
     ticked: Option<Instant>,
+    /// The focused part's path under the canvas's UI ID, with what it was
+    /// worked out from ([`FocusKey`]). The runtime asks before every update
+    /// ([`Custom::focused_inner`]), and the IDs come from the snapshot, so
+    /// the answer is kept until what decides it changes.
+    focused: std::cell::RefCell<Option<(FocusKey, Option<Vec<IdKey>>)>>,
+}
+
+/// What decides which canvas node has the focus, and its UI ID: the scene
+/// and the level shown, the selection, the focused control, the port the
+/// Outline follows, the open value field, and whether a panel covers the
+/// canvas.
+#[derive(Debug, Clone, PartialEq)]
+struct FocusKey {
+    scene: u64,
+    level: u64,
+    selection: Vec<u32>,
+    control: Option<(u32, usize)>,
+    port: Option<loom_canvas::PortRef>,
+    typed: Option<(u32, usize)>,
+    covered: bool,
 }
 
 impl CanvasElement {
@@ -134,7 +167,47 @@ impl CanvasElement {
             last_now: None,
             modifiers: loom_ui_core::Modifiers::NONE,
             ticked: None,
+            focused: std::cell::RefCell::new(None),
         }
+    }
+
+    /// What decides the focused part now ([`FocusKey`]).
+    fn focus_key(&self, app: &App) -> FocusKey {
+        let typed = self
+            .input
+            .typed_field(&app.canvas_model(), Rect::default())
+            .map(|typed| (typed.module, typed.widget));
+        FocusKey {
+            scene: app.session.scene.generation(),
+            level: app.session.level_key,
+            selection: app.session.selection.iter().copied().collect(),
+            control: app.a11y.focus(),
+            port: app.session.outline.focus_port,
+            typed,
+            covered: !app.pointer_reaches_window(),
+        }
+    }
+
+    /// The focused part's UI ID: the open value field, the control with the
+    /// keys, the port the Outline follows, or else the one selected tile.
+    /// `None` with none of them, or with a panel over the canvas: the
+    /// canvas's own node has the focus then.
+    fn focused_part(&self, app: &App) -> Option<UiId> {
+        let snapshot = app.ui_snapshot();
+        let ids = app.a11y_widget_ids(&snapshot);
+        if ids.is_covered() {
+            return None;
+        }
+        let typed = self.input.typed_field(&app.canvas_model(), Rect::default());
+        crate::a11y::tree::canvas_focus(&snapshot, &ids, typed.as_ref()).or_else(|| {
+            let mut selected = app.session.selection.iter();
+            match (selected.next(), selected.next()) {
+                (Some(&module), None) if snapshot.tiles.iter().any(|tile| tile.id == module) => {
+                    Some(crate::a11y::tree::tile_id(module))
+                }
+                _ => None,
+            }
+        })
     }
 
     /// Builds the canvas's frame as the window's prepare does, and drops
@@ -284,6 +357,47 @@ impl Custom<App> for CanvasElement {
         self.input.cursor(&app.canvas_model(), over)
     }
 
+    /// Focuses the part at `rest`, for a focus effect that named it, as a
+    /// screen reader's Focus on its node does: the app sets which control
+    /// has the keys and which port is followed, so the canvas sends that,
+    /// and answers whether the part is one it can focus (ui-layer.md,
+    /// section 9, rule 6).
+    fn focus_inner(&mut self, app: &App, rest: &[IdKey], out: &mut Out<'_, Message>) -> bool {
+        let id = rest.iter().cloned().fold(canvas_id(), UiId::with);
+        if !app.canvas_part_takes_focus(&id) {
+            return false;
+        }
+        out.send(Message::FocusCanvasPart(id));
+        true
+    }
+
+    /// The focused tile, control, port, or value field, as a path under the
+    /// canvas's UI ID, so the tree reports the focus on that node and the
+    /// app hears it (ui-layer.md, section 9, rule 6).
+    fn focused_inner(&self, app: &App) -> Option<Vec<IdKey>> {
+        let key = self.focus_key(app);
+        if let Some((kept, path)) = self.focused.borrow().as_ref()
+            && *kept == key
+        {
+            return path.clone();
+        }
+        let canvas = canvas_id();
+        let path = self
+            .focused_part(app)
+            .map(|id| id.keys()[canvas.keys().len()..].to_vec());
+        *self.focused.borrow_mut() = Some((key, path.clone()));
+        path
+    }
+
+    /// The canvas marks its focused control, port, or selected tiles
+    /// itself, several tiles included, so the runtime draws no ring around
+    /// the whole canvas. With no part, the canvas lets the focus go
+    /// (`App::canvas_takes_focus`), and a ring would show if it kept it
+    /// (WCAG 2.2, SC 2.4.7).
+    fn draws_own_focus(&self, app: &App) -> bool {
+        app.canvas_has_a_part()
+    }
+
     fn next_deadline(&self, app: &App) -> Option<Instant> {
         let own = self
             .input
@@ -295,6 +409,85 @@ impl Custom<App> for CanvasElement {
 
     fn animating(&self, app: &App) -> bool {
         self.input.animating(&app.canvas_model())
+    }
+
+    /// The tiles, their widgets and ports, the typed value field, and the
+    /// patch map, as a screen reader is given them (`access.rs`). Built
+    /// only while nodes are wanted: a screen reader listens, or a test
+    /// reads the tree, so the canvas costs nothing otherwise.
+    fn access(&self, app: &App, bounds: Rect, nodes: &mut CustomNodes) {
+        if !app.a11y.nodes_wanted() {
+            return;
+        }
+        let view = self.input.view(bounds);
+        let typed = self.input.typed_field(&app.canvas_model(), bounds);
+        let snapshot = app.ui_snapshot();
+        let ids = app.a11y_canvas_ids(&snapshot, Some(view));
+        access::canvas_nodes(&snapshot, &view, typed.as_ref(), &ids, nodes);
+    }
+
+    /// What the canvas's nodes read beyond live values, as one number:
+    /// whether nodes are wanted, the generations of the scene and the patch
+    /// map, where the canvas looks, its open value field, and whether a
+    /// panel covers it. A change builds the nodes at once. A debug build
+    /// checks that nodes built with the same numbers are the same
+    /// (`loom-ui`'s `build_custom_nodes`).
+    fn access_version(&self, app: &App) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let wanted = app.a11y.nodes_wanted();
+        wanted.hash(&mut hash);
+        if wanted {
+            app.session.scene.generation().hash(&mut hash);
+            // Controls' values and text: a knob a screen reader turns is
+            // sent at once.
+            app.session.values.steady_generation().hash(&mut hash);
+            app.session.patch_map.generation.hash(&mut hash);
+            app.map_view().is_some().hash(&mut hash);
+            app.pointer_reaches_window().hash(&mut hash);
+            let camera = self.input.view(Rect::default()).camera;
+            (
+                camera.origin.x.to_bits(),
+                camera.origin.y.to_bits(),
+                camera.zoom.to_bits(),
+            )
+                .hash(&mut hash);
+            if let Some(typed) = self.input.typed_field(&app.canvas_model(), Rect::default()) {
+                (typed.module, typed.widget, &typed.text, typed.caret, typed.anchor).hash(&mut hash);
+            }
+        }
+        hash.finish()
+    }
+
+    /// The live values the canvas's nodes show, as one number: the live
+    /// generation of the panel values (a meter's reading, a light, a
+    /// readout) and the scope traces' generation. These move many times a
+    /// second while audio plays, so the runtime builds the nodes for them
+    /// at most every 250 ms (section 7, rule 7).
+    fn live_version(&self, app: &App) -> u64 {
+        if !app.a11y.nodes_wanted() {
+            return 0;
+        }
+        app.session.values.live_generation() ^ app.session.traces.generation().rotate_left(32)
+    }
+
+    /// A screen reader's request on one of the canvas's nodes: the app
+    /// carries it out as the same messages a pointer or a key sends
+    /// (section 7, rule 6), so it goes to the app whole, with the part's
+    /// UI ID. Focus never comes here; it reaches the app as before.
+    fn access_action(
+        &mut self,
+        _app: &App,
+        rest: &[IdKey],
+        request: &AccessRequest,
+        out: &mut Out<'_, Message>,
+    ) -> bool {
+        let id = rest.iter().cloned().fold(canvas_id(), UiId::with);
+        out.send(Message::A11y(crate::a11y::Event::Canvas {
+            id,
+            request: request.clone(),
+        }));
+        true
     }
 
     fn gpu(&self) -> Option<&dyn CustomGpu<App>> {
@@ -411,11 +604,24 @@ pub(crate) fn live_typed<M>(app: &App, cx: &loom_ui::Context<'_, M>) -> Option<l
 impl App {
     /// Adds the canvas's panel: one custom element, with no key of its own,
     /// so it takes the panel's UI ID, which is the same at every level.
+    ///
+    /// Its node is the "Patch canvas" group (`access.rs`), which names the
+    /// level shown inside a sub-patch.
     pub(crate) fn canvas_panel(&self, view: &mut loom_ui::View) {
-        view.panel_with(canvas_id(), Layer::Panels, &(), |_| {
+        let level = self
+            .crumbs()
+            .into_iter()
+            .find(|crumb| crumb.current)
+            .map(|crumb| crumb.text);
+        view.panel_with(canvas_id(), Layer::Panels, &level, |level| {
+            // A focus stop that Tab passes over: Tab reaches the canvas as
+            // the window's home, and a press, a screen reader's Focus, or a
+            // focus effect focuses it (ui-layer.md, section 6, rule 2).
             loom_ui::Element::custom(CANVAS)
                 .width(loom_ui::Length::FILL)
                 .height(loom_ui::Length::FILL)
+                .focus_target()
+                .access(canvas_access(level.as_deref()))
         });
     }
 
@@ -482,6 +688,10 @@ impl App {
         model
     }
 }
+
+pub(crate) mod access;
+
+pub(crate) use access::{canvas_access, canvas_nodes};
 
 #[cfg(test)]
 mod tests;

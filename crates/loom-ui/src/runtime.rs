@@ -50,6 +50,12 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// How many focus reports in a row one message may lead to: the report of
+/// its own focus move, and of the moves the updates that hear them make.
+/// An app that answers each report with another move would otherwise never
+/// let the batch go on.
+const FOCUS_REPORTS: usize = 4;
+
 /// What the driver should do after a turn.
 ///
 /// # Drawing
@@ -159,6 +165,12 @@ pub struct Runtime<A: App> {
     saved_focus: Vec<(Layer, UiId, bool)>,
     /// What is hovered and pressed among the runtime's own elements.
     pointer: Pointer,
+    /// The accessibility tree: the window's one table of node IDs, and
+    /// what the screen reader was last sent (section 7).
+    access: crate::access_tree::AccessTree,
+    /// The input layer and the owner of the input at the last send, so a
+    /// change of who takes the input sends the tree again.
+    access_input: (Layer, Option<UiId>),
     /// The text field that had focus when the runtime last looked, so it
     /// can tell the app when focus leaves it ([`FieldEvent::Left`]).
     field_focus: Option<UiId>,
@@ -201,6 +213,8 @@ impl<A: App> Runtime<A> {
             focus: Focus::default(),
             saved_focus: Vec::new(),
             pointer: Pointer::default(),
+            access: crate::access_tree::AccessTree::default(),
+            access_input: (Layer::Canvas, None),
             field_focus: None,
             paste_answers: mpsc::channel(),
             pasted: VecDeque::new(),
@@ -382,7 +396,18 @@ impl<A: App> Runtime<A> {
     /// changed size, and those whose shrink slot's child changed size. A
     /// driver calls it before it draws, and before it reads bounds or hits.
     pub fn lay_out(&mut self, text: &mut dyn TextMeasure) {
+        let laid = self.counts.panels_laid_out;
+        let built = self.counts.custom_node_builds;
         self.panels().lay_out(text);
+        // A panel laid out again, or a custom element's nodes built again,
+        // changes what the tree reports: the next turn sends it, and the
+        // loop wakes for it while a screen reader listens.
+        if self.counts.panels_laid_out != laid || self.counts.custom_node_builds != built {
+            self.access.dirty = true;
+        }
+        if self.access.active && self.access.dirty {
+            self.waker().nudge();
+        }
         // A select that left the layout, scrolled out of view, or changed
         // its options closes its list at once, and one that moved has its
         // list built again where it is now, so no stale list is drawn.
@@ -502,10 +527,65 @@ impl<A: App> Runtime<A> {
         self.panels.text_bounds(text)
     }
 
-    /// The nodes of the runtime's own elements, as last laid out, with IDs
-    /// from `ids`, as [`Context::access_nodes`](crate::Context::access_nodes)
-    /// gives them inside a turn.
-    pub fn access_nodes(&self, ids: &mut loom_ui_core::IdTable) -> crate::AccessNodes {
+    /// Builds the accessibility tree and hands the driver what changed,
+    /// when a screen reader listens, something the tree reports may have
+    /// changed, and the panels are laid out as the view now stands. A tree
+    /// a layout still owes waits for it: the layout wakes the loop
+    /// ([`Runtime::lay_out`]).
+    fn send_tree(&mut self, now: Instant, driver: &mut impl Driver<A::Message>) {
+        if !self.access.active || self.exited {
+            return;
+        }
+        // Live changes the cap held back are due: build again to send them.
+        if self.access.live_due.is_some_and(|due| due <= now) {
+            self.access.dirty = true;
+        }
+        let input = (self.app.input().layer, self.app.access_owner());
+        if input != self.access_input {
+            self.access_input = input;
+            self.access.dirty = true;
+        }
+        // A panel whose model changed, which a frame lays out through
+        // `Runtime::parts` with no `Runtime::lay_out`, and a focus move the
+        // app answered with no message, change what the tree reports with
+        // nothing else marking it. A layout that changed nothing, as every
+        // frame's does, builds nothing. A custom element's nodes built
+        // again at a layout mark the next turn themselves, only when they
+        // differ (`build_custom_nodes_later`).
+        let from = Some((
+            self.counts.panels_changed,
+            self.panels.live.version(),
+            self.panels().focused_part(),
+        ));
+        // Only the live value table moved, and the cap would hold what moved:
+        // there is nothing to send yet, so build when the cap ends, not for
+        // every reading (section 3, rule 7; section 7, rule 7).
+        let only_live = !self.access.dirty
+            && self
+                .access
+                .built_from
+                .as_ref()
+                .zip(from.as_ref())
+                .is_some_and(|(built, now)| built.0 == now.0 && built.2 == now.2 && built.1 != now.1);
+        if only_live && let Some(due) = self.access.live_wait(now) {
+            self.access.live_due = Some(due);
+            return;
+        }
+        if from != self.access.built_from {
+            self.access.dirty = true;
+        }
+        if !self.access.dirty || !self.panels.is_settled(self.window.size) {
+            return;
+        }
+        self.access.dirty = false;
+        let parts = self.tree_parts();
+        let (whole, changes) = self.access.send(parts, now);
+        self.access.built_from = from;
+        driver.accessibility(whole, changes);
+    }
+
+    /// What a build of the tree reads now.
+    fn tree_parts(&mut self) -> crate::access_tree::Parts {
         let focused = self.focus.id().map(|id| {
             if self.customs.is_custom(id) {
                 self.customs.focused_part(&self.app, id)
@@ -513,7 +593,76 @@ impl<A: App> Runtime<A> {
                 id.clone()
             }
         });
-        self.panels.access_nodes(ids, self.window.scale, focused.as_ref())
+        let nodes = self
+            .panels
+            .access_nodes(&mut self.access.ids.borrow_mut(), self.window.scale, focused.as_ref());
+        let title = self.spec.as_ref().map_or_else(String::new, |spec| spec.title.clone());
+        crate::access_tree::Parts {
+            nodes,
+            title,
+            input: self.app.input().layer,
+            owner: self.app.access_owner(),
+            app_focus: self.app.access_focus(),
+            field_focused: self.focus.id().is_some_and(|id| self.panels.fields.has(id)),
+        }
+    }
+
+    /// The accessibility tree as a screen reader would be sent it now,
+    /// built from what is laid out, for a harness or a test that reads it.
+    /// It counts nothing as sent: what the driver is sent next is the same
+    /// as with no read.
+    pub fn accessibility_tree(&mut self) -> accesskit::TreeUpdate {
+        self.check_laid_out();
+        let parts = self.tree_parts();
+        self.access.whole(parts).0
+    }
+
+    /// The node ID the tree gives the element with UI ID `id`: for a test
+    /// or a harness that acts on a node as a screen reader would.
+    /// An element the table holds keeps its ID and is not marked as seen,
+    /// so asking never keeps a gone element in the table.
+    pub fn node_id(&self, id: &UiId) -> accesskit::NodeId {
+        let known = self.access.ids.borrow().lookup(id);
+        accesskit::NodeId(known.unwrap_or_else(|| self.access.ids.borrow_mut().number(id)))
+    }
+
+    /// The UI ID of the node `node` names, if the tree holds it.
+    pub fn node_ui_id(&self, node: accesskit::NodeId) -> Option<UiId> {
+        self.access.ids.borrow().id(node.0).cloned()
+    }
+
+    /// True while a screen reader listens.
+    pub fn reader_active(&self) -> bool {
+        self.access.active
+    }
+
+    /// Gives every element inside `outer` a new node ID, and keeps
+    /// `outer`'s: for what an app replaced whole, as New and Open replace
+    /// the canvas's tiles (section 4, rule 4).
+    pub(crate) fn renew_ids(&mut self, outer: &UiId) {
+        self.access.ids.borrow_mut().forget_inside(outer);
+        // Converted parts inside it hold the old node IDs: convert them
+        // again, so the new numbers reach the tree.
+        self.panels
+            .part_cache
+            .borrow_mut()
+            .retain(|owner, _| !(owner.is_under(outer) || outer.is_under(owner)));
+        self.access.dirty = true;
+    }
+
+    /// The nodes of the runtime's own elements, as last laid out, with IDs
+    /// from `ids`, as [`Context::access_nodes`](crate::Context::access_nodes)
+    /// gives them inside a turn.
+    pub fn access_nodes(&self) -> crate::AccessNodes {
+        let focused = self.focus.id().map(|id| {
+            if self.customs.is_custom(id) {
+                self.customs.focused_part(&self.app, id)
+            } else {
+                id.clone()
+            }
+        });
+        self.panels
+            .access_nodes(&mut self.access.ids.borrow_mut(), self.window.scale, focused.as_ref())
     }
 
     /// The nodes of custom elements that break section 7, rule 2, as a
@@ -548,7 +697,7 @@ impl<A: App> Runtime<A> {
     /// under an open question or panel (section 6, rule 3). What paints the
     /// ring reads the same answer.
     pub fn focus_ring(&self) -> Option<(UiId, Rect)> {
-        shown_ring(&self.panels, &self.app, &self.focus)
+        shown_ring(&self.panels, &self.app, &self.focus, &self.customs)
     }
 
     /// Saves and gives back the runtime's focus around an overlay (section
@@ -623,6 +772,17 @@ impl<A: App> Runtime<A> {
         self.panels.drop_caret_reveal_leaving(self.focus.id(), to);
     }
 
+    /// True while the runtime's focus is on the window's home element and
+    /// Tab passes over it ([`crate::Element::focus_target`]), as on the
+    /// patch canvas: a step from it goes as a step from nothing, as when
+    /// the home element had the keys with no focus of the runtime's
+    /// (section 6, rule 2).
+    fn at_home(&self) -> bool {
+        self.focus
+            .id()
+            .is_some_and(|id| self.app.home().as_ref() == Some(id) && self.panels.skipped_by_tab(id))
+    }
+
     /// Moves the runtime's focus to `to`, from the keyboard or an effect,
     /// so a ring shows, and brings it into view (section 5, rule 12).
     /// Returns true when it changed.
@@ -676,7 +836,9 @@ impl<A: App> Runtime<A> {
         }
         match target {
             FocusTarget::Element(id) if self.panels.stops().contains(id) => self.focus_to(Some(id.clone())),
-            FocusTarget::Next | FocusTarget::Previous if self.focus.id().is_some() => {
+            // A step from the home element Tab passes over is a step from
+            // nothing, as Tab from it is (`Runtime::tab`).
+            FocusTarget::Next | FocusTarget::Previous if self.focus.id().is_some() && !self.at_home() => {
                 match self.focus_step(self.focus.id(), *target == FocusTarget::Previous) {
                     FocusStep::To(stop) => self.focus_to(Some(stop)),
                     FocusStep::PastEnd => self.focus_to(None),
@@ -705,7 +867,7 @@ impl<A: App> Runtime<A> {
     /// sends it: the next stop, out of the order with the key going on,
     /// as past either end by default, or out with a message for the next
     /// turn and the key taken (section 6, rule 3). With nothing
-    /// focused and the canvas not focused, Tab enters
+    /// focused, Tab enters
     /// the first stop and Shift+Tab the last, unless the input layer is
     /// above the panels (section 6, rule 2). Tab with Ctrl held is the
     /// app's region shortcut, never a step (rule 7). Returns whether the
@@ -743,22 +905,35 @@ impl<A: App> Runtime<A> {
             return (false, false);
         }
         let input = self.app.input();
-        if self.focus.id().is_none() {
+        // The window's home element with the focus, when Tab passes over it
+        // and it declined this Tab at step 3: Tab goes on as from nothing,
+        // as when the home element had the keys with no focus of the
+        // runtime's. A home element that is a stop in the order steps as
+        // any stop does.
+        let at_home = self.at_home();
+        if self.focus.id().is_none() || at_home {
             // Forward from nothing goes to the window's home element first,
             // when the app says so: the canvas moves through its controls,
             // and Tab enters the runtime's stops only once it lets Tab go
             // (section 6, rule 2). Shift+Tab from nothing still enters the
-            // runtime's last stop.
+            // runtime's last stop, but not from the home element: it keeps
+            // its Shift+Tab, which goes on to the app's shortcuts.
             let home_first = input.home_first && !modifiers.shift;
-            if home_first {
-                if self.panels().key_to_home(event) {
-                    return (true, false);
-                }
+            if home_first && !at_home && self.panels().key_to_home(event) {
+                return (true, false);
+            }
+            if home_first || at_home {
                 // It declined: this press is not offered to it again.
                 self.home_asked = true;
             }
-            let enters = input.layer <= Layer::Panels && (home_first || !input.canvas_focused);
-            return match self.tab_step(input.layer, modifiers.shift) {
+            let enters = input.layer <= Layer::Panels && (home_first || !at_home);
+            let stops = self
+                .panels
+                .tab_stops(None)
+                .into_iter()
+                .filter(|stop| self.panels.layer_of(stop).is_some_and(|layer| layer >= input.layer))
+                .collect();
+            return match self.step_among(stops, None, modifiers.shift) {
                 FocusStep::To(stop) if enters => (true, self.focus_to(Some(stop))),
                 _ => (false, false),
             };
@@ -922,8 +1097,10 @@ impl<A: App> Runtime<A> {
         let AccessEvent::Action(request) = event else {
             return None;
         };
-        let request_of = crate::custom::AccessRequest::from_kit(request)?;
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
+        let request_of = crate::custom::AccessRequest::from_kit(request, &target, |node| {
+            self.access.ids.borrow().id(node.0).cloned()
+        })?;
         self.panels().custom_action(&target, &request_of)
     }
 
@@ -937,7 +1114,7 @@ impl<A: App> Runtime<A> {
         ) {
             return None;
         }
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
         let field = self.panels.fields.owner_of(&target)?.clone();
         // A SetValue the app commits whole is the app's; the field's
         // selection and partial replacement stay the runtime's.
@@ -951,7 +1128,7 @@ impl<A: App> Runtime<A> {
             return Some(false);
         }
         let place = |node: accesskit::NodeId, index: usize| {
-            let id = self.app.access_target(node)?;
+            let id = self.access.ids.borrow().id(node.0).cloned()?;
             Some((crate::field::run_index(&field, &id)?, index))
         };
         let action = match (request.action, &request.data) {
@@ -1145,11 +1322,6 @@ impl<A: App> Runtime<A> {
         let Event::Key(press @ KeyEvent::Pressed { key, .. }) = event else {
             return false;
         };
-        // While the canvas has the keyboard, its keys are its own (section
-        // 6, rule 1), as for every other key step of the runtime's.
-        if self.app.input().canvas_focused {
-            return false;
-        }
         // Escape with a Space held on a button cancels that click first
         // (section 3, rule 4), so it is left to the activation step.
         if *key == Key::Escape && self.live_arm().is_some() {
@@ -1194,7 +1366,7 @@ impl<A: App> Runtime<A> {
         let Some(chosen) = self.panels.radio_chosen(&id) else {
             return (false, false);
         };
-        if self.app.input().canvas_focused || !self.in_input_layer(&id) || !plain(*modifiers) {
+        if !self.in_input_layer(&id) || !plain(*modifiers) {
             return (false, false);
         }
         let ring = !self.focus.ring;
@@ -1251,7 +1423,7 @@ impl<A: App> Runtime<A> {
         let Some((select, _, _)) = self.panels.select_of(&id) else {
             return (false, false);
         };
-        if select.options.is_empty() || self.app.input().canvas_focused || !self.in_input_layer(&id) {
+        if select.options.is_empty() || !self.in_input_layer(&id) {
             return (false, false);
         }
         let ring = !self.focus.ring;
@@ -1321,7 +1493,7 @@ impl<A: App> Runtime<A> {
         let AccessEvent::Action(request) = event else {
             return None;
         };
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
         if let Some(index) = crate::select::option_index(&target) {
             if request.action != KitAction::Click {
                 return None;
@@ -1394,7 +1566,7 @@ impl<A: App> Runtime<A> {
         };
         let input = self.app.input();
         let covered = self.panels.layer_of(&open.id).is_none_or(|layer| layer < input.layer);
-        if gone || covered || input.canvas_focused || self.focus.id() != Some(&open.id) {
+        if gone || covered || self.focus.id() != Some(&open.id) {
             self.panels().close_select();
             return;
         }
@@ -1440,7 +1612,7 @@ impl<A: App> Runtime<A> {
             .panels
             .access_of(&id)
             .is_some_and(crate::access::Access::is_disabled);
-        if off || self.app.input().canvas_focused || !self.in_input_layer(&id) {
+        if off || !self.in_input_layer(&id) {
             return (false, false);
         }
         let from = self.pointer.slide.key_base(&id, slider.position());
@@ -1470,7 +1642,7 @@ impl<A: App> Runtime<A> {
             KitAction::Decrement => false,
             _ => return None,
         };
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
         let (slider, _) = self.panels.slider_of(&target)?;
         let off = self
             .panels
@@ -1506,7 +1678,7 @@ impl<A: App> Runtime<A> {
         let Some(line) = self.panels.scroll_line(&id) else {
             return (false, false);
         };
-        if self.app.input().canvas_focused || !self.in_input_layer(&id) {
+        if !self.in_input_layer(&id) {
             return (false, false);
         }
         let Some(change) = scroll_change(*key, *modifiers) else {
@@ -1529,7 +1701,7 @@ impl<A: App> Runtime<A> {
         let Some(id) = self.focus.id().cloned() else {
             return false;
         };
-        if self.app.input().canvas_focused || !self.in_input_layer(&id) {
+        if !self.in_input_layer(&id) {
             return false;
         }
         let Some(change) = scroll_change(*key, *modifiers) else {
@@ -1553,7 +1725,7 @@ impl<A: App> Runtime<A> {
         ) {
             return None;
         }
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
         if request.action == KitAction::ScrollIntoView {
             if !self.panels.in_container(&target) {
                 return None;
@@ -1597,7 +1769,7 @@ impl<A: App> Runtime<A> {
         if request.action != KitAction::ShowContextMenu {
             return None;
         }
-        let target = self.app.access_target(request.target_node)?;
+        let target = self.access.ids.borrow().id(request.target_node.0).cloned()?;
         if !self.panels.has_context_menu(&target) {
             return None;
         }
@@ -1859,7 +2031,28 @@ impl<A: App> Runtime<A> {
                     Some(changed) => redraw |= changed,
                     None => match self.scroll_action(&event) {
                         Some(moved) => redraw |= moved,
-                        None => batch.extend(self.app.accessibility_event(&event)),
+                        None => {
+                            // A screen reader's start and departure are the
+                            // runtime's too: it builds the tree only while
+                            // one listens.
+                            match &event {
+                                AccessEvent::Activated => self.access.activate(),
+                                AccessEvent::Deactivated => self.access.deactivate(),
+                                _ => {}
+                            }
+                            // A request on a node the tree holds reaches the
+                            // app with its UI ID.
+                            let event = match event {
+                                AccessEvent::Action(request) => {
+                                    match self.access.ids.borrow().id(request.target_node.0).cloned() {
+                                        Some(target) => AccessEvent::Request { request, target },
+                                        None => AccessEvent::Action(request),
+                                    }
+                                }
+                                event => event,
+                            };
+                            batch.extend(self.app.accessibility_event(&event));
+                        }
                     },
                 },
             },
@@ -1907,7 +2100,7 @@ impl<A: App> Runtime<A> {
         redraw |= self.customs.take_redraw();
         // A custom element whose nodes changed builds them again, before
         // the app is asked for its tree (section 9, rule 3).
-        reported |= self.panels().build_custom_nodes();
+        reported |= self.panels().build_custom_nodes(Some(now));
         // An overlay an update opened closes a select's list under it, and
         // a list that opened, closed, or moved its highlight changes what
         // the tree reports: its expanded state and active descendant.
@@ -1960,6 +2153,7 @@ impl<A: App> Runtime<A> {
         // left; what it sends runs on the next turn.
         self.panels().report_custom_left();
         let report = self.panels().focus_report();
+        let focus_moved = report.is_some();
         self.drain_queue();
         let sent = self.customs.take_sent();
         self.pending.extend(sent);
@@ -1973,6 +2167,11 @@ impl<A: App> Runtime<A> {
         let custom = self.customs.schedule(&self.app);
         self.customs.plan(custom);
         let redraw_asked = self.customs.redraw_asked();
+        // What the tree reports may have changed: send what did.
+        if reported || focus_moved {
+            self.access.dirty = true;
+        }
+        self.send_tree(now, driver);
         Next {
             draw,
             again: !self.exited
@@ -1986,8 +2185,13 @@ impl<A: App> Runtime<A> {
             } else {
                 // The app's deadline, a slider's group of keys closing, or
                 // a custom element's deadline, whichever is soonest.
+                // The tree's live changes the cap holds back, too, while
+                // still ahead: one already due waits for the layout that
+                // lets the tree be sent, which nudges the loop itself, so a
+                // past deadline never spins the loop.
                 let app = self.deadline.as_ref().map(|deadline| deadline.at);
-                [app, self.pointer.slide.deadline(), custom.deadline]
+                let live = self.access.live_due.filter(|due| self.access.active && *due > now);
+                [app, self.pointer.slide.deadline(), custom.deadline, live]
                     .into_iter()
                     .flatten()
                     .min()
@@ -2040,10 +2244,17 @@ impl<A: App> Runtime<A> {
             // A focus an update's effects moved is the next thing the app
             // hears, before the turn's other messages, as a focus an event
             // moved is the first (`App::focus_moved`): the app's copy of the
-            // focus is then never behind while it handles one.
-            if !self.exited
-                && let Some(report) = self.panels().focus_report()
-            {
+            // focus is then never behind while it handles one. The update
+            // that hears it may move the focus again, as an app that puts
+            // the focus on its home element when nothing has it does, so it
+            // is told again, a few times at most.
+            for _ in 0..FOCUS_REPORTS {
+                if self.exited {
+                    break;
+                }
+                let Some(report) = self.panels().focus_report() else {
+                    break;
+                };
                 *updates += 1;
                 redraw |= self.update(report, now, driver);
             }
@@ -2189,8 +2400,21 @@ impl<A: App> Runtime<A> {
     /// message for it.
     fn window_event(&mut self, event: WindowEvent, batch: &mut Vec<A::Message>) {
         match &event {
-            WindowEvent::Resized(size) => self.window.size = *size,
-            WindowEvent::ScaleChanged(scale) => self.window.scale = *scale,
+            WindowEvent::Resized(size) => {
+                // A resize is a layout: bounds and what is cut away move.
+                if self.window.size != *size {
+                    self.access.dirty = true;
+                }
+                self.window.size = *size;
+            }
+            WindowEvent::ScaleChanged(scale) => {
+                // Every bound in the tree is in physical pixels (section 7,
+                // rule 8): a new scale sends them again.
+                if self.window.scale != *scale {
+                    self.access.dirty = true;
+                }
+                self.window.scale = *scale;
+            }
             WindowEvent::Focused(focused) => {
                 self.window.focused = *focused;
                 if !focused {
@@ -2234,6 +2458,8 @@ impl<A: App> Runtime<A> {
             window: self.window,
             panels: Some(&self.panels),
             customs: Some(&self.customs),
+            ids: Some(&self.access.ids),
+            focus_waits: self.focus.wanted.is_some(),
         };
         let effects = self.app.update(message, &cx);
         let mut redraw = false;
@@ -2322,6 +2548,10 @@ impl<A: App> Runtime<A> {
                     self.panels().cancel_capture();
                 }
                 Effect::Accessibility { whole, changes } => driver.accessibility(whole, changes),
+                Effect::RenewIds(outer) => self.renew_ids(&outer),
+                // A new live value repaints the element that shows it and
+                // rebuilds no panel; the tree's next send reads it.
+                Effect::LiveText(id, text) => redraw |= self.panels.live.set_text(id, text),
                 Effect::Quit => {
                     self.exited = true;
                     driver.exit();
@@ -2389,7 +2619,11 @@ impl<A: App> Runtime<A> {
         self.counts.duplicate_keys += synced.dropped;
         self.view = Some(view);
         // A new order of panels, or a panel in another slot, is drawn
-        // differently even when no model changed.
+        // differently even when no model changed, and read in another
+        // order by a screen reader: the next send builds the tree again.
+        if synced.composition {
+            self.access.dirty = true;
+        }
         changed > 0 || synced.composition
     }
 }
@@ -2398,9 +2632,15 @@ impl<A: App> Runtime<A> {
 /// 6, rule 3): the keyboard put the focus there, and the element is in a
 /// layer that takes input, so no ring shows under an open question or
 /// panel. One answer for [`Runtime::focus_ring`] and for painting.
-pub(crate) fn shown_ring<A: App>(window: &Window, app: &A, focus: &crate::focus::Focus) -> Option<(UiId, Rect)> {
+pub(crate) fn shown_ring<A: App>(
+    window: &Window,
+    app: &A,
+    focus: &crate::focus::Focus,
+    customs: &crate::custom::Customs<A>,
+) -> Option<(UiId, Rect)> {
     let id = focus.id().filter(|_| focus.ring)?;
-    if !in_input_layer(window, app, id) {
+    // A custom element that draws its own focus has no ring around it.
+    if !in_input_layer(window, app, id) || customs.draws_own_focus(app, id) {
         return None;
     }
     Some((id.clone(), window.bounds(id)?))
@@ -2451,9 +2691,7 @@ impl Activation {
 /// both ask, so an element that stopped being clickable while Space was
 /// held clicks nothing.
 pub(crate) fn activatable<A: App>(window: &Window, app: &A, id: &UiId) -> Option<Activation> {
-    // While the canvas has the keyboard, its keys are its own (section 6,
-    // rule 1): no element of ours is activated by them.
-    if app.input().canvas_focused || !in_input_layer(window, app, id) {
+    if !in_input_layer(window, app, id) {
         return None;
     }
     let access = window.access_of(id)?;

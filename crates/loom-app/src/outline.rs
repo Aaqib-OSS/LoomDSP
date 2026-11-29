@@ -194,7 +194,7 @@ impl State {
 }
 
 /// Enabled Inspector fields and controls in the model's reading order.
-fn inspector_stops(items: &[crate::a11y::items::Item]) -> Vec<&crate::a11y::items::Item> {
+fn inspector_stops(items: &[crate::panel_actions::Item]) -> Vec<&crate::panel_actions::Item> {
     let mut stops = Vec::new();
     for item in items {
         if item.enabled
@@ -591,7 +591,7 @@ impl App {
         // A row of the tree has the runtime's focus: the tree's own keys
         // came by `outline_panel_key`, and the rest (type-ahead, the
         // brackets) are heard here.
-        if (self.focus.is_some() && !self.focus_on_outline()) || self.session.value_draft.is_some() {
+        if (self.part_focus().is_some() && !self.focus_on_outline()) || self.session.value_draft.is_some() {
             return false;
         }
         if !outline
@@ -645,10 +645,12 @@ impl App {
     fn cycle_region(&mut self, back: bool) {
         use crate::matrix::Tab;
         let toolbar = self.toolbar_has_focus();
+        // A part of the runtime's other than the canvas: the right column's.
+        let part = self.part_focus().is_some();
         let state = &mut self.session.outline;
         let current = if toolbar {
             2
-        } else if state.active || state.inspector_action.is_some() || self.focus.is_some() {
+        } else if state.active || state.inspector_action.is_some() || part {
             1
         } else {
             0
@@ -691,7 +693,7 @@ impl App {
             self.effect(loom_ui::Effects::redraw());
             return;
         }
-        if self.focus.is_some() {
+        if self.part_focus().is_some() {
             self.effect(loom_ui::Effects::unfocus());
         }
         if next == 0 {
@@ -718,7 +720,7 @@ impl App {
                 .outline
                 .last_inspector
                 .as_ref()
-                .filter(|id| crate::a11y::items::find(&panel, id).is_some_and(|item| item.enabled));
+                .filter(|id| crate::panel_actions::find(&panel, id).is_some_and(|item| item.enabled));
             let stop = saved
                 .cloned()
                 .or_else(|| {
@@ -788,7 +790,7 @@ impl App {
     }
 
     /// Takes a real text field by a focus effect, or a keyboard-operable action.
-    fn focus_inspector_stop(&mut self, item: &crate::a11y::items::Item) {
+    fn focus_inspector_stop(&mut self, item: &crate::panel_actions::Item) {
         self.session.outline.last_inspector = Some(item.id.clone());
         self.effect(loom_ui::Effects::scroll_into_view(item.id.clone()));
         if let Some(part) = item.focus.clone() {
@@ -801,7 +803,7 @@ impl App {
 
     /// Activates an inspector stop that has no toolkit text field.
     fn inspector_action_key(&mut self, key: &Key) -> bool {
-        use crate::a11y::items;
+        use crate::panel_actions as items;
         use accesskit::Action;
         let panel = crate::inspector::access::items(&self.inspector_model());
         let id = self.session.outline.inspector_action.as_ref();

@@ -308,6 +308,10 @@ pub(crate) enum Kind {
         /// It is a radio's note, in the panel style's quiet colour when it
         /// sets none of its own.
         quiet: bool,
+        /// Its words come from the runtime's live value table, by its UI
+        /// ID, and `text` is a sample of the widest it shows, which layout
+        /// measures ([`Element::live_text`]).
+        live: bool,
     },
     /// A text field: the app's text, edited in place ([`crate::field`]),
     /// on one line, or on many for a text area.
@@ -461,7 +465,11 @@ pub struct Element {
     pub(crate) focusable: bool,
     /// A focus stop while turned off too ([`Element::focusable_while_off`]).
     pub(crate) focusable_while_off: bool,
+    /// A focus stop that Tab and Shift+Tab pass over ([`Element::focus_target`]).
+    pub(crate) skipped_by_tab: bool,
     pub(crate) access: Option<Access>,
+    /// What the panel is to a screen reader, on its root ([`Element::panel_node`]).
+    pub(crate) panel_access: Option<Access>,
     pub(crate) hover: Option<String>,
     /// For a scroll container, the focus stop whose unused scroll keys move
     /// it ([`Element::keys_from`]).
@@ -505,7 +513,9 @@ impl Element {
             look: Look::default(),
             focusable: false,
             focusable_while_off: false,
+            skipped_by_tab: false,
             access: None,
+            panel_access: None,
             hover: None,
             keys_from: None,
             scrolls_from_keys: false,
@@ -535,6 +545,23 @@ impl Element {
         Self::new(Kind::Stack, children.into_iter().collect())
     }
 
+    /// A piece of text whose words move while audio plays, such as a load
+    /// reading: they come from the runtime's live value table, by this
+    /// element's UI ID, which the app writes with
+    /// [`Effects::live_text`](crate::Effects::live_text) (ui-layer.md, section
+    /// 3, rule 7). A new value repaints it and rebuilds no panel. Its size is
+    /// `sample`'s, the widest text it shows, so a new value never moves what
+    /// is around it: the app keeps what it writes within the sample, and a
+    /// debug build checks. Its node's value is the table's text too. It
+    /// needs a key.
+    pub fn live_text(sample: impl Into<String>, style: TextStyle) -> Self {
+        let mut element = Self::text(sample, style);
+        if let Kind::Text { live, .. } = &mut element.kind {
+            *live = true;
+        }
+        element
+    }
+
     /// `text`, set in `style`, on one line.
     pub fn text(text: impl Into<String>, style: TextStyle) -> Self {
         Self::new(
@@ -546,6 +573,7 @@ impl Element {
                 wrap: false,
                 colour: None,
                 quiet: false,
+                live: false,
             },
             Vec::new(),
         )
@@ -584,6 +612,7 @@ impl Element {
                 wrap: true,
                 colour: None,
                 quiet: false,
+                live: false,
             },
             Vec::new(),
         )
@@ -1094,6 +1123,18 @@ impl Element {
         self
     }
 
+    /// As [`Element::focusable`], but Tab and Shift+Tab pass over it, as an
+    /// HTML element with `tabindex="-1"` is passed over: a press, a focus
+    /// effect, or a screen reader's Focus focuses it, and the keys reach
+    /// it as any focused element's (ui-layer.md, section 6, rule 2). For an
+    /// element Tab reaches some other way, as the patch canvas is reached
+    /// as the window's home element ([`App::home`](crate::App::home)).
+    pub fn focus_target(mut self) -> Self {
+        self.focusable = true;
+        self.skipped_by_tab = true;
+        self
+    }
+
     /// As [`Element::focusable`], and still a focus stop while its node is
     /// turned off, for a menu item only (ui-layer.md, section 6, rule 2;
     /// the APG's "Focusability of disabled controls"): its node says it is
@@ -1115,6 +1156,18 @@ impl Element {
     /// `access` breaks section 7, rule 2 ([`Access::problem`]).
     pub fn access(mut self, access: Access) -> Self {
         self.access = Some(access);
+        self
+    }
+
+    /// Says what the panel this element is the root of is, to a screen
+    /// reader: one node with the panel's own UI ID and bounds, around every
+    /// node of the panel and of the panels in its slots (section 7, the
+    /// role table's "Panel"). The toolbar is a toolbar named "Toolbar", a
+    /// dialog a modal dialog named by its title. The element itself stays
+    /// keyless, so it takes no pointer and no focus. Set it on the root
+    /// only; anywhere else it is not read.
+    pub fn panel_node(mut self, access: Access) -> Self {
+        self.panel_access = Some(access);
         self
     }
 

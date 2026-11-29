@@ -156,6 +156,8 @@ struct Root {
     max_height: Option<f32>,
     /// It hears a press outside it.
     closes_outside: bool,
+    /// What the panel is to a screen reader ([`Element::panel_node`]).
+    access: Option<Access>,
 }
 
 /// One element, as the layout keeps it.
@@ -169,6 +171,8 @@ pub(crate) struct Record {
     pub(crate) opaque: bool,
     /// It is a focus stop. Only an element with a UI ID is one.
     pub(crate) focusable: bool,
+    /// Tab passes over it, though it is a stop ([`Element::focus_target`]).
+    pub(crate) skipped_by_tab: bool,
     /// What it is to a screen reader. Only an element with a UI ID has it.
     pub(crate) access: Option<Access>,
     /// Its hover text. Only an element with a UI ID has it.
@@ -313,6 +317,9 @@ pub(crate) struct TextPaint<'a> {
     pub(crate) quiet: bool,
     /// A field's placeholder and its colour, shown while it is empty.
     pub(crate) placeholder: Option<(&'a str, Color)>,
+    /// Its words are the live value table's, and `text` is its sample
+    /// ([`crate::Element::live_text`]).
+    pub(crate) live: bool,
 }
 
 /// What a leaf's node holds: a text, or a slot.
@@ -386,6 +393,8 @@ pub(crate) struct TextLeaf {
     colour: Option<Color>,
     /// It is a radio's note.
     quiet: bool,
+    /// Its words are the live value table's ([`crate::Element::live_text`]).
+    live: bool,
     /// It is a text field's: one line, at least one em wide and one line
     /// tall, so an empty field still has room for its caret and a press.
     field: bool,
@@ -497,6 +506,7 @@ impl Layout {
         self.duplicates = 0;
         let (width, height, max_height) = (root.width, root.height, root.max.1);
         let (placement, closes_outside) = (root.placement.clone(), root.closes_outside);
+        let panel_access = root.panel_access.clone();
         let scope = self.panel.clone();
         let node = self.add(root, None, &scope, Parent::Stack, false);
         self.root = Some(Root {
@@ -506,6 +516,7 @@ impl Layout {
             placement,
             max_height,
             closes_outside,
+            access: panel_access,
         });
         // A container that takes its keys from a stop needs that stop in the
         // panel, which may come after it in the tree.
@@ -527,6 +538,12 @@ impl Layout {
         let (by_id, records) = (&self.by_id, &self.records);
         self.offsets
             .retain(|id, _| by_id.get(id).is_some_and(|index| records[*index].scroll.is_some()));
+    }
+
+    /// What the panel is to a screen reader, when its root says
+    /// ([`Element::panel_node`]).
+    pub(crate) fn panel_access(&self) -> Option<&Access> {
+        self.root.as_ref().and_then(|root| root.access.as_ref())
     }
 
     /// Where the panel goes, when its root says (section 5, rule 13).
@@ -867,6 +884,7 @@ impl Layout {
                 field: leaf.field,
                 quiet: leaf.quiet,
                 placeholder: leaf.placeholder.as_ref().map(|(text, colour)| (text.as_str(), *colour)),
+                live: leaf.live,
             }),
             Leaf::Slot { .. } => None,
         }
@@ -954,6 +972,7 @@ impl Layout {
             look,
             focusable,
             focusable_while_off,
+            skipped_by_tab,
             access,
             hover,
             keys_from,
@@ -978,6 +997,7 @@ impl Layout {
                 wrap,
                 colour,
                 quiet,
+                live,
             } => {
                 links = inline;
                 let leaf = Leaf::Text(TextLeaf {
@@ -987,6 +1007,7 @@ impl Layout {
                     wrap,
                     colour,
                     quiet,
+                    live,
                     field: false,
                     placeholder: None,
                     line: None,
@@ -1010,6 +1031,7 @@ impl Layout {
                     wrap: many,
                     colour: None,
                     quiet: false,
+                    live: false,
                     field: true,
                     placeholder,
                     line: None,
@@ -1091,6 +1113,7 @@ impl Layout {
             node,
             parent,
             focusable: stop,
+            skipped_by_tab: stop && skipped_by_tab,
             access,
             hover,
             slot,
@@ -1205,6 +1228,7 @@ impl Layout {
             node,
             parent: Some(parent),
             focusable: stop,
+            skipped_by_tab: false,
             access,
             hover: None,
             slot: None,

@@ -57,6 +57,8 @@
 //!   deadline is near.
 
 pub mod access;
+mod access_tree;
+pub use access_tree::{tree_builds, tree_nodes};
 mod app;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
@@ -72,6 +74,7 @@ pub mod headless;
 mod hint;
 mod hit;
 mod layout;
+mod live;
 pub mod paint;
 mod pointer;
 mod runtime;
@@ -86,8 +89,8 @@ mod window;
 
 pub use app::{App, Context, Deadline, InputState, TabStep, WindowSpec};
 pub use custom::{
-    AccessRequest, AccessValue, Custom, CustomEvent, CustomKind, CustomNode, CustomNodes, FramePlan, FrameStep, Moment,
-    Out, Used,
+    AccessRequest, AccessValue, Custom, CustomEvent, CustomKind, CustomNode, CustomNodes, FramePlan, FrameStep,
+    LIVE_INTERVAL, Moment, Out, Used,
 };
 #[cfg(feature = "gpu")]
 pub use custom::{CustomGpu, Gpu, GpuFrame, Pass};

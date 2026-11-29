@@ -58,10 +58,9 @@ pub trait App: 'static {
         None
     }
 
-    /// Which layers take input now, and whether the canvas has the
-    /// keyboard (ui-layer.md, section 5, rule 2). Read before each pointer
-    /// event and each Tab. The default lets every layer take input, with
-    /// the canvas not focused.
+    /// Which layers take input now, and whether the window's home element
+    /// reads Tab first (ui-layer.md, section 5, rule 2). Read before each
+    /// pointer event and each Tab. The default lets every layer take input.
     fn input(&self) -> InputState {
         InputState::default()
     }
@@ -253,13 +252,29 @@ pub trait App: 'static {
         None
     }
 
-    /// The UI ID of the node `node` names, from the app's node table, so
-    /// the runtime can carry out a screen reader's text actions on its own
-    /// fields (ui-layer.md, section 7, rule 10). An app with no table, or
-    /// none of the runtime's fields, gives `None`, and every action goes
-    /// to [`App::accessibility_event`].
-    fn access_target(&self, node: accesskit::NodeId) -> Option<UiId> {
-        let _ = node;
+    /// The overlay root that owns the input, when one does: the one panel
+    /// of the layers above the base that a screen reader is given, with
+    /// any overlay whose UI ID is under its own inside it; every other
+    /// overlay drawn is left out of the tree, as a covered menu is
+    /// (ui-layer.md, section 7, rules 24 and 27). The app says it because
+    /// drawing order does not: a menu may be drawn after a help page that
+    /// opened over it. `None`, the default, reports every overlay drawn.
+    fn access_owner(&self) -> Option<UiId> {
+        None
+    }
+
+    /// The node the keys act on while no text field of the runtime's has
+    /// the focus, when the keys act on a part that is no focus stop of the
+    /// runtime's: an option a list highlights while the runtime's focus
+    /// stays where it was, or an action the keys run with no stop of its
+    /// own. LoomDSP's are the cable jump list's options and the
+    /// inspector's action-only stops. The tree reports focus there when the
+    /// tree holds that node. `None`, the default, leaves the runtime's
+    /// focus as the tree's. A custom element's parts are never here: the
+    /// element is a focus stop, and gives its focused part through
+    /// [`Custom::focused_inner`](crate::Custom::focused_inner) (ui-layer.md,
+    /// section 7, rule 20).
+    fn access_focus(&self) -> Option<UiId> {
         None
     }
 
@@ -324,10 +339,6 @@ pub struct InputState {
     /// says [`Layer::Question`], an open overlay [`Layer::Overlays`]. The
     /// default, [`Layer::Canvas`], lets every layer take input.
     pub layer: Layer,
-    /// True while the canvas has the keyboard: it keeps its own Tab, so
-    /// Tab does not enter the runtime's stops (section 6, rule 1). The
-    /// default is false.
-    pub canvas_focused: bool,
     /// True while the window's home element reads Tab before the
     /// runtime's stops (section 6, rule 2): Tab with nothing focused goes
     /// to the home element first, and enters the runtime's first stop only
@@ -342,7 +353,6 @@ impl Default for InputState {
     fn default() -> Self {
         Self {
             layer: Layer::Canvas,
-            canvas_focused: false,
             home_first: false,
         }
     }
@@ -393,6 +403,11 @@ pub struct Context<'a, M> {
     pub(crate) panels: Option<&'a Window>,
     /// The custom elements' state, to read back by type.
     pub(crate) customs: Option<&'a dyn CustomLookup>,
+    /// The runtime's table of node IDs, which numbers the nodes it reads.
+    /// None outside a runtime.
+    pub(crate) ids: Option<&'a std::cell::RefCell<IdTable>>,
+    /// A focus effect waits for a layout to give its element the focus.
+    pub(crate) focus_waits: bool,
 }
 
 impl<'a, M> Context<'a, M> {
@@ -408,7 +423,18 @@ impl<'a, M> Context<'a, M> {
             window,
             panels: None,
             customs: None,
+            ids: None,
+            focus_waits: false,
         }
+    }
+
+    /// True while a focus effect waits for the next layout to give its
+    /// element the focus, as one does for a panel opened in this turn: the
+    /// focus is the element's to come, though nothing has it now. An app
+    /// that gives the focus to its home element when nothing has it waits
+    /// too. False outside a runtime.
+    pub fn focus_waits(&self) -> bool {
+        self.focus_waits
     }
 
     /// True when the runtime's panels are laid out as the view now stands,
@@ -487,21 +513,23 @@ impl<'a, M> Context<'a, M> {
         self.customs?.state(id)?.downcast_ref()
     }
 
-    /// The nodes of the runtime's own elements, as last laid out, for the
-    /// app to put in the tree it sends (ui-layer.md, section 7). Node IDs
-    /// come from `ids`, the app's one table for every node in the window,
-    /// and bounds are in physical pixels at the window's scale. The focus is
+    /// The nodes of the runtime's own elements, as last laid out, as the
+    /// tree the runtime sends holds them (ui-layer.md, section 7): for an
+    /// app or a test that reads a node or its ID. Node IDs come from the
+    /// runtime's one table for every node in the window (section 4, rule
+    /// 4), and bounds are in physical pixels at the window's scale. The focus is
     /// the runtime's focused element, when it has a node. It reads the last
     /// layout, and layout runs after the turn, so in the turn that opens a
     /// panel its nodes are not there yet: an app whose panels changed builds
     /// the tree after the draw ([`Effects::after_draw`](crate::Effects::after_draw)).
     ///
     /// A screen reader's action on one of these nodes reaches the app as
-    /// any other does, through [`App::accessibility_event`]. The app turns
-    /// it into a message by the UI ID its table gives (section 7, rule 6),
+    /// any other does, through [`App::accessibility_event`], which the
+    /// runtime gives the node's UI ID from its table. The app turns it into
+    /// a message by that UI ID (section 7, rule 6),
     /// and a Focus action into [`Effects::focus`](crate::Effects::focus).
-    /// There are two exceptions. A text field's: when [`App::access_target`]
-    /// names a field or its run, the runtime carries out SetValue,
+    /// There are two exceptions. A text field's: when the request's node
+    /// is a field or one of its runs, the runtime carries out SetValue,
     /// ReplaceSelectedText, and SetTextSelection itself, and an edit reaches
     /// the app through [`App::field_event`] (rule 10). And a custom
     /// element's: when it names the element or a part inside it, the
@@ -511,10 +539,13 @@ impl<'a, M> Context<'a, M> {
     /// still comes through `accessibility_event`. A custom element's parts
     /// are the nodes it last built, outside `update`. Empty outside a
     /// runtime.
-    pub fn access_nodes(&self, ids: &mut IdTable) -> AccessNodes {
-        self.panels.map_or_else(AccessNodes::default, |panels| {
-            panels.access_nodes(ids, self.window.scale, self.focused.as_ref())
-        })
+    pub fn access_nodes(&self) -> AccessNodes {
+        match (self.panels, self.ids) {
+            (Some(panels), Some(ids)) => {
+                panels.access_nodes(&mut ids.borrow_mut(), self.window.scale, self.focused.as_ref())
+            }
+            _ => AccessNodes::default(),
+        }
     }
 }
 

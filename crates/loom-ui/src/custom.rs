@@ -22,7 +22,13 @@ use loom_ui_core::{Cursor, IdKey, KeyEvent, Modifiers, Point, PointerEvent, Rect
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// The least time between two builds of a custom element's nodes for live
+/// values alone ([`Custom::live_version`]): a quarter second, so a meter
+/// reaches a screen reader at most four times a second (ui-layer.md,
+/// section 7, rule 7).
+pub const LIVE_INTERVAL: Duration = Duration::from_millis(250);
 
 mod frame;
 #[cfg(feature = "gpu")]
@@ -39,6 +45,7 @@ pub use gpu::{CustomGpu, Gpu, GpuFrame, Pass};
 
 pub(crate) use paint::{Fresh, Kept, NoCustoms, PaintCustoms};
 
+pub(crate) use nodes::NodeText;
 pub use nodes::{AccessRequest, AccessValue, CustomNode, CustomNodes};
 
 /// Which kind of custom element a view placed, so the app knows which
@@ -94,10 +101,22 @@ pub trait Custom<A: App>: Any {
 
     /// Focuses the part inside it at `rest`, the path under its UI ID, for
     /// a focus effect that named that part. Returns false when it has no
-    /// such part, and the effect is dropped (section 9, rule 6). By default
-    /// it has none.
-    fn focus_inner(&mut self, app: &A, rest: &[IdKey]) -> bool {
-        let _ = (app, rest);
+    /// such part, and the effect is dropped (section 9, rule 6). What it
+    /// sends through `out` runs in this turn, as from [`Custom::event`], for
+    /// an element whose part's focus is the app's to set. By default it has
+    /// none.
+    fn focus_inner(&mut self, app: &A, rest: &[IdKey], out: &mut Out<'_, A::Message>) -> bool {
+        let _ = (app, rest, out);
+        false
+    }
+
+    /// True while it draws a focus of its own, around the part inside it
+    /// that has the focus, so the runtime draws no ring around the whole
+    /// element. While it draws none, as with no part to focus, the runtime
+    /// draws its ring, so a focus never shows nothing (WCAG 2.2, SC 2.4.7;
+    /// section 6, rule 3). False by default.
+    fn draws_own_focus(&self, app: &A) -> bool {
+        let _ = app;
         false
     }
 
@@ -148,13 +167,24 @@ pub trait Custom<A: App>: Any {
     }
 
     /// A number that changes when what its nodes show changed with no
-    /// event of its own, as when the app's model moves a meter's level:
-    /// the runtime asks after each turn and builds its nodes again when it
-    /// differs from the last build's. It must be cheap, since it is asked
-    /// every turn, and change no faster than a screen reader should hear
-    /// (section 7, rule 7). By default 0, so only events and layouts
-    /// rebuild them.
+    /// event of its own, other than a live value: a part added or gone, a
+    /// name, a place. The runtime asks after each turn and builds its nodes
+    /// again at once when it differs from the last build's. It must be
+    /// cheap, since it is asked every turn. By default 0, so only events
+    /// and layouts rebuild them.
     fn access_version(&self, app: &A) -> u64 {
+        let _ = app;
+        0
+    }
+
+    /// A number that changes when only live values its nodes show moved:
+    /// a meter's level, a light, a scope's trace (section 3, rule 7). The
+    /// runtime builds the nodes again for it at most every
+    /// [`LIVE_INTERVAL`], waking itself to build the last value, so a
+    /// screen reader is never flooded and never left with a stale value
+    /// (section 7, rule 7). It must be cheap, since it is asked every turn.
+    /// By default 0, for an element with no live values.
+    fn live_version(&self, app: &A) -> u64 {
         let _ = app;
         0
     }
@@ -403,6 +433,11 @@ struct Hosted<A: App> {
     /// The access version and the bounds of its last node build, so the
     /// next is skipped while neither moved. `None` before the first.
     built: Option<(u64, Rect)>,
+    /// The live version of its last node build, and the turn's moment then
+    /// when a turn built them; a layout's build has no moment.
+    live: Option<(u64, Option<Instant>)>,
+    /// While a live change waits for the cap: when its build is due.
+    live_due: Option<Instant>,
     /// The device and format it last prepared for, so a change tells it
     /// its GPU data is lost. `None` before its first prepare.
     #[cfg(feature = "gpu")]
@@ -463,6 +498,8 @@ impl<A: App> Customs<A> {
                         stuck: None,
                         placed: true,
                         built: None,
+                        live: None,
+                        live_due: None,
                         #[cfg(feature = "gpu")]
                         seen: None,
                     }
@@ -519,10 +556,21 @@ impl<A: App> Customs<A> {
     /// Asks the element `id` to focus its part at `rest`. False when it has
     /// no state or no such part.
     pub(crate) fn focus_inner(&mut self, app: &A, id: &UiId, rest: &[IdKey]) -> bool {
-        self.elements
-            .get_mut(id)
-            .and_then(|hosted| hosted.state.as_deref_mut())
-            .is_some_and(|state| state.focus_inner(app, rest))
+        let Some(state) = self.elements.get_mut(id).and_then(|hosted| hosted.state.as_deref_mut()) else {
+            return false;
+        };
+        let mut out = Out {
+            sent: &mut self.sent,
+            redraw: &mut self.redraw,
+            nodes_changed: &mut self.nodes_changed,
+        };
+        state.focus_inner(app, rest, &mut out)
+    }
+
+    /// True when the element `id` draws a focus of its own now
+    /// ([`Custom::draws_own_focus`]).
+    pub(crate) fn draws_own_focus(&self, app: &A, id: &UiId) -> bool {
+        self.state(id).is_some_and(|state| state.draws_own_focus(app))
     }
 
     /// The focused part's UI ID, when the runtime's focus is on the element
@@ -567,6 +615,10 @@ impl<A: App> Customs<A> {
                 .next_deadline(app)
                 .filter(|at| hosted.stuck.is_none_or(|stuck| *at > stuck))
             {
+                schedule.deadline = Some(schedule.deadline.map_or(at, |soonest| soonest.min(at)));
+            }
+            // A live change held by the cap wakes the loop when it is due.
+            if let Some(at) = hosted.live_due {
                 schedule.deadline = Some(schedule.deadline.map_or(at, |soonest| soonest.min(at)));
             }
             schedule.frames |= state.animating(app);

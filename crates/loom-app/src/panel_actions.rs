@@ -1,83 +1,17 @@
-//! The parts of a panel the toolkit draws, as a screen reader is told them:
-//! plain data built from the same model the panel's view draws from
-//! (`docs/design/ui-layer.md`, section 7, rule 1).
+//! What each part of a panel does when it is acted on, by its UI ID: plain
+//! data built from the same model the panel's view draws from. The
+//! inspector and the matrix build their parts this way, so a click the
+//! runtime reports, a screen reader's SetValue on a slider, and the
+//! Outline's way into the inspector all send the messages a pointer or the
+//! keys would (`docs/design/ui-layer.md`, section 7, rules 6 and 30).
 //!
-//! An [`Item`] says what one part is, what it says, and what each action a
-//! screen reader can ask for does, as the messages a pointer or the keys
-//! would send. The tree turns items into nodes, and the layer turns an
-//! action on a node back into those messages, so a panel has no
-//! accessibility code of its own beyond building its items. The inspector,
-//! the matrix, and the overlays over the canvas are built this way.
-//!
-//! An item's UI ID is the same one the view names the part's container
-//! with, so the window says where the part is (`places.rs`).
+//! A part says nothing of what it is or shows: the panel's elements give
+//! that to the runtime, which builds the accessibility tree. A part's UI
+//! ID is the one its element has.
 
 use crate::Message;
 use loom_core::ParamSpec;
 use loom_ui_core::UiId;
-
-/// What a part is, which decides its role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// A named group of other parts: a panel, a parameter's row, a card.
-    Group,
-    /// Text the panel shows. Its words are its value; it has no label of
-    /// its own, since an adapter reads a label node's label in place of
-    /// its value (section 7, rule 17).
-    Text,
-    /// A button.
-    Button,
-    /// A check box, on or off.
-    Check,
-    /// A slider over a number.
-    Slider,
-    /// A set of options shown at once, one chosen.
-    Options,
-    /// One of those options.
-    Option,
-    /// A list that shows its chosen option and opens to choose another.
-    Choice,
-    /// A field to type text in.
-    Field,
-    /// A list of options to pick from, one selected, such as the module
-    /// browser's results. Its children are list box options, each told its
-    /// position and the list's size.
-    ListBox,
-    /// One option of a list box. `selected` says whether it is the one the
-    /// keys are on; Click picks it.
-    ListBoxOption,
-}
-
-/// A slider's number and range, in the units the user sees.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Number {
-    /// The value now.
-    pub value: f64,
-    /// The lowest value.
-    pub min: f64,
-    /// The highest value.
-    pub max: f64,
-    /// The amount one Increment moves, when it is one amount everywhere.
-    pub step: Option<f64>,
-}
-
-impl Number {
-    /// A parameter slider in native units, shared by the inspector and tile.
-    pub(crate) fn parameter(spec: &ParamSpec, position: f32, share: Option<f32>) -> Self {
-        let min = crate::param::decimal(spec.min);
-        let max = crate::param::decimal(spec.max);
-        let step = share
-            .filter(|_| spec.options.mapping == loom_core::ParamMapping::Linear)
-            .map(|share| crate::param::decimal(((max - min) * crate::param::decimal(share)) as f32))
-            .filter(|step| step.is_finite() && *step > 0.0);
-        Self {
-            value: crate::param::spoken_value(spec, spec.denormalize(position)).clamp(min, max),
-            min,
-            max,
-            step,
-        }
-    }
-}
 
 /// What a screen reader's SetValue with a number sets.
 #[derive(Debug, Clone, PartialEq)]
@@ -232,34 +166,14 @@ impl SetText {
     }
 }
 
-/// One part of a panel, and what a screen reader can do with it.
+/// One part of a panel, and what each action on it sends.
 #[derive(Debug, Clone)]
 pub(crate) struct Item {
-    /// Its UI ID: the same one its container in the window has.
+    /// Its UI ID: the same one its element in the window has.
     pub id: UiId,
-    /// What it is.
-    pub kind: Kind,
-    /// Its name. A text part has none: its words are its value.
-    pub label: Option<String>,
-    /// What it says: a text's words, a field's text, a choice's option.
-    pub value: Option<String>,
-    /// More about it, as its hover text gives it. Read late, if at all, on
-    /// some platforms (section 7, rule 23), so nothing that must be heard
-    /// is only here.
-    pub description: Option<String>,
-    /// A slider's number.
-    pub number: Option<Number>,
-    /// A check box's or an option's state.
-    pub on: Option<bool>,
-    /// A list box option's state: true for the one the keys are on.
-    pub selected: Option<bool>,
-    /// For a field whose keys move in a list: the option they are on, as its
-    /// active descendant. AccessKit's macOS adapter (0.27.2) does not read
-    /// it; other platforms do.
-    pub active: Option<UiId>,
     /// What ShowContextMenu sends: the part's menu, opened as a key would.
     pub menu: Option<Message>,
-    /// False while it can do nothing; its description then says why.
+    /// False while it can do nothing.
     pub enabled: bool,
     /// What a Click sends.
     pub click: Option<Message>,
@@ -281,18 +195,10 @@ pub(crate) struct Item {
 }
 
 impl Item {
-    /// A part of kind `kind` with nothing set yet.
-    pub(crate) fn new(id: UiId, kind: Kind) -> Self {
+    /// A part that does nothing yet.
+    pub(crate) fn new(id: UiId) -> Self {
         Self {
             id,
-            kind,
-            label: None,
-            value: None,
-            description: None,
-            number: None,
-            on: None,
-            selected: None,
-            active: None,
             menu: None,
             enabled: true,
             click: None,
@@ -305,30 +211,20 @@ impl Item {
         }
     }
 
-    /// Text the panel shows.
-    pub(crate) fn text(id: UiId, words: impl Into<String>) -> Self {
+    /// A group holding `children`.
+    pub(crate) fn group(id: UiId, children: Vec<Item>) -> Self {
         Self {
-            value: Some(words.into()),
-            ..Self::new(id, Kind::Text)
-        }
-    }
-
-    /// A named group holding `children`.
-    pub(crate) fn group(id: UiId, label: impl Into<String>, children: Vec<Item>) -> Self {
-        Self {
-            label: Some(label.into()),
             children,
-            ..Self::new(id, Kind::Group)
+            ..Self::new(id)
         }
     }
 
     /// A button that sends `click` when it is enabled.
-    pub(crate) fn button(id: UiId, label: impl Into<String>, click: Option<Message>) -> Self {
+    pub(crate) fn button(id: UiId, click: Option<Message>) -> Self {
         Self {
-            label: Some(label.into()),
             enabled: click.is_some(),
             click,
-            ..Self::new(id, Kind::Button)
+            ..Self::new(id)
         }
     }
 
@@ -373,44 +269,3 @@ pub(crate) fn messages(item: &Item, action: accesskit::Action, data: Option<&acc
 
 #[cfg(test)]
 mod tests;
-
-/// Makes the UI IDs of a list's rows unique as they are built. A row's ID
-/// comes from what it shows, such as a file's path, and two rows could in
-/// rare cases show the same text: two file names that differ only in bytes
-/// that are not UTF-8 read back as the same lossy text. A second row with an
-/// ID already taken gets ` 2` added to its last key, a third ` 3`, in list
-/// order, so no two nodes share an ID.
-#[derive(Debug, Default)]
-pub(crate) struct UniqueIds {
-    /// The IDs given so far.
-    taken: std::collections::HashSet<UiId>,
-}
-
-impl UniqueIds {
-    /// `id`, or `id` with a number added to its last key when it is taken.
-    pub(crate) fn take(&mut self, id: UiId) -> UiId {
-        if self.taken.insert(id.clone()) {
-            return id;
-        }
-        let keys = id.keys();
-        let (last, outer) = keys.split_last().expect("an ID has a key");
-        let base = match last {
-            loom_ui_core::IdKey::Name(name) => name.to_string(),
-            loom_ui_core::IdKey::Number(number) => number.to_string(),
-        };
-        (2..)
-            .map(|n| {
-                let key = format!("{base} {n}");
-                match outer.split_first() {
-                    Some((first, rest)) => rest
-                        .iter()
-                        .cloned()
-                        .fold(UiId::panel(first.clone()), UiId::with)
-                        .with(key.as_str()),
-                    None => UiId::panel(key.as_str()),
-                }
-            })
-            .find(|candidate| self.taken.insert(candidate.clone()))
-            .expect("a free number")
-    }
-}

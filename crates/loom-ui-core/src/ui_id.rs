@@ -299,6 +299,12 @@ impl IdTable {
         number
     }
 
+    /// The number `id` has now, if it has one, giving none and marking
+    /// nothing: for a reader that must not make an entry.
+    pub fn lookup(&self, id: &UiId) -> Option<u64> {
+        self.by_id.get(id).map(|entry| entry.number)
+    }
+
     /// The ID that has `number`, if its element still exists.
     pub fn id(&self, number: u64) -> Option<&UiId> {
         self.by_number.get(&number)
@@ -324,6 +330,23 @@ impl IdTable {
         let by_number = &mut self.by_number;
         self.by_id.retain(|id, entry| {
             let keep = !id.is_under(outer);
+            if !keep {
+                by_number.remove(&entry.number);
+            }
+            keep
+        });
+    }
+
+    /// Drops every ID inside `outer`, seen or not, and keeps `outer`'s own:
+    /// for an element that stays while what it holds is replaced whole, as
+    /// the patch canvas stays when New or Open replaces its tiles. Its node
+    /// keeps its ID, so a screen reader resting on it stays, and the new
+    /// parts are new elements, even where their keys repeat (section 4,
+    /// rule 4).
+    pub fn forget_inside(&mut self, outer: &UiId) {
+        let by_number = &mut self.by_number;
+        self.by_id.retain(|id, entry| {
+            let keep = id == outer || !id.is_under(outer);
             if !keep {
                 by_number.remove(&entry.number);
             }

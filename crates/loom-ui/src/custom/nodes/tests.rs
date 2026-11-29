@@ -4,7 +4,7 @@
 
 use crate::access::{Access, Action, Problem, Role, Value};
 use crate::app::{App, Context, InputState, WindowSpec};
-use crate::custom::{AccessRequest, Custom, CustomEvent, CustomKind, CustomNodes, Moment, Out, Used};
+use crate::custom::{AccessRequest, AccessValue, Custom, CustomEvent, CustomKind, CustomNodes, Moment, Out, Used};
 use crate::effect::Effects;
 use crate::element::{Element, Length};
 use crate::event::{AccessEvent, DriverEvent, WindowState};
@@ -37,6 +37,14 @@ enum Message {
     Overlay(bool),
     /// What the tree reports changed.
     Changed,
+    /// The grid's text field heard a selection request, with its value.
+    Selected(Option<AccessValue>),
+    /// The level the grid's meter shows moves to this, a live value.
+    Level(f64),
+    /// Set the panel's live load reading.
+    Load(u32),
+    /// Set the live version itself, as a light gives its reading.
+    LiveVersion(u64),
 }
 
 /// The grid's state: which part has its focus.
@@ -72,7 +80,7 @@ impl Custom<Grids> for GridState {
         app.animate
     }
 
-    fn focus_inner(&mut self, _app: &Grids, rest: &[IdKey]) -> bool {
+    fn focus_inner(&mut self, _app: &Grids, rest: &[IdKey], _out: &mut Out<'_, Message>) -> bool {
         self.part = rest.first().cloned();
         true
     }
@@ -95,6 +103,31 @@ impl Custom<Grids> for GridState {
             if *cell == "a" {
                 access = access.controlling(UiId::panel("main").with("inspector"));
             }
+            // A cell named "port" controls cells a and b, as an output port
+            // controls each input its cables feed (section 7, rule 13).
+            if *cell == "port" {
+                access = access.controlling(grid().with("a")).controlling(grid().with("b"));
+            }
+            // A cell named "field" is a text field holding "añb", with "ñ"
+            // selected: bytes 1 to 3, characters 1 to 2.
+            if *cell == "field" {
+                let field = Access::new(Role::TextInput, "Field")
+                    .value(Value::Text("añb".into()))
+                    .action(Action::SetTextSelection)
+                    .action(Action::ReplaceSelectedText);
+                nodes.add([*cell], field, place).text_field("añb", 1, 3);
+                continue;
+            }
+            // A cell named "long" is a text field of 300 characters, longer
+            // than one run holds, with the caret at its end.
+            if *cell == "long" {
+                let text = LONG.repeat(300);
+                let field = Access::new(Role::TextInput, "Long")
+                    .value(Value::Text(text.clone()))
+                    .action(Action::SetTextSelection);
+                nodes.add([*cell], field, place).text_field(text.clone(), 0, text.len());
+                continue;
+            }
             nodes.add([*cell], access, place).focusable();
             // Cell a holds a knob, inside it on screen.
             if *cell == "a" {
@@ -110,10 +143,24 @@ impl Custom<Grids> for GridState {
         if app.broken {
             nodes.add(["broken"], Access::new(Role::Button, "Broken"), bounds);
         }
+        // A meter that shows the app's level, a live value.
+        if let Some(level) = app.level {
+            let meter = Access::new(Role::Meter, "Level").value(Value::Number {
+                value: level,
+                min: 0.0,
+                max: 1.0,
+                step: None,
+            });
+            nodes.add(["meter"], if app.live_meter { meter.live() } else { meter }, bounds);
+        }
     }
 
     fn access_version(&self, app: &Grids) -> u64 {
         app.version
+    }
+
+    fn live_version(&self, app: &Grids) -> u64 {
+        app.live
     }
 
     fn access_action(
@@ -123,6 +170,10 @@ impl Custom<Grids> for GridState {
         request: &AccessRequest,
         out: &mut Out<'_, Message>,
     ) -> bool {
+        if request.action == Action::SetTextSelection {
+            out.send(Message::Selected(request.value.clone()));
+            return true;
+        }
         if request.action != Action::Click {
             return false;
         }
@@ -139,6 +190,10 @@ impl Custom<Grids> for GridState {
 /// an overlay over them when open.
 struct Grids {
     cells: Vec<&'static str>,
+    /// The meter is a live value, which the window's cap holds back.
+    live_meter: bool,
+    /// A live reading in the panel beside the grid, as a stats bar's load.
+    load: Option<u32>,
     /// A moment the grid's deadline follows, set when the app hears its
     /// tree changed.
     due: Option<Instant>,
@@ -155,6 +210,9 @@ struct Grids {
     stale: bool,
     /// True when the grid has no Access of its own and is no focus stop.
     plain: bool,
+    /// The level the meter shows, when it shows one, and its live version.
+    level: Option<f64>,
+    live: u64,
     /// The app's one node table, which maps a screen reader's node back.
     ids: RefCell<IdTable>,
     log: Vec<Message>,
@@ -177,6 +235,24 @@ impl App for Grids {
                 Effects::none()
             }
             Message::FocusPart(part) => Effects::focus(grid().with(*part)),
+            Message::Level(level) => {
+                // The meter's first showing is a new part, a change of
+                // structure; after that only its value moves.
+                if self.level.is_none() {
+                    self.version += 1;
+                }
+                self.level = Some(*level);
+                self.live += 1;
+                Effects::none()
+            }
+            Message::Load(load) => {
+                self.load = Some(*load);
+                Effects::none()
+            }
+            Message::LiveVersion(live) => {
+                self.live = *live;
+                Effects::none()
+            }
             Message::Overlay(open) => {
                 self.overlay = *open;
                 Effects::none()
@@ -188,26 +264,38 @@ impl App for Grids {
     }
 
     fn view(&self, view: &mut View) {
-        view.panel_with(UiId::panel("main"), Layer::Panels, &self.plain, |&plain| {
-            let element = Element::custom(GRID)
-                .key("grid")
-                .width(Length::Fixed(200.0))
-                .height(Length::Fixed(100.0));
-            let element = if plain {
-                element
-            } else {
-                element
-                    .focusable()
-                    .access(Access::new(Role::Group, "Grid").action(Action::Click))
-            };
-            Element::column([
-                element,
-                Element::text("inspector", STYLE)
-                    .key("inspector")
-                    .focusable()
-                    .access(Access::new(Role::Button, "Inspector").controlling(grid().with("a"))),
-            ])
-        });
+        view.panel_with(
+            UiId::panel("main"),
+            Layer::Panels,
+            &(self.plain, self.load),
+            |&(plain, load)| {
+                let element = Element::custom(GRID)
+                    .key("grid")
+                    .width(Length::Fixed(200.0))
+                    .height(Length::Fixed(100.0));
+                let element = if plain {
+                    element
+                } else {
+                    element
+                        .focusable()
+                        .access(Access::new(Role::Group, "Grid").action(Action::Click))
+                };
+                let load = load.map(|load| {
+                    let text = format!("load {load}");
+                    Element::text(text.clone(), STYLE)
+                        .key("load")
+                        .access(Access::label(text).live())
+                });
+                Element::column([
+                    element,
+                    load.unwrap_or_else(|| Element::space(Length::Fixed(1.0), Length::Fixed(1.0))),
+                    Element::text("inspector", STYLE)
+                        .key("inspector")
+                        .focusable()
+                        .access(Access::new(Role::Button, "Inspector").controlling(grid().with("a"))),
+                ])
+            },
+        );
         if self.overlay {
             view.panel_with(UiId::panel("dialog"), Layer::Overlays, &(), |_| {
                 Element::space(Length::Fixed(50.0), Length::Fixed(50.0)).key("box")
@@ -230,13 +318,11 @@ impl App for Grids {
         Some(Message::Changed)
     }
 
-    fn access_target(&self, node: NodeId) -> Option<UiId> {
-        self.ids.borrow().id(node.0).cloned()
-    }
-
     fn accessibility_event(&self, event: &AccessEvent) -> Option<Message> {
         match event {
-            AccessEvent::Action(request) => Some(Message::Reader(request.action)),
+            AccessEvent::Action(request) | AccessEvent::Request { request, .. } => {
+                Some(Message::Reader(request.action))
+            }
             _ => None,
         }
     }
@@ -245,6 +331,10 @@ impl App for Grids {
         (kind == GRID).then(|| Box::new(GridState::default()) as Box<dyn Custom<Self>>)
     }
 }
+
+/// The character the long text field repeats: two bytes, so a byte
+/// count and a character count differ.
+const LONG: &str = "é";
 
 /// The grid's UI ID.
 fn grid() -> UiId {
@@ -255,6 +345,8 @@ fn grid() -> UiId {
 fn grids() -> Grids {
     Grids {
         cells: vec!["a", "b"],
+        live_meter: false,
+        load: None,
         due: None,
         due_when_changed: false,
         version: 0,
@@ -263,6 +355,8 @@ fn grids() -> Grids {
         broken: false,
         stale: false,
         plain: false,
+        level: None,
+        live: 0,
         ids: RefCell::new(IdTable::default()),
         log: Vec::new(),
     }
@@ -285,15 +379,14 @@ fn send(harness: &mut Harness<Grids>, message: Message) {
     harness.lay_out(&mut Mono::default());
 }
 
-/// The tree's nodes, numbered from the app's table.
+/// The tree's nodes, numbered from the runtime's table.
 fn tree(harness: &Harness<Grids>) -> AccessNodes {
-    let ids = &harness.app().ids;
-    harness.runtime().access_nodes(&mut ids.borrow_mut())
+    harness.runtime().access_nodes()
 }
 
-/// The node number of `id` in the app's table.
+/// The node number of `id` in the runtime's table.
 fn number(harness: &Harness<Grids>, id: &UiId) -> NodeId {
-    NodeId(harness.app().ids.borrow_mut().number(id))
+    harness.runtime().node_id(id)
 }
 
 /// The node `node` in `nodes`.
@@ -509,6 +602,176 @@ fn relations_reach_parts_and_back() {
     );
 }
 
+/// A part may control several nodes, each by its UI ID, and each becomes
+/// a node ID in the tree (section 7, rule 13).
+#[test]
+fn a_part_controls_every_node_it_names() {
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Cells(vec!["a", "b", "port"]));
+    let nodes = tree(&harness);
+    let (a, b) = (number(&harness, &grid().with("a")), number(&harness, &grid().with("b")));
+    assert_eq!(node(&nodes, number(&harness, &grid().with("port"))).controls(), [a, b]);
+}
+
+/// A part that is a text field gives its text as its value and as one
+/// run under it, with the selection in that run, counted in characters,
+/// not bytes (section 7, rule 10).
+#[test]
+fn a_text_field_part_gives_its_text_as_one_run() {
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Cells(vec!["field"]));
+    let nodes = tree(&harness);
+    let field_id = grid().with("field");
+    let run = number(&harness, &crate::field::run_id(&field_id, 0));
+    let field = node(&nodes, number(&harness, &field_id));
+    assert_eq!(field.value(), Some("añb"));
+    assert_eq!(field.children(), [run]);
+    let selection = field.text_selection().expect("a selection");
+    assert_eq!((selection.anchor.node, selection.anchor.character_index), (run, 1));
+    assert_eq!((selection.focus.node, selection.focus.character_index), (run, 2));
+    let run = node(&nodes, run);
+    assert_eq!(run.role(), accesskit::Role::TextRun);
+    assert_eq!(run.value(), Some("añb"));
+    assert_eq!(run.character_lengths(), [1, 2, 1]);
+    assert_eq!(run.bounds(), field.bounds());
+}
+
+/// A text field part longer than one run holds gives several, as a
+/// runtime field does: 255 characters each, linked along the line, with
+/// a place past the first run named in the run it falls in, and the end
+/// of the text at the end of the last run (section 7, rule 10).
+#[test]
+fn a_long_text_field_part_splits_into_runs() {
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Cells(vec!["long"]));
+    let nodes = tree(&harness);
+    let field_id = grid().with("long");
+    let first = number(&harness, &crate::field::run_id(&field_id, 0));
+    let second = number(&harness, &crate::field::run_id(&field_id, 1));
+    let field = node(&nodes, number(&harness, &field_id));
+    assert_eq!(field.children(), [first, second]);
+    let selection = field.text_selection().expect("a selection");
+    assert_eq!((selection.anchor.node, selection.anchor.character_index), (first, 0));
+    assert_eq!((selection.focus.node, selection.focus.character_index), (second, 45));
+    let (a, b) = (node(&nodes, first), node(&nodes, second));
+    assert_eq!(a.character_lengths().len(), 255);
+    assert_eq!(b.character_lengths().len(), 45);
+    assert!(a.character_lengths().iter().all(|length| *length == 2));
+    assert_eq!(a.next_on_line(), Some(second));
+    assert_eq!(b.previous_on_line(), Some(first));
+    assert_eq!(a.previous_on_line(), None);
+    assert_eq!(b.next_on_line(), None);
+}
+
+/// A screen reader's selection in a text field part's run reaches the
+/// element in characters of its whole text, from any of its runs; one that
+/// names another node carries no value, since it is stale or meant for
+/// something else.
+#[test]
+fn a_selection_in_a_text_field_part_reaches_the_element() {
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Cells(vec!["a", "field", "long"]));
+    let _ = tree(&harness);
+    let field = grid().with("field");
+    let run = number(&harness, &crate::field::run_id(&field, 0));
+    let elsewhere = number(&harness, &grid().with("a"));
+    let long = grid().with("long");
+    let late = number(&harness, &crate::field::run_id(&long, 1));
+    for (target, anchor, focus) in [(&field, run, run), (&field, run, elsewhere), (&long, late, late)] {
+        let target_node = number(&harness, target);
+        harness.step(DriverEvent::Accessibility(AccessEvent::Action(ActionRequest {
+            action: accesskit::Action::SetTextSelection,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node,
+            data: Some(accesskit::ActionData::SetTextSelection(accesskit::TextSelection {
+                anchor: accesskit::TextPosition {
+                    node: anchor,
+                    character_index: 0,
+                },
+                focus: accesskit::TextPosition {
+                    node: focus,
+                    character_index: 3,
+                },
+            })),
+        })));
+    }
+    let heard: Vec<_> = harness
+        .app()
+        .log
+        .iter()
+        .filter(|m| matches!(m, Message::Selected(_)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        heard,
+        [
+            Message::Selected(Some(AccessValue::Selection { anchor: 0, caret: 3 })),
+            Message::Selected(None),
+            // Characters 0 and 3 of the second run are 255 and 258 of the text.
+            Message::Selected(Some(AccessValue::Selection {
+                anchor: 255,
+                caret: 258
+            })),
+        ]
+    );
+}
+
+/// The level the meter's node shows now, as the runtime holds it.
+fn level_shown(harness: &Harness<Grids>) -> Option<f64> {
+    let nodes = tree(harness);
+    let meter = number(harness, &grid().with("meter"));
+    nodes
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == meter)
+        .and_then(|(_, node)| node.numeric_value())
+}
+
+/// A live value builds the nodes at most every 250 ms: a change inside
+/// that waits, the runtime wakes itself when it is due, and the last value
+/// is built then. A change of structure builds at once even inside the
+/// cap, and with nothing waiting nothing wakes (ui-layer.md, section 7,
+/// rule 7).
+#[test]
+fn live_values_build_at_most_every_quarter_second() {
+    use crate::custom::LIVE_INTERVAL;
+    use std::time::Duration;
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Level(0.1));
+    assert_eq!(
+        level_shown(&harness),
+        Some(0.1),
+        "the meter's first showing builds at once"
+    );
+    let builds = self::builds(&harness);
+
+    harness.advance(Duration::from_millis(50));
+    send(&mut harness, Message::Level(0.2));
+    send(&mut harness, Message::Level(0.3));
+    assert_eq!(self::builds(&harness), builds, "inside the cap, the change waits");
+    assert_eq!(level_shown(&harness), Some(0.1));
+    let due = harness.next().deadline.expect("the runtime wakes for it");
+    assert!(due <= harness.now() + LIVE_INTERVAL, "{due:?}");
+
+    // A change of structure does not wait.
+    send(&mut harness, Message::Cells(vec!["a", "b", "c"]));
+    assert_eq!(self::builds(&harness), builds + 1, "structure builds at once");
+    assert_eq!(level_shown(&harness), Some(0.3), "with the live values as they are");
+
+    // A live change after that waits again, and its deadline builds it.
+    harness.advance(Duration::from_millis(50));
+    send(&mut harness, Message::Level(0.4));
+    assert_eq!(level_shown(&harness), Some(0.3));
+    harness.advance(LIVE_INTERVAL);
+    assert_eq!(level_shown(&harness), Some(0.4), "the last value is built when due");
+
+    // At rest nothing waits and nothing wakes.
+    let builds = self::builds(&harness);
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(self::builds(&harness), builds);
+    assert_eq!(harness.next().deadline, None, "no wake at rest");
+}
+
 /// A screen reader's Click on a part reaches the element, and its message
 /// runs in that turn; on the element's own node it comes with no path.
 #[test]
@@ -527,12 +790,13 @@ fn an_action_on_a_part_reaches_the_element() {
     assert_eq!(clicked, [Message::Clicked("b".into()), Message::Clicked(String::new())]);
 }
 
-/// A request on a path under the element that it gave no node for is not
-/// the element's: while the element takes input, it goes on to the app, which may build nodes of its own
-/// there, as the patch canvas builds its tiles' nodes in the app until the
-/// canvas gives its own (ui-layer.md, section 9).
+/// A request on a path under the element that it gave no node for names
+/// nothing a screen reader was told of: it is used up, with or without a
+/// layer over the element, and neither the element nor the app hears it,
+/// while a Click on a part it gave a node for still reaches the element
+/// (ui-layer.md, section 9, rule 3).
 #[test]
-fn an_action_on_a_part_with_no_node_goes_on_to_the_app() {
+fn an_action_on_a_part_with_no_node_is_used_up() {
     let mut harness = harness(grids());
     let _ = tree(&harness);
     act(&mut harness, &grid().with("not-a-cell"), accesskit::Action::Click);
@@ -540,10 +804,17 @@ fn an_action_on_a_part_with_no_node_goes_on_to_the_app() {
         !harness.app().log.iter().any(|m| matches!(m, Message::Clicked(_))),
         "the element hears nothing"
     );
-    assert!(harness.app().log.contains(&Message::Reader(accesskit::Action::Click)));
+    assert!(
+        !harness.app().log.contains(&Message::Reader(accesskit::Action::Click)),
+        "nor does the app"
+    );
+    act(&mut harness, &grid().with("a"), accesskit::Action::Click);
+    assert!(
+        harness.app().log.contains(&Message::Clicked("a".into())),
+        "a real part still acts"
+    );
 
-    // Under a layer that has the input, the same request is used up: the
-    // app hears nothing of it either, as for the element's own nodes.
+    // Under a layer that has the input, the same request is used up too.
     send(&mut harness, Message::Overlay(true));
     let heard = harness.app().log.len();
     act(&mut harness, &grid().with("not-a-cell"), accesskit::Action::Click);
@@ -652,4 +923,120 @@ fn parts_without_an_access_panic() {
     let mut app = grids();
     app.plain = true;
     let _ = harness(app);
+}
+
+/// A live version that moves back to the one built drops the wait for a
+/// build, so nothing wakes for a deadline that would build nothing: a
+/// light's reading can go up and back down (ui-layer.md, section 7, rule
+/// 7).
+#[test]
+fn a_live_version_back_to_the_built_one_wakes_nothing() {
+    use crate::custom::LIVE_INTERVAL;
+    use std::time::Duration;
+    let mut harness = harness(grids());
+    send(&mut harness, Message::Level(0.1));
+    harness.advance(LIVE_INTERVAL);
+    send(&mut harness, Message::LiveVersion(7));
+    let built = self::builds(&harness);
+    harness.advance(Duration::from_millis(50));
+    send(&mut harness, Message::LiveVersion(8));
+    assert!(harness.next().deadline.is_some(), "the change waits for the cap");
+    send(&mut harness, Message::LiveVersion(7));
+    assert_eq!(self::builds(&harness), built);
+    assert_eq!(harness.next().deadline, None, "back to what was built: no wake");
+}
+
+/// A live value of a custom element that the window's cap holds back is
+/// sent when the cap ends: its element's parts are not counted as sent
+/// while the value waits, so the skip for unchanged parts cannot leave it
+/// stale (ui-layer.md, section 7, rule 7).
+#[test]
+fn a_held_back_live_part_is_sent_when_the_cap_ends() {
+    use crate::custom::LIVE_INTERVAL;
+    use std::time::Duration;
+    let mut app = grids();
+    app.live_meter = true;
+    // Cell a controls the inspector, outside the grid, which would keep
+    // the grid's parts from being reused at all.
+    app.cells = vec!["b"];
+    let mut harness = harness(app);
+    send(&mut harness, Message::Level(0.1));
+    send(&mut harness, Message::Load(0));
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(&mut Mono::default());
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    harness.advance(LIVE_INTERVAL + Duration::from_millis(50));
+    // The panel's reading starts the window's cap.
+    send(&mut harness, Message::Load(1));
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    // Inside the cap the meter moves: its element builds, the value waits.
+    harness.advance(Duration::from_millis(50));
+    send(&mut harness, Message::Level(0.7));
+    harness.step(DriverEvent::Woken);
+    let meter = harness.node_id(&grid().with("meter"));
+    let value = |updates: &[accesskit::TreeUpdate]| {
+        updates
+            .iter()
+            .flat_map(|update| update.nodes.iter())
+            .filter(|(id, _)| *id == meter)
+            .filter_map(|(_, node)| node.numeric_value())
+            .next_back()
+    };
+    let early = harness.driver_mut().take_accessibility_changes();
+    assert_eq!(value(&early), None, "inside the cap it waits");
+    harness.advance(LIVE_INTERVAL);
+    harness.lay_out(&mut Mono::default());
+    harness.step(DriverEvent::Woken);
+    let late = harness.driver_mut().take_accessibility_changes();
+    assert_eq!(value(&late), Some(0.7), "the last reading goes when the cap ends");
+}
+
+/// A custom element's live value that moves inside the window's cap, with
+/// nothing after it but time, reaches the screen reader by the runtime's
+/// deadline alone: the live-only rebuild is paced by the cap, and the send
+/// it skipped set the deadline (section 7, rule 7).
+#[test]
+fn a_held_live_part_goes_out_by_the_deadline_alone() {
+    use crate::custom::LIVE_INTERVAL;
+    use std::time::Duration;
+    let mut app = grids();
+    app.live_meter = true;
+    app.cells = vec!["b"];
+    let mut harness = harness(app);
+    send(&mut harness, Message::Level(0.1));
+    send(&mut harness, Message::Load(0));
+    harness.step(DriverEvent::Accessibility(crate::AccessEvent::Activated));
+    harness.lay_out(&mut Mono::default());
+    harness.step(DriverEvent::Woken);
+    harness.advance(LIVE_INTERVAL + Duration::from_millis(50));
+    send(&mut harness, Message::Load(1));
+    harness.step(DriverEvent::Woken);
+    let _ = harness.driver_mut().take_accessibility_changes();
+    let meter = harness.node_id(&grid().with("meter"));
+    let value = |updates: &[accesskit::TreeUpdate]| {
+        updates
+            .iter()
+            .flat_map(|update| update.nodes.iter())
+            .filter(|(id, _)| *id == meter)
+            .filter_map(|(_, node)| node.numeric_value())
+            .next_back()
+    };
+
+    harness.advance(Duration::from_millis(50));
+    let next = harness.send(Message::Level(0.7));
+    assert!(next.deadline.is_some(), "the held reading sets a deadline");
+    assert_eq!(
+        value(&harness.driver_mut().take_accessibility_changes()),
+        None,
+        "it waits"
+    );
+    // Only time passes: `advance` steps no event but the deadlines.
+    harness.advance(LIVE_INTERVAL + Duration::from_millis(50));
+    assert_eq!(
+        value(&harness.driver_mut().take_accessibility_changes()),
+        Some(0.7),
+        "the deadline sent it"
+    );
 }

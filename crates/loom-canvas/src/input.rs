@@ -912,6 +912,13 @@ pub struct CanvasInput {
     key_holds: [Option<KeyHold>; 2],
     /// Modules with lights on screen, as last reported.
     reported_lights: Option<Vec<u32>>,
+    /// True from a key press or a focus request until the next pointer
+    /// press: a focus that moves meanwhile was moved by the keys, so the
+    /// camera reveals it ([`Camera::reveal`]). A press moves no camera.
+    keyed: bool,
+    /// What had the keys when the canvas last looked: the focused control,
+    /// or else the one selected tile, so a change is noticed once.
+    revealed: Option<(u32, Option<usize>)>,
 }
 
 /// The moment an event arrives in: where the pointer is, where the canvas
@@ -943,6 +950,47 @@ impl CanvasInput {
         self.run(model, None, moment)
     }
 
+    /// Pans the least distance that shows the tile with the keys, when they
+    /// moved to another control or tile by a key or a focus request since
+    /// the canvas last looked (WCAG 2.2, SC 2.4.11; canvas-accessibility.md,
+    /// Revealing the focus). A focus a pointer press moved pans nothing, so
+    /// nothing slides under the pointer mid-gesture.
+    fn reveal_focus(&mut self, model: &CanvasModel<'_>, bounds: Rect, out: &mut Reaction) {
+        let target = match self.focus.control() {
+            Some((module, widget)) => Some((module, Some(widget))),
+            None => {
+                let mut selected = model.selection.iter();
+                match (selected.next(), selected.next()) {
+                    (Some(&module), None) => Some((module, None)),
+                    _ => None,
+                }
+            }
+        };
+        if target == self.revealed {
+            return;
+        }
+        self.revealed = target;
+        let Some((module, widget)) = target.filter(|_| self.keyed) else {
+            return;
+        };
+        let Some(tile) = model.scene.module(module) else {
+            return;
+        };
+        let rect = tile.bounds();
+        let part = widget.and_then(|widget| tile.widget_bounds(widget)).unwrap_or(rect);
+        let view = Rect::new(Point::ORIGIN, bounds.size());
+        let map = model
+            .map
+            .and_then(|map| map.bounds(model.scene, self.camera, bounds))
+            .map(|map| Rect::new(Point::new(map.x - bounds.x, map.y - bounds.y), map.size()));
+        if let Some(camera) = reveal_clear_of(self.camera, rect, part, view, map) {
+            self.camera = camera;
+            self.animation = None;
+            out.emit(CanvasEvent::Camera(self.camera));
+            out.redraw();
+        }
+    }
+
     /// The shared path of [`CanvasInput::handle`] and [`CanvasInput::pass`].
     fn run(&mut self, model: &CanvasModel<'_>, event: Option<&Event>, moment: Moment) -> Reaction {
         let mut out = Reaction::default();
@@ -962,6 +1010,12 @@ impl CanvasInput {
         let before = self.focus.control();
         let typed = model.report_typed.then(|| self.focus.typed().cloned()).flatten();
         model.on_event(self, event, moment.pointer, moment.bounds, moment.now, &mut out);
+        match event {
+            Some(Event::Pointer(PointerEvent::Pressed(_))) => self.keyed = false,
+            Some(Event::Key(KeyEvent::Pressed { .. })) => self.keyed = true,
+            _ => {}
+        }
+        self.reveal_focus(model, moment.bounds, &mut out);
         // Whatever moved the focus, the app hears of it once, here.
         let after = self.focus.control();
         if after != before {
@@ -1194,3 +1248,40 @@ fn animated(base: Camera, size: Size, t: f32) -> Camera {
 
 #[cfg(test)]
 mod tests;
+
+/// Where the camera goes to show `tile` (and its focused `part`) in `view`,
+/// clear of the patch map floating over the canvas's corner, or `None` when
+/// no pan is needed (canvas-accessibility.md, section 6a, rule 42).
+///
+/// The map is a box in the bottom-right corner, so what it leaves free is
+/// not one rectangle. The full view is tried first; if the tile would then
+/// sit under the map, the view above the map and the view left of it are
+/// tried, and the one that pans less while keeping the tile clear wins. A
+/// tile no cut clears takes the cut that pans less.
+fn reveal_clear_of(camera: Camera, tile: Rect, part: Rect, view: Rect, map: Option<Rect>) -> Option<Camera> {
+    let margin = crate::camera::REVEAL_MARGIN;
+    let screen = |camera: Camera| {
+        let start = camera.to_screen(Point::new(tile.x, tile.y));
+        Rect::new(start, Size::new(tile.width * camera.zoom, tile.height * camera.zoom))
+    };
+    let try_view = |view: Rect| {
+        let mut moved = camera;
+        moved.reveal(tile, part, view, margin);
+        moved
+    };
+    let full = try_view(view);
+    let Some(map) = map.filter(|map| screen(full).intersects(*map)) else {
+        return (full != camera).then_some(full);
+    };
+    let above = Rect::new(view.position(), Size::new(view.width, (map.y - view.y).max(0.0)));
+    let left = Rect::new(view.position(), Size::new((map.x - view.x).max(0.0), view.height));
+    let distance = |moved: Camera| moved.origin.distance(camera.origin);
+    let mut cuts = [try_view(above), try_view(left)];
+    cuts.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+    let best = cuts
+        .iter()
+        .copied()
+        .find(|moved| !screen(*moved).intersects(map))
+        .unwrap_or(cuts[0]);
+    (best != camera).then_some(best)
+}
