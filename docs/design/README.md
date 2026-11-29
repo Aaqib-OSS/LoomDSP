@@ -50,6 +50,18 @@ A spec can give sections their own status when parts move at different speeds.
 
 Copy [template.md](template.md). Keep it to one feature. Link the ADR, requirements, use case, and issues. Give every rule its reason, so later readers can judge when it should change. When a rule rests on theory a newcomer would not know, explain the theory in an [explainer](../learn/README.md) and link it from the spec's header.
 
+### Write what is, in the present tense
+
+A spec describes the design as it is now, so a reader who never saw how it was built can follow it.
+
+- **Use the simple present tense:** "The runtime routes the key to the focused element", not "will route", "now routes", or "is routing". Use "must" or "never" for a rule's force: "A module never allocates in `process`".
+- **No build history in the rules.** Leave out when or in which step something was built: "plan 3.2, row 4b", "from P6", "phase 2", "until the cut-over", "*History:*" notes, "Changed from row 1", "as the old toolkit did". The plan, the pull request, and git keep that story.
+- **Keep the record of decisions.** Who decided and when stays beside the rule ("Brylie's decision, 2026-11-19"), and so does the decisions table and every acceptance criterion's evidence.
+- **Keep the reason, not the past.** When a rule exists because of something that happened, state the reason as it holds now. "*Why:* a frame drawn for nothing costs CPU the audio thread may need" stands alone; "because the old toolkit redrew after every update" needs the history to make sense.
+- **Say what is not built yet, in the present tense:** "Not built yet: the plugin driver." Remove the line when it is built.
+
+*Why:* a spec is a living document. Each migration note is true for a few weeks and then makes every later reader work out which parts still hold. Present-tense text stays true as long as the code does, and the code is checked against it.
+
 ## Index
 
 | Specification | Decision | Status |
@@ -100,4 +112,4 @@ Copy [template.md](template.md). Keep it to one feature. Link the ADR, requireme
 | [Scale and tuning](scale-and-tuning.md) | [ADR-0033](../adr/0033-one-scale-and-tuning-per-patch.md) | Agreed, M3 |
 | [Module data](module-data.md) | [ADR-0032](../adr/0032-module-data-in-typed-slots.md), [ADR-0024](../adr/0024-widgets-follow-the-kind-of-value.md) | Agreed; buffer data M1, rest M3 |
 | [Polyphony and voice allocation](polyphony.md) | [ADR-0038](../adr/0038-notes-travel-as-per-voice-signals.md), refining [ADR-0020](../adr/0020-inferred-channel-count.md); [ADR-0045](../adr/0045-a-seeded-value-of-a-voice-is-the-same-on-both-sides.md) | Agreed, M2; the M3 sources are followed as checks only |
-| [UI layer](ui-layer.md) | [ADR-0041](../adr/0041-own-ui-layer.md) | Agreed, M2; each section names its phase, and the text crate is chosen at plan step 2.4; the phase 2 idle criterion read with the transport stopped, or no light it drives on screen, Agreed (M2, [#730](https://github.com/brylie/LoomDSP/issues/730)) |
+| [UI layer](ui-layer.md) | [ADR-0041](../adr/0041-own-ui-layer.md) | Agreed and implemented, M2. The open by-hand criteria are checked in Manual QA (#643, #961, and the AccessKit listening check in #960); the idle criterion read with the transport stopped, or no light it drives on screen, Agreed (M2, [#730](https://github.com/brylie/LoomDSP/issues/730)) |

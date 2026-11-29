@@ -571,12 +571,11 @@ fn long_names_keep_every_cell_inside_the_column() {
     let ui = matrix_open();
     let long = "A module with a name far too long for any column: Its parameter";
     let mut panel = ui.app().matrix_panel_model();
-    for at in 0..panel.targets.len() {
-        panel.targets[at] = format!("{long} {at}");
-    }
+    panel.targets = (0..panel.targets.len()).map(|at| format!("{long} {at}")).collect();
+    panel.sources = panel.sources.iter().map(|source| format!("{long} {source}")).collect();
     for card in &mut panel.cards {
-        for source in &mut card.sources {
-            *source = format!("{long} {source}");
+        if let Some(own) = &mut card.own_source {
+            own.label = format!("{long} {}", own.label);
         }
     }
     let ids: Vec<AssignmentId> = panel.cards.iter().map(|card| AssignmentId(card.row.id)).collect();
@@ -617,4 +616,41 @@ fn a_cut_name_is_read_out_whole() {
         tree.node_by_id(&access::cell(id, Column::Target)).value(),
         Some(target.as_str())
     );
+}
+
+/// A card whose own source the panel's list names differently, or does
+/// not list at all, gets the options `row_sources` gives: the source
+/// renamed in its place, or inserted there. Other cards share the panel's
+/// one list.
+#[test]
+fn a_cards_own_source_renames_or_joins_the_shared_options() {
+    let ui = matrix_open();
+    let panel = ui.app().matrix_panel_model();
+    let mut card = panel.cards.first().expect("a card").clone();
+    let shared = panel.sources.clone();
+    assert!(
+        Arc::ptr_eq(&card.sources(&shared), &shared),
+        "no own source shares the list"
+    );
+
+    card.own_source = Some(OwnSource {
+        at: 0,
+        label: "Renamed".to_string(),
+        inserted: false,
+    });
+    let renamed = card.sources(&shared);
+    assert_eq!(renamed.len(), shared.len());
+    assert_eq!(renamed[0], "Renamed");
+    assert_eq!(&renamed[1..], &shared[1..]);
+
+    card.own_source = Some(OwnSource {
+        at: 1,
+        label: "Inside a sub-patch".to_string(),
+        inserted: true,
+    });
+    let joined = card.sources(&shared);
+    assert_eq!(joined.len(), shared.len() + 1);
+    assert_eq!(joined[1], "Inside a sub-patch");
+    assert_eq!(joined[0], shared[0]);
+    assert_eq!(&joined[2..], &shared[1..]);
 }

@@ -37,8 +37,7 @@ fn canvas_messages(log: &[Message]) -> Vec<&CanvasEvent> {
 /// A named change to the app, for the convergence test.
 type Change = (&'static str, fn(&mut Ui));
 
-/// The canvas syncs with the app after each update, as it did on Iced's
-/// redraw. From each state below, the sync may send messages, and their
+/// The canvas syncs with the app after each update. From each state below, the sync may send messages, and their
 /// updates sync it again; a frame later, with no update between, a sync
 /// sends nothing, so the extra ticks end (the convergence the sync relies
 /// on). The harness gives up past a cap of turns, so a sync that never
@@ -232,7 +231,7 @@ fn the_edit_group_closes_in_the_update_after_it_is_due() {
 /// Opening a sub-patch frames it at the size the canvas is shown at. The
 /// same update shows the breadcrumb, which takes room from the canvas, and
 /// the canvas's sync runs before the layout that resizes it; the placement
-/// after that layout frames it again, as Iced's draw after the layout did.
+/// after that layout frames it again.
 #[test]
 fn opening_a_sub_patch_frames_it_at_the_size_it_is_shown() {
     let mut ui = Ui::open("nested-subtractive.ron");
@@ -250,18 +249,61 @@ fn opening_a_sub_patch_frames_it_at_the_size_it_is_shown() {
     assert_eq!(view.camera, framed);
 }
 
-/// An update draws a frame, even when it changes nothing a panel shows:
-/// the canvas's lights, meters, and traces change with no panel, and Iced
-/// drew after every update. A wake that runs no update asks for none.
+/// A message that changes nothing the window shows draws no frame
+/// (ui-layer.md, section 2, rule 8): a device poll on an idle patch wakes
+/// the loop and runs `update`, and the canvas, whose model did not move,
+/// asks for nothing. A wake that runs no update asks for none either.
 #[test]
-fn an_update_draws_a_frame_for_the_canvas() {
+fn a_poll_that_changes_nothing_draws_no_frame() {
     let mut ui = Ui::open("subtractive.ron");
     let _ = ui.redraw();
     let before = ui.draws_asked();
     let _ = ui.wake_after(std::time::Duration::ZERO);
     assert_eq!(ui.draws_asked(), before, "no update, no frame");
-    ui.send(Message::Tick);
-    assert!(ui.draws_asked() > before, "the update asked for a frame");
+    ui.send(Message::AudioPoll);
+    assert_eq!(ui.draws_asked(), before, "the poll changed nothing, so it drew nothing");
+}
+
+/// A change to what the canvas shows still draws: a new selection, which
+/// no panel model of the canvas's holds, asks for a frame.
+#[test]
+fn a_selection_change_draws_a_frame() {
+    let mut ui = Ui::open("subtractive.ron");
+    let _ = ui.redraw();
+    let before = ui.draws_asked();
+    ui.send(Message::Canvas(CanvasEvent::Select(vec![4])));
+    assert!(ui.draws_asked() > before, "the selection is drawn");
+}
+
+/// A light the canvas shows draws when it changes, with no panel's model
+/// moving: its reading is in the canvas's panel values, whose generation
+/// the sync compares (`loom_canvas::DrawKey`).
+#[test]
+fn a_light_change_draws_a_frame() {
+    let mut ui = Ui::open("subtractive.ron");
+    let (module, widget) = {
+        let app = ui.app_mut();
+        let module = app.session.controller.add_module("loom.env.envelope").unwrap().0;
+        app.session.positions.insert(module, (600.0, 0.0));
+        app.commit();
+        let descriptor = app
+            .session
+            .controller
+            .graph()
+            .node(loom_core::ModuleId(module))
+            .unwrap()
+            .descriptor;
+        (
+            module,
+            descriptor.panel.widgets.iter().position(|w| w.binds("level")).unwrap(),
+        )
+    };
+    let _ = ui.redraw();
+    ui.send(Message::Canvas(CanvasEvent::VisibleDisplays(vec![module])));
+    let _ = ui.redraw();
+    let before = ui.draws_asked();
+    ui.send(Message::Lights(vec![((module, widget), 0.7)]));
+    assert!(ui.draws_asked() > before, "the light's new brightness is drawn");
 }
 
 /// The measuring animation moves the canvas's camera on animation frames
@@ -324,8 +366,7 @@ fn focused_on_new() -> Ui {
 }
 
 /// The canvas's window-wide shortcuts work while a part of the runtime's
-/// has the focus, as they did on Iced, where the canvas heard every key:
-/// Cmd+V pastes at the pointer, Cmd+0 resets the zoom, and Cmd+A selects
+/// has the focus: Cmd+V pastes at the pointer, Cmd+0 resets the zoom, and Cmd+A selects
 /// every tile, with the toolbar's New button focused.
 #[test]
 fn the_canvas_shortcuts_work_with_the_focus_elsewhere() {
@@ -430,8 +471,8 @@ fn a_scripted_step_reaches_the_typed_field() {
     assert!(typed.bounds.contains(at), "{at:?} is in {:?}", typed.bounds);
 }
 
-/// A press outside the canvas takes the keys from a canvas control, as on
-/// Iced, where the canvas heard every press: in the press's own step the
+/// A press outside the canvas takes the keys from a canvas control: in the
+/// press's own step the
 /// app counts it, then the canvas lets go (`FocusChanged(None)`), before
 /// the release. A digit typed after it opens no typed field on the
 /// control left behind, and a later sync replays nothing.

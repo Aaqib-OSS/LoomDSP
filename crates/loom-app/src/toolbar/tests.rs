@@ -119,11 +119,10 @@ fn toolbar_nodes(ui: &mut crate::ui_test::Ui) -> String {
 }
 
 /// The toolbar's nodes at the top level and inside a sub-patch match the
-/// snapshot taken from the toolbar as Iced drew it, before row 2 of plan
-/// 3.2 moved it: the move keeps every name, description, state, and
-/// action. One change is deliberate: the toolbar's role is Toolbar, not
-/// Group, and it is horizontal (the WAI-ARIA toolbar pattern; Brylie's
-/// decision, 2026-11-19). Main's Map toggle (#849) is in the snapshot too.
+/// recorded snapshot: every name, description, state, and action. The
+/// toolbar's role is Toolbar, and it is horizontal (the WAI-ARIA toolbar
+/// pattern; Brylie's decision, 2026-11-19). The Map toggle (#849) is in
+/// the snapshot too.
 /// `LOOM_UPDATE_REFERENCES=1` writes the snapshot.
 #[test]
 fn the_toolbar_nodes_match_the_snapshot() {
@@ -412,8 +411,7 @@ fn a_click_leaves_our_focus_where_it_was() {
 }
 
 /// When the canvas has the keys, a click on a toolbar button takes them
-/// from the focused knob, as a click on Iced's toolbar did on main, and
-/// moves no focus of ours: the next arrow goes back to the canvas and
+/// from the focused knob, and moves no focus of ours: the next arrow goes back to the canvas and
 /// moves the selected tile.
 #[test]
 fn a_click_takes_the_keys_from_a_knob_back_to_the_canvas() {
@@ -472,7 +470,9 @@ fn a_focused_undo_that_turns_off_hands_the_focus_to_new() {
 /// The toolbar is one Tab stop (the WAI-ARIA toolbar pattern; Brylie's
 /// decision, 2026-11-19): at the top level, Tab from any of its buttons
 /// goes into the canvas and Shift+Tab to the bar's last stop, and Tab
-/// back in lands on the button last focused, as Ctrl+Tab does.
+/// back in lands on the button last focused, as Ctrl+Tab does. The Tab
+/// into the canvas lands on a tile, as Tab from nothing does, with no
+/// press lost between the two.
 #[test]
 fn the_toolbar_is_one_tab_stop() {
     use loom_ui_core::{Key, Modifiers};
@@ -488,7 +488,15 @@ fn the_toolbar_is_one_tab_stop() {
     ui.tap(Key::Tab, Modifiers::NONE);
     assert_eq!(ui.runtime().focused(), Some(&stops[2]), "in on the button last focused");
     ui.tap(Key::Tab, Modifiers::NONE);
-    assert_eq!(ui.runtime().focused(), None, "out of the toolbar, into the canvas");
+    assert_eq!(
+        ui.runtime().focused(),
+        Some(&crate::canvas::canvas_id()),
+        "out of the toolbar, into the canvas, in the same press"
+    );
+    assert!(
+        !ui.app().session.selection.is_empty(),
+        "the canvas took it as Tab from nothing"
+    );
 }
 
 /// The focus ring sits on the panel's colour, never on a neighbour (ui-layer.md,
@@ -571,4 +579,31 @@ fn no_focus_ring_reaches_a_neighbour() {
             }
         }
     }
+}
+
+/// Moving the pointer over the toolbar's buttons rebuilds no panel: a
+/// button's hover look is widget state the runtime keeps, not part of
+/// the toolbar's model (ui-layer.md, section 2).
+#[test]
+fn hovering_the_toolbar_rebuilds_no_panel() {
+    let mut ui = crate::ui_test::Ui::open("subtractive.ron");
+    ui.redraw();
+    let before = ui.runtime().counts();
+    for name in ["open", "save", "panic"] {
+        let at = ui
+            .runtime()
+            .bounds(&toolbar_id().with(name))
+            .unwrap_or_else(|| panic!("the toolbar shows `{name}`"))
+            .center();
+        ui.move_to(at);
+        assert_eq!(
+            ui.runtime().hovered(),
+            Some(&toolbar_id().with(name)),
+            "the pointer is on it"
+        );
+    }
+    ui.redraw();
+    let after = ui.runtime().counts();
+    assert!(after.turns > before.turns, "the moves reached the runtime");
+    assert_eq!(after.panels_changed, before.panels_changed, "hover built no panel");
 }

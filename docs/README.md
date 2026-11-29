@@ -66,7 +66,7 @@ Why decisions are kept apart from specifications: a decision record explains *wh
 | Document | Purpose |
 |---|---|
 | [Phase 0 engine](benchmarks/p0-engine.md) | Feedback loop cost, example patch cost, live and offline stress results |
-| [Phase 0 UI spikes](benchmarks/p0-ui-spikes.md) | Iced + iced_nodegraph and egui-snarl, measured on the reference laptop |
+| [Phase 0 UI spikes](benchmarks/p0-ui-spikes.md) | Two GUI toolkits and a node-editor crate, measured on the reference laptop |
 | [Phase 1 canvas](benchmarks/p1-canvas.md) | Our own canvas: how to measure it, and the results |
 | [Phase 1 modulation](benchmarks/p1-modulation.md) | Cost of a modulated filter cutoff, and of 1 to 16 assignments on one parameter |
 | [Mono engine cost after stereo, 2026-11-01](benchmarks/2026-11-01-stereo-mono.md) | The mono add chain before and after the stereo work |
@@ -74,6 +74,7 @@ Why decisions are kept apart from specifications: a decision record explains *wh
 | [Sub-patch modes, 2026-11-09](benchmarks/2026-11-09-sub-patch-modes.md) | A select, a layer, and a stack of 8 voices against one voice |
 | [Polysynth, 2026-11-15](benchmarks/2026-11-15-polysynth.md) | The 8-voice polysynth as a share of real time, shipped and with the Quietest `level` loop (NFR-PERF-01) |
 | [Layered polysynth, 2026-11-16](benchmarks/2026-11-16-polysynth-large.md) | The second reference patch, a layered 8-voice synth of 96 modules and 553 module runs per block, as a share of real time (NFR-PERF-01) |
+| [Browser and matrix value change, 2026-11-29](benchmarks/2026-11-29-browser-matrix-value-change.md) | One value change with the module browser over 1,000 entries and a full modulation matrix, with memory and the browser's first build (ui-layer.md, phase 3) |
 
 ## How to read requirement IDs
 

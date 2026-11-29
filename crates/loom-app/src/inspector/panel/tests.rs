@@ -159,6 +159,26 @@ fn the_authors_box_keeps_its_draft_until_focus_leaves() {
     assert_eq!(ui.app().session.edits.history.len(), steps, "no undo step");
 }
 
+/// Undo in the Authors box undoes the typing in the box and never reaches
+/// the patch's history (undo.md, What is not undoable, Root Patch info).
+#[test]
+fn undo_in_the_authors_box_undoes_its_typing_not_the_patch() {
+    let mut ui = patch_info();
+    let step = ui.app().session.edits.history.undo_step().map(|s| s.name().to_owned());
+    let steps = ui.app().session.edits.history.len();
+    ui.focus(&authors_part());
+    let _ = ui.typewrite("Ada");
+    let _ = ui.tap(Key::Character('z'), Modifiers::platform_shortcut());
+    assert_ne!(ui.app().session.patch_info.authors, "Ada", "the box undid its typing");
+    assert_eq!(ui.focused_field(), Some(authors_part()), "the box keeps the focus");
+    assert_eq!(ui.app().session.edits.history.len(), steps, "no patch undo step");
+    assert_eq!(
+        ui.app().session.edits.history.undo_step().map(|s| s.name().to_owned()),
+        step,
+        "the patch's history is untouched"
+    );
+}
+
 /// Alt+Enter (Option+Return) in the Authors box types a line break, as
 /// Enter does, and opens no menu: a field has no menu here, so the menu
 /// key that Alt+Enter is on the canvas stays out of it (ui-layer.md,
@@ -275,7 +295,7 @@ fn tab(ui: &mut Ui, back: bool) {
 /// Every control of patch info is in the Tab order, top to bottom as it is
 /// laid out (WCAG 2.2, SC 2.4.3; Brylie's decision, 2026-11-25): Authors,
 /// the tags as one stop, the Tags field, Choose, Keyboard shortcuts, then
-/// the bar. Back from Authors, the top run's last stop.
+/// the bar. Back from Authors, the tab list, then the canvas's last tile.
 #[test]
 fn tab_walks_patch_info_top_to_bottom() {
     use crate::patch_info::tag_remove_id;
@@ -314,7 +334,8 @@ fn tab_walks_patch_info_top_to_bottom() {
         assert_eq!(focused(&ui).as_ref(), Some(id));
     }
     // Before the first, the tab list, one stop before its panel (the
-    // WAI-ARIA Tabs pattern; plan 3.2, row 4e), then the top run.
+    // WAI-ARIA Tabs pattern; plan 3.2, row 4e), then the canvas's last
+    // tile, as reading order goes (Brylie's decision, 2026-11-29).
     tab(&mut ui, true);
     assert_eq!(
         focused(&ui),
@@ -322,10 +343,12 @@ fn tab_walks_patch_info_top_to_bottom() {
         "back to the tab list"
     );
     tab(&mut ui, true);
+    assert_eq!(focused(&ui), Some(crate::canvas::canvas_id()), "back into the canvas");
+    let last = ui.app().session.scene.reading_order().last().map(|tile| tile.id);
     assert_eq!(
-        focused(&ui).as_ref(),
-        ui.app().top_stops().last(),
-        "back to the top run"
+        ui.app().session.selection.iter().copied().next(),
+        last,
+        "on its last tile"
     );
 }
 
@@ -417,8 +440,8 @@ fn escape_on_a_button_returns_to_the_canvas() {
 }
 
 /// Every node patch info gives has a role, every part but text has a name,
-/// every part that acts offers its action and lies in the column, and the
-/// parts Iced's items gave keep their IDs (plan 3.2, row 4d's gate).
+/// every part that acts offers its action and lies in the column, and
+/// each part keeps its UI ID.
 #[test]
 fn patch_infos_nodes_are_named_and_placed() {
     let mut ui = with_tags(&["drone"]);
@@ -592,9 +615,8 @@ fn a_modules_column_scrolls_its_rows_and_says_what_shows() {
 }
 
 /// A screen reader's SetValue on a row's value field commits the value as
-/// one undo step, as Iced's field did: it goes to the app's item, not the
-/// runtime's field, which would only make a draft of it (plan 3.2, row
-/// 4d.2).
+/// one undo step: it goes to the app's item, not the runtime's field,
+/// which would only make a draft of it.
 #[test]
 fn a_screen_readers_set_value_on_a_value_field_commits_one_step() {
     let mut ui = Ui::open("subtractive.ron");
@@ -1300,7 +1322,7 @@ fn a_commit_by_leaving_a_field_wakes_autosave() {
 }
 
 /// A whole-number parameter steps one value by key however wide its
-/// range, as Iced's slider did on main: a noise seed spans 1 to 65535,
+/// range: a noise seed spans 1 to 65535,
 /// so a step of 1% would skip about 655 seeds (CodeRabbit on #900).
 #[test]
 fn a_wide_whole_number_slider_steps_one_value_by_key() {

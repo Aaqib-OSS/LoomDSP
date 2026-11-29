@@ -2,8 +2,6 @@
 //! update: the canvas's live view, its typed field, and the field that has
 //! the keys.
 //!
-//! On Iced these lived in its widgets, so the app asked the window and the
-//! answer came on a later turn (window questions, gone in phase 4, P4).
 //! The runtime holds them, and an update's context reads them, so the app
 //! keeps them for the update that needs them: Tab between fields and a
 //! shortcut read the focus in the key's own turn (ui-layer.md, section 6,
@@ -25,6 +23,9 @@ pub(crate) struct WindowNow {
     pub(crate) typed: Option<CanvasTyped>,
     /// The text field that has the keys, if one does.
     pub(crate) field: Option<UiId>,
+    /// The runtime's focus stops, in reading order, as last laid out: for
+    /// a Tab step that needs one the app keeps no list of (`chrome.rs`).
+    pub(crate) stops: Vec<UiId>,
     /// There is a window: the runtime holds the window's root panel. An
     /// update through `App::send`, in tests, has none, so nothing reads
     /// where a part is.
@@ -38,6 +39,7 @@ impl App {
             canvas: crate::canvas::live_view(cx),
             typed: crate::canvas::live_typed(self, cx),
             field: cx.focused().filter(|_| cx.field_has_focus()).cloned(),
+            stops: cx.focus_stops().to_vec(),
             window: cx.holds(&crate::chrome::window_id()),
         };
     }
