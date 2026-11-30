@@ -538,3 +538,90 @@ fn trace_watch_sizes_use_the_drawn_area() {
     assert_eq!(xy, expected(8));
     assert!(xy.is_some_and(|size| size.width == size.height));
 }
+
+/// Starts a stand-in watcher on `ledger` for the app's current engine that
+/// sends `message` once, and returns the watcher and what it sent.
+fn one_reading(
+    app: &crate::App,
+    ledger: &crate::watcher::Ledger,
+    waker: &Waker<Message>,
+    queue: &mpsc::Receiver<Message>,
+    message: Message,
+) -> (Watcher, Message) {
+    let outlet_message = std::sync::Mutex::new(Some(message));
+    let watcher = Watcher::start(
+        &ledger.for_engine(app.generation),
+        1,
+        1,
+        waker.clone(),
+        |message: Message| message,
+        move |outlet| {
+            if let Some(message) = outlet_message.lock().unwrap().take() {
+                let _ = outlet.try_send(message);
+            }
+        },
+    );
+    let sent = queue
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the watcher sent");
+    (watcher, sent)
+}
+
+/// Every kind of engine reading the audit of finding 7 found, read by the
+/// old engine's watcher and taken after Open replaced that engine, is
+/// dropped: meters, scopes, and peaks (telemetry), lights, the output's
+/// stats, and the input's drift. Each was drained from the queue before
+/// the swap, as a reading on its way is. A reading the new engine's
+/// watcher sends is taken, and so is one no watcher sent, as a test hands
+/// one in (panels.md, Clip on a meter).
+#[test]
+fn every_engine_reading_from_a_replaced_engine_is_dropped() {
+    let (sender, queue) = mpsc::channel();
+    let waker = Waker::new(sender, Arc::new(|| {}));
+    let mut app = app();
+    let input = crate::input_watch::Event {
+        underruns: 1,
+        overruns: 0,
+        show: true,
+        failed: false,
+        ready: false,
+    };
+    let stats = crate::audio_watch::Event::Stats {
+        dropouts: 0,
+        at: std::time::Instant::now(),
+        peak: 0.0,
+        max: 0.0,
+        silenced: false,
+        clipped: true,
+    };
+    let kinds = |ledgers: &crate::watching::Ledgers| {
+        vec![
+            (
+                ledgers.monitor.clone(),
+                Message::Telemetry(crate::monitor::Update::default()),
+            ),
+            (ledgers.lights.clone(), Message::Lights(vec![((1, 0), 1.0)])),
+            (ledgers.audio.clone(), Message::Audio(stats)),
+            (ledgers.input.clone(), Message::InputAudio(input)),
+        ]
+    };
+    let old: Vec<(Watcher, Message)> = kinds(&app.watchers.ledgers)
+        .into_iter()
+        .map(|(ledger, message)| one_reading(&app, &ledger, &waker, &queue, message))
+        .collect();
+    assert!(app.replace(crate::Source::Empty));
+    for (_, stale) in &old {
+        assert!(!app.watched_message_taken(stale), "dropped: {stale:?}");
+    }
+    let new: Vec<(Watcher, Message)> = kinds(&app.watchers.ledgers)
+        .into_iter()
+        .map(|(ledger, message)| one_reading(&app, &ledger, &waker, &queue, message))
+        .collect();
+    for (_, fresh) in &new {
+        assert!(app.watched_message_taken(fresh), "taken: {fresh:?}");
+    }
+    assert!(
+        app.watched_message_taken(&Message::Lights(Vec::new())),
+        "a reading no watcher sent is taken"
+    );
+}

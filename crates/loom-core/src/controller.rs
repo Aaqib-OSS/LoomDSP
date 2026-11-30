@@ -76,6 +76,7 @@ pub fn create_engine(registry: Arc<Registry>, config: EngineConfig) -> EnginePar
     let displays = Arc::new(DisplayTable::new(config.max_modules));
     let live = Arc::new(LiveTable::new(config.max_live_values));
     let midi_feedback = Arc::new(MidiFeedback::new());
+    let panic_request = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let midi_releases = Arc::new(crate::midi::releases::Releases::new());
     let engine = Engine::new(
         config,
@@ -93,7 +94,7 @@ pub fn create_engine(registry: Arc<Registry>, config: EngineConfig) -> EnginePar
             pairs: pair_tx,
         },
         (displays.clone(), live.clone()),
-        stats.clone(),
+        (stats.clone(), panic_request.clone()),
     );
     let controller = Controller {
         registry,
@@ -115,6 +116,7 @@ pub fn create_engine(registry: Arc<Registry>, config: EngineConfig) -> EnginePar
         following_midi_clock: false,
         config,
         stats: stats.clone(),
+        panic_request,
         cable_fades: CableFades::default(),
     };
     EngineParts {
@@ -222,6 +224,8 @@ pub struct Controller {
     following_midi_clock: bool,
     config: EngineConfig,
     stats: Arc<EngineStats>,
+    /// The panic request the engine reads at each buffer (panic.md, rule 1).
+    panic_request: Arc<std::sync::atomic::AtomicBool>,
     /// What the next compile needs to fade the changes since the last one.
     cable_fades: CableFades,
 }
