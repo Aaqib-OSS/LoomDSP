@@ -35,6 +35,7 @@ struct PadState;
 impl Custom<Pads> for PadState {
     fn paint(&self, _app: &Pads, bounds: Rect, painter: &mut dyn TextPainter) {
         painter.quad(Quad {
+            angle: 0.0,
             rect: bounds,
             fill: MARK,
             border: Color::TRANSPARENT,
@@ -75,6 +76,10 @@ struct Pads {
 }
 
 impl App for Pads {
+    fn hint_style(&self) -> crate::HintStyle {
+        crate::app::tests::hint_style()
+    }
+
     type Message = ();
 
     fn update(&mut self, _message: (), _cx: &Context<'_, ()>) -> Effects<()> {

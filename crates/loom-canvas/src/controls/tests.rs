@@ -31,10 +31,11 @@ fn scene_with(widgets: Vec<(WidgetViewKind, u8)>) -> Scene {
         vec![ModuleView {
             size: None,
             unknown: false,
+            voices: 1,
             id: 1,
             title: String::new(),
             hover: crate::scene::HoverText::default(),
-            accent: Color::BLACK,
+            icon: None,
             position: Point::ORIGIN,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -64,7 +65,7 @@ fn a_dimmed_knob_and_fader_show_no_value() {
             3,
         ),
     ]);
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let build = |dimmed: bool| {
         let mut values = PanelValues::new();
         for index in 0..2 {
@@ -78,10 +79,9 @@ fn a_dimmed_knob_and_fader_show_no_value() {
                 },
             );
         }
-        ControlGeometry::build(&scene, &values, &palette)
+        ControlGeometry::build(&scene, &values, crate::Steps::default(), &style)
     };
-    let value = packed(palette.control_value);
-    let text = packed(palette.text);
+    let value = packed(style.roles.value);
     let shown = build(false);
     assert!(
         shown.arcs.iter().any(|a| a.colour() == value),
@@ -95,10 +95,15 @@ fn a_dimmed_knob_and_fader_show_no_value() {
     let dimmed = build(true);
     assert_eq!(dimmed.arcs.len(), 1, "only the knob's track");
     assert!(dimmed.arcs.iter().all(|a| a.colour() != value));
-    assert!(dimmed.shapes.iter().all(|s| s.fill() != value), "no fader fill");
-    assert!(dimmed.shapes.iter().all(|s| s.fill() != text), "no knob pointer");
+    assert!(
+        dimmed.shapes.iter().all(|s| s.fill() != value),
+        "no fader fill and no knob pointer"
+    );
     // The pointer, the fill, and the handle go; a veil goes over each.
-    let veil = packed(Color { a: 0.6, ..palette.tile });
+    let veil = packed(Color {
+        a: 0.6,
+        ..style.surfaces.tile
+    });
     assert_eq!(dimmed.shapes.iter().filter(|s| s.fill() == veil).count(), 2);
     assert_eq!(shown.shapes.len() - 3 + 2, dimmed.shapes.len());
 }
@@ -106,9 +111,9 @@ fn a_dimmed_knob_and_fader_show_no_value() {
 #[test]
 fn values_change_only_the_control_geometry() {
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut values = PanelValues::new();
-    let before = ControlGeometry::build(&scene, &values, &palette);
+    let before = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     let scene_generation = scene.generation();
 
     values.set(
@@ -120,14 +125,17 @@ fn values_change_only_the_control_geometry() {
             ..WidgetValue::default()
         },
     );
-    let after = ControlGeometry::build(&scene, &values, &palette);
+    let after = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     // The scene, and so the tile, port, and cable buffers, did not change.
     assert_eq!(scene.generation(), scene_generation);
     assert_ne!(after.key, before.key);
     // The knob's value arc grew from its start cap to half its sweep.
     assert_eq!(after.arcs.len(), before.arcs.len());
-    assert!((before.arcs[1].sweep() - KNOB_SWEEP * KNOB_START_CAP).abs() < 1e-6);
-    assert!((after.arcs[1].sweep() - KNOB_SWEEP * 0.5).abs() < 1e-6);
+    assert!(
+        (before.arcs[1].sweep() - loom_style::DARK.canvas.knob.sweep * loom_style::DARK.canvas.knob.start_cap).abs()
+            < 1e-6
+    );
+    assert!((after.arcs[1].sweep() - loom_style::DARK.canvas.knob.sweep * 0.5).abs() < 1e-6);
 }
 
 /// A knob at its minimum still draws an orange start cap, so it reads as
@@ -136,7 +144,7 @@ fn values_change_only_the_control_geometry() {
 #[test]
 fn a_knob_at_its_minimum_shows_a_start_cap() {
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let value_arc = |position: f32| {
         let mut values = PanelValues::new();
         values.set(
@@ -147,12 +155,15 @@ fn a_knob_at_its_minimum_shows_a_start_cap() {
                 ..WidgetValue::default()
             },
         );
-        ControlGeometry::build(&scene, &values, &palette).arcs[1]
+        ControlGeometry::build(&scene, &values, crate::Steps::default(), &style).arcs[1]
     };
     let low = value_arc(0.0);
-    assert_eq!(low.colour(), packed(palette.control_value), "in the value colour");
+    assert_eq!(low.colour(), packed(style.roles.value), "in the value colour");
     assert!(low.sweep() > 0.0, "a start cap at 0");
-    assert!((value_arc(1.0).sweep() - KNOB_SWEEP).abs() < 1e-6, "the whole arc at 1");
+    assert!(
+        (value_arc(1.0).sweep() - loom_style::DARK.canvas.knob.sweep).abs() < 1e-6,
+        "the whole arc at 1"
+    );
 }
 
 fn modulated(position: f32, modulation: ModulationMark) -> WidgetValue {
@@ -167,29 +178,34 @@ fn modulated(position: f32, modulation: ModulationMark) -> WidgetValue {
 fn dot(geometry: &ControlGeometry, scene: &Scene, index: usize) -> Option<Shape> {
     let module = &scene.modules()[0];
     let kind = &module.panel.widgets[index].kind;
-    let c = modulation_dot_centre(kind, module.widget_bounds(index).unwrap());
-    let want = [c.x - DOT_RADIUS, c.y - DOT_RADIUS, 2.0 * DOT_RADIUS, 2.0 * DOT_RADIUS];
+    let c = modulation_dot_centre(kind, module.widget_bounds(index).unwrap(), &loom_style::DARK);
+    let want = [
+        c.x - loom_style::DARK.canvas.controls.modulation_dot,
+        c.y - loom_style::DARK.canvas.controls.modulation_dot,
+        2.0 * loom_style::DARK.canvas.controls.modulation_dot,
+        2.0 * loom_style::DARK.canvas.controls.modulation_dot,
+    ];
     geometry.shapes.iter().find(|s| s.rect() == want).copied()
 }
 
 #[test]
 fn a_knob_range_draws_one_arc_and_no_dot() {
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut values = PanelValues::new();
     values.set(1, 0, modulated(0.5, ModulationMark::None));
-    let plain = ControlGeometry::build(&scene, &values, &palette);
+    let plain = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     values.set(1, 0, modulated(0.5, ModulationMark::Range { low: 0.25, high: 0.75 }));
-    let ranged = ControlGeometry::build(&scene, &values, &palette);
+    let ranged = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     assert_eq!(ranged.arcs.len(), plain.arcs.len() + 1);
     let arc = ranged.arcs.last().unwrap();
     let expected = ArcShape::new(
-        knob_centre(scene.modules()[0].widget_bounds(0).unwrap()),
-        RANGE_RADIUS,
-        1.5,
-        KNOB_START + KNOB_SWEEP * 0.25,
-        KNOB_SWEEP * 0.5,
-        palette.modulation,
+        knob_centre(scene.modules()[0].widget_bounds(0).unwrap(), &loom_style::DARK),
+        loom_style::DARK.canvas.knob.range_radius,
+        loom_style::DARK.canvas.knob.range_arc,
+        loom_style::DARK.canvas.knob.start + loom_style::DARK.canvas.knob.sweep * 0.25,
+        loom_style::DARK.canvas.knob.sweep * 0.5,
+        style.roles.assignment,
     );
     assert_eq!(bytemuck::bytes_of(arc), bytemuck::bytes_of(&expected));
     assert!(dot(&ranged, &scene, 0).is_none());
@@ -197,15 +213,15 @@ fn a_knob_range_draws_one_arc_and_no_dot() {
 
 #[test]
 fn dots_show_on_knobs_without_a_range_and_on_toggles_and_radios() {
-    let colour = packed(Palette::default().modulation);
+    let colour = packed(loom_style::DARK.roles.assignment);
     let clear = packed(Color::TRANSPARENT);
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut values = PanelValues::new();
     values.set(1, 0, modulated(0.5, ModulationMark::Dot));
     values.set(1, 1, modulated(0.0, ModulationMark::Dot));
     values.set(1, 2, modulated(1.0, ModulationMark::Dot));
-    let lit = ControlGeometry::build(&scene, &values, &palette);
+    let lit = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     for index in 0..3 {
         let mark = dot(&lit, &scene, index).expect("a dot");
         assert_eq!((mark.fill(), mark.border_width()), (colour, 0.0), "widget {index}");
@@ -218,25 +234,25 @@ fn dots_show_on_knobs_without_a_range_and_on_toggles_and_radios() {
     }
     // Every assignment off: a hollow ring in the full colour, the same
     // size, so it keeps its contrast and differs by shape.
-    let off = ControlGeometry::build(&scene, &values, &palette);
+    let off = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     for index in 0..3 {
         let ring = dot(&off, &scene, index).expect("a ring");
         assert_eq!(
             (ring.fill(), ring.border(), ring.border_width()),
-            (clear, colour, RING_WIDTH),
+            (clear, colour, loom_style::DARK.canvas.knob.ring),
             "widget {index}"
         );
     }
     // Nothing modulated, no dots.
-    let plain = ControlGeometry::build(&scene, &PanelValues::new(), &palette);
+    let plain = ControlGeometry::build(&scene, &PanelValues::new(), crate::Steps::default(), &style);
     assert!((0..3).all(|index| dot(&plain, &scene, index).is_none()));
 }
 
 #[test]
 fn a_knob_focus_ring_clears_the_range_arc_and_the_caption() {
     let rect = Rect::new(Point::ORIGIN, Size::new(3.0 * GRID, 3.0 * GRID));
-    let c = knob_centre(rect);
-    let (ring, corner) = focus_ring(&WidgetViewKind::Knob { steps: 0 }, rect);
+    let c = knob_centre(rect, &loom_style::DARK);
+    let (ring, corner) = focus_ring(&WidgetViewKind::Knob { steps: 0 }, rect, &loom_style::DARK);
     // Signed distance from a point to the ring's outline: negative inside.
     let outline = |p: Point| {
         let qx = (p.x - ring.center_x()).abs() - (ring.width * 0.5 - corner);
@@ -245,9 +261,9 @@ fn a_knob_focus_ring_clears_the_range_arc_and_the_caption() {
     };
     // The keyboard focus border (1.5) and the MIDI learn border (2.5)
     // are drawn inside the outline. Neither may reach the arc.
-    let arc_outer = RANGE_RADIUS + 0.75;
+    let arc_outer = loom_style::DARK.canvas.knob.range_radius + 0.75;
     for step in 0..=270 {
-        let angle = KNOB_START + KNOB_SWEEP * step as f32 / 270.0;
+        let angle = loom_style::DARK.canvas.knob.start + loom_style::DARK.canvas.knob.sweep * step as f32 / 270.0;
         let p = Point::new(c.x + arc_outer * angle.sin(), c.y - arc_outer * angle.cos());
         let gap = -outline(p);
         assert!(gap >= 2.5 - 1e-4, "learn border reaches the arc at {angle}: gap {gap}");
@@ -263,16 +279,16 @@ fn modulation_changes_only_the_control_geometry() {
     // Depth, polarity, and on/off reach the canvas as a new mark. Like a
     // value, it rebuilds only the controls (ADR-0010).
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let scene_generation = scene.generation();
     let mut values = PanelValues::new();
     values.set(1, 0, modulated(0.5, ModulationMark::Range { low: 0.5, high: 0.75 }));
-    let before = ControlGeometry::build(&scene, &values, &palette);
+    let before = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     values.set(1, 0, modulated(0.5, ModulationMark::Ring));
-    let after = ControlGeometry::build(&scene, &values, &palette);
+    let after = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     assert_eq!(scene.generation(), scene_generation);
-    assert_eq!(after.key.0, before.key.0);
-    assert_ne!(after.key.1, before.key.1);
+    assert_eq!(after.key.generations[0], before.key.generations[0]);
+    assert_ne!(after.key.generations[1], before.key.generations[1]);
 }
 
 /// A knob with a live value gets one dot on its range arc, at the knob
@@ -280,11 +296,11 @@ fn modulation_changes_only_the_control_geometry() {
 #[test]
 fn the_live_value_is_a_dot_on_the_range_arc() {
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut values = PanelValues::new();
     let range = ModulationMark::Range { low: 0.25, high: 0.75 };
     values.set(1, 0, modulated(0.5, range));
-    let without = ControlGeometry::build(&scene, &values, &palette);
+    let without = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     values.set(
         1,
         0,
@@ -293,20 +309,23 @@ fn the_live_value_is_a_dot_on_the_range_arc() {
             ..modulated(0.5, range)
         },
     );
-    let with = ControlGeometry::build(&scene, &values, &palette);
+    let with = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     assert_eq!(with.shapes.len(), without.shapes.len() + 1);
-    assert_eq!(with.key.0, without.key.0, "the scene is not rebuilt");
+    assert_eq!(
+        with.key.generations[0], without.key.generations[0],
+        "the scene is not rebuilt"
+    );
     // At 0 and 1 the dot sits at the ends of the sweep, down left and
     // down right, on the range radius; at 0.5 straight up.
     let c = Point::ORIGIN;
     let (low, mid, high) = (
-        live_dot_centre(c, 0.0),
-        live_dot_centre(c, 0.5),
-        live_dot_centre(c, 1.0),
+        live_dot_centre(c, 0.0, &loom_style::DARK),
+        live_dot_centre(c, 0.5, &loom_style::DARK),
+        live_dot_centre(c, 1.0, &loom_style::DARK),
     );
     assert!(low.x < 0.0 && low.y > 0.0);
     assert!(high.x > 0.0 && high.y > 0.0);
-    assert!(mid.x.abs() < 1e-4 && (mid.y + RANGE_RADIUS).abs() < 1e-4);
+    assert!(mid.x.abs() < 1e-4 && (mid.y + loom_style::DARK.canvas.knob.range_radius).abs() < 1e-4);
 }
 
 #[test]
@@ -341,12 +360,20 @@ fn knob_steps() {
     assert_eq!(knob_step(1.0, true, false, 0), 1.0);
 }
 
+/// A meter's bar is light on below -12 dB, its middle zone's own colour
+/// up to -3 dB, and the warning red above. The middle zone is a level, not
+/// an edit, so it reads `canvas.meter_mid`, which a restyle can set apart
+/// from the editable value's orange (visual-system.md, Status messages).
 #[test]
 fn meter_colours_follow_the_decibel_zones() {
-    let palette = Palette::default();
-    assert_eq!(meter_colour(level_of_db(-30.0), &palette), palette.light_on);
-    assert_eq!(meter_colour(level_of_db(-6.0), &palette), palette.control_value);
-    assert_eq!(meter_colour(level_of_db(-1.0), &palette), palette.warning);
+    let style = loom_style::DARK;
+    assert_eq!(meter_colour(level_of_db(-30.0), &style), style.roles.light_on);
+    assert_eq!(meter_colour(level_of_db(-6.0), &style), style.canvas.meter_mid);
+    assert_eq!(meter_colour(level_of_db(-1.0), &style), style.roles.warning);
+    let mut apart = style.clone();
+    apart.canvas.meter_mid = style.roles.light_on;
+    assert_eq!(meter_colour(level_of_db(-6.0), &apart), style.roles.light_on);
+    assert_eq!(apart.roles.value, style.roles.value, "the value's orange stays");
 }
 
 #[test]
@@ -355,10 +382,11 @@ fn the_peak_line_is_never_below_the_bar() {
         vec![ModuleView {
             size: None,
             unknown: false,
+            voices: 1,
             id: 1,
             title: String::new(),
             hover: crate::scene::HoverText::default(),
-            accent: Color::BLACK,
+            icon: None,
             position: Point::ORIGIN,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -393,7 +421,7 @@ fn the_peak_line_is_never_below_the_bar() {
             ..WidgetValue::default()
         },
     );
-    let geometry = ControlGeometry::build(&meter, &values, &Palette::default());
+    let geometry = ControlGeometry::build(&meter, &values, crate::Steps::default(), &loom_style::DARK);
     // Track, bar, peak line.
     assert_eq!(geometry.shapes.len(), 3);
     let bar = geometry.shapes[1].rect();
@@ -412,10 +440,11 @@ fn stereo_meter_draws_two_tracks() {
             id: 1,
             title: String::new(),
             hover: crate::scene::HoverText::default(),
-            accent: Color::BLACK,
+            icon: None,
             position: Point::ORIGIN,
             size: None,
             unknown: false,
+            voices: 1,
             inputs: Vec::new(),
             outputs: Vec::new(),
             panel: PanelView {
@@ -449,18 +478,23 @@ fn stereo_meter_draws_two_tracks() {
             ..WidgetValue::default()
         },
     );
-    let shapes = ControlGeometry::build(&meter, &values, &Palette::default()).shapes;
+    let shapes = ControlGeometry::build(&meter, &values, crate::Steps::default(), &loom_style::DARK).shapes;
     assert_eq!(shapes.len(), 4, "two tracks and the left bar and peak");
     assert!(shapes[0].rect()[0] < shapes[3].rect()[0]);
 }
 
+/// Each option takes two grid rows under the label row, so each is a
+/// 24 px target at 100% zoom (visual-system.md, Module anatomy).
 #[test]
 fn radio_rows() {
-    let rect = Rect::new(Point::ORIGIN, Size::new(36.0, 48.0));
+    let rect = Rect::new(Point::ORIGIN, Size::new(6.0 * GRID, 7.0 * GRID));
     assert_eq!(radio_option(rect, 3, Point::new(5.0, 5.0)), None);
     assert_eq!(radio_option(rect, 3, Point::new(5.0, GRID + 1.0)), Some(0));
-    assert_eq!(radio_option(rect, 3, Point::new(5.0, 3.0 * GRID + 1.0)), Some(2));
-    assert_eq!(radio_option(rect, 3, Point::new(5.0, 4.0 * GRID + 1.0)), None);
+    assert_eq!(radio_option(rect, 3, Point::new(5.0, 3.0 * GRID - 1.0)), Some(0));
+    assert_eq!(radio_option(rect, 3, Point::new(5.0, 3.0 * GRID + 1.0)), Some(1));
+    assert_eq!(radio_option(rect, 3, Point::new(5.0, 5.0 * GRID + 1.0)), Some(2));
+    assert_eq!(radio_option(rect, 3, Point::new(5.0, 7.0 * GRID + 1.0)), None);
+    const { assert!(2.0 * GRID >= crate::scene::TARGET) };
 }
 
 /// A result preview is one joined line of equal-width pieces inside its
@@ -473,7 +507,7 @@ fn a_result_preview_is_one_joined_line() {
         width: 9,
         height: 6,
         widgets: vec![WidgetView {
-            kind: WidgetViewKind::Shape { width: 9 },
+            kind: WidgetViewKind::Shape { width: 9, signal: None },
             x: 0,
             y: 0,
             label: "Shape".into(),
@@ -494,7 +528,7 @@ fn a_result_preview_is_one_joined_line() {
             ..WidgetValue::default()
         },
     );
-    let geometry = ControlGeometry::build(&scene, &values, &Palette::default());
+    let geometry = ControlGeometry::build(&scene, &values, crate::Steps::default(), &loom_style::DARK);
 
     // The frame is the only shape; the curve is all lines.
     assert_eq!(geometry.shapes.len(), 1);
@@ -502,32 +536,112 @@ fn a_result_preview_is_one_joined_line() {
     for pair in geometry.lines.windows(2) {
         assert_eq!(pair[0].ends().1, pair[1].ends().0, "the pieces join");
     }
-    assert!(geometry.lines.iter().all(|line| line.width() == PREVIEW_WIDTH));
+    assert!(
+        geometry
+            .lines
+            .iter()
+            .all(|line| line.width() == loom_style::DARK.canvas.controls.preview_line)
+    );
     // The step from 0 to 1 is one straight piece from the bottom of the
     // plot to its top.
     let (from, to) = geometry.lines[1].ends();
     assert!(from.y > to.y + 10.0, "the step rises");
     assert!((to.x - from.x) > 0.0, "the step moves right as it rises");
+    // With no output bound, the line is in the dim text.
+    let style = loom_style::DARK;
+    assert_eq!(geometry.lines[0].colour(), packed(style.surfaces.text_dim));
+}
+
+/// A shape preview's line takes the signal colour of the output it
+/// describes, as a face's curve does, not a family's: no family has a
+/// colour (visual-system.md, What stays of the family colours).
+#[test]
+fn a_preview_line_takes_its_outputs_signal_colour() {
+    let style = loom_style::DARK;
+    let mut module = scene().modules()[0].clone();
+    module.panel = PanelView {
+        width: 9,
+        height: 6,
+        widgets: vec![WidgetView {
+            kind: WidgetViewKind::Shape {
+                width: 9,
+                signal: Some(loom_style::SignalRole::Modulation),
+            },
+            x: 0,
+            y: 0,
+            label: "Shape".into(),
+            hover: crate::scene::HoverText::default(),
+            hidden: false,
+            exposed: false,
+            inert: false,
+        }],
+    };
+    let scene = Scene::new(vec![module], Vec::new());
+    let mut values = PanelValues::new();
+    values.set(
+        1,
+        0,
+        WidgetValue {
+            shape: vec![0.0, 1.0, 0.5],
+            ..WidgetValue::default()
+        },
+    );
+    let geometry = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
+    assert!(!geometry.lines.is_empty());
+    for line in &geometry.lines {
+        assert_eq!(line.colour(), packed(style.roles.modulation));
+    }
+}
+
+/// A meter on a display value that runs from zero draws its bar in an
+/// ordinary meter bar's colour, so a meter has one look whatever its
+/// family (visual-system.md, What stays of the family colours).
+#[test]
+fn a_meter_from_zero_takes_the_meter_colour() {
+    let style = loom_style::DARK;
+    let scene = scene_with(vec![(
+        WidgetViewKind::Meter {
+            zero: 0.5,
+            clips: false,
+        },
+        3,
+    )]);
+    let mut values = PanelValues::new();
+    values.set(
+        1,
+        0,
+        WidgetValue {
+            position: 0.9,
+            ..WidgetValue::default()
+        },
+    );
+    let geometry = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
+    let bar = geometry
+        .shapes
+        .iter()
+        .find(|shape| shape.fill() != packed(style.roles.light_off))
+        .expect("the bar from zero");
+    assert_eq!(bar.fill(), packed(meter_colour(0.9, &style)));
 }
 
 /// A fader's drag is along its track. Up raises a vertical one and right raises
 /// a horizontal one. The full range is at least 200 screen pixels, so a short
-/// fader at middle zoom is never coarse (panel-widgets.md, Fader).
+/// fader zoomed out is never coarse (panel-widgets.md, Fader).
 #[test]
 fn a_fader_drags_along_its_track_over_at_least_200_pixels() {
     let tall = Rect::new(Point::ORIGIN, Size::new(2.0 * GRID, 6.0 * GRID));
     let wide = Rect::new(Point::ORIGIN, Size::new(6.0 * GRID, 2.0 * GRID));
-    let up = ValueDrag::fader(tall, true, 0.7);
-    let right = ValueDrag::fader(wide, false, 0.7);
+    let up = ValueDrag::fader(tall, true, 0.7, &loom_style::DARK);
+    let right = ValueDrag::fader(wide, false, 0.7, &loom_style::DARK);
     assert_eq!(up.along(Point::new(9.0, 40.0)), -40.0);
     assert_eq!(right.along(Point::new(9.0, 40.0)), 9.0);
-    assert_eq!(up.moved(0.0, 100.0, false), 0.5, "200 pixels at middle zoom");
+    assert_eq!(up.moved(0.0, 100.0, false), 0.5, "200 pixels zoomed out");
     assert_eq!(right.moved(0.0, 100.0, false), 0.5);
     assert!((up.moved(0.0, 100.0, true) - 0.05).abs() < 1e-6, "Shift is finer");
 
     // Zoomed far in, the track on screen is longer, and it is the full range.
-    let close = ValueDrag::fader(wide, false, 5.0);
-    let length = fader_track(wide, false).width * 5.0;
+    let close = ValueDrag::fader(wide, false, 5.0, &loom_style::DARK);
+    let length = fader_track(wide, false, &loom_style::DARK).width * 5.0;
     assert!(length > 200.0);
     assert!((close.moved(0.0, length, false) - 1.0).abs() < 1e-6);
 }
@@ -542,16 +656,21 @@ fn a_fader_handle_and_bar_are_where_they_should_be() {
         (Rect::new(Point::ORIGIN, Size::new(6.0 * GRID, 2.0 * GRID)), false),
     ] {
         for t in [0.0, 0.5, 1.0] {
-            let handle = fader_handle(rect, vertical, t);
+            let handle = fader_handle(rect, vertical, t, &loom_style::DARK);
             assert!(rect.expand(0.01).contains(handle.position()), "{handle:?}");
-            let bar = fader_bar_point(rect, vertical, t);
-            assert!(on_fader_bar(rect, vertical, bar), "{bar:?}");
+            let bar = fader_bar_point(rect, vertical, t, &loom_style::DARK);
+            assert!(on_fader_bar(rect, vertical, bar, &loom_style::DARK), "{bar:?}");
             assert!(!handle.contains(bar), "the bar is clear of the handle");
             assert!(rect.contains(bar), "{bar:?} in {rect:?}");
         }
-        assert!(!on_fader_bar(rect, vertical, fader_track(rect, vertical).center()));
-        let top = fader_handle(rect, vertical, 1.0).center();
-        let bottom = fader_handle(rect, vertical, 0.0).center();
+        assert!(!on_fader_bar(
+            rect,
+            vertical,
+            fader_track(rect, vertical, &loom_style::DARK).center(),
+            &loom_style::DARK
+        ));
+        let top = fader_handle(rect, vertical, 1.0, &loom_style::DARK).center();
+        let bottom = fader_handle(rect, vertical, 0.0, &loom_style::DARK).center();
         if vertical {
             assert!(top.y < bottom.y, "up is higher");
         } else {
@@ -565,22 +684,19 @@ fn a_fader_handle_and_bar_are_where_they_should_be() {
 #[test]
 fn a_fader_shows_modulation_as_a_bar_with_a_live_dot() {
     let rect = Rect::new(Point::ORIGIN, Size::new(2.0 * GRID, 6.0 * GRID));
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let kind = WidgetViewKind::Fader {
         vertical: true,
         steps: 0,
     };
     let range = ModulationMark::Range { low: 0.2, high: 0.6 };
-    assert!(
-        modulation_dot(&kind, rect, range, &palette).is_none(),
-        "the bar shows it"
-    );
-    assert!(modulation_dot(&kind, rect, ModulationMark::Dot, &palette).is_some());
-    assert!(modulation_dot(&kind, rect, ModulationMark::Ring, &palette).is_some());
-    let bar = fader_bar(rect, true, 0.2, 0.6);
-    let track = fader_track(rect, true);
+    assert!(modulation_dot(&kind, rect, range, &style).is_none(), "the bar shows it");
+    assert!(modulation_dot(&kind, rect, ModulationMark::Dot, &style).is_some());
+    assert!(modulation_dot(&kind, rect, ModulationMark::Ring, &style).is_some());
+    let bar = fader_bar(rect, true, 0.2, 0.6, &loom_style::DARK);
+    let track = fader_track(rect, true, &loom_style::DARK);
     assert!((bar.height - track.height * 0.4).abs() < 1e-3);
-    let live = fader_bar_point(rect, true, 0.5);
+    let live = fader_bar_point(rect, true, 0.5, &loom_style::DARK);
     assert!(bar.expand(0.01).contains(live), "the live dot sits on the bar");
 }
 
@@ -687,9 +803,9 @@ fn overlapping_range_handles_follow_the_first_movement() {
 /// thing (panel-widgets.md, Range).
 #[test]
 fn a_press_on_a_range_takes_what_is_under_it() {
-    let rect = Rect::new(Point::new(0.0, 0.0), Size::new(72.0, 24.0));
-    let at = |t: f32| range_point(rect, false, t);
-    let take = |low, high, t| RangeGrab::at(rect, false, low, high, at(t));
+    let rect = Rect::new(Point::new(0.0, 0.0), Size::new(6.0 * GRID, 2.0 * GRID));
+    let at = |t: f32| range_point(rect, false, t, &loom_style::DARK);
+    let take = |low, high, t| RangeGrab::at(rect, false, low, high, at(t), &loom_style::DARK);
     assert!(matches!(
         take(0.2, 0.8, 0.2),
         Some(RangeGrab::Handle {
@@ -705,7 +821,7 @@ fn a_press_on_a_range_takes_what_is_under_it() {
         })
     ));
     assert_eq!(take(0.2, 0.8, 0.5), Some(RangeGrab::Band));
-    assert_eq!(take(0.2, 0.8, 0.05), None, "outside the band");
+    assert_eq!(take(0.4, 0.8, 0.0), None, "outside the band");
     assert_eq!(take(0.5, 0.52, 0.5), Some(RangeGrab::Either));
     assert_eq!(RangeGrab::Band.reset(), ControlPart::Both);
     assert_eq!(RangeGrab::Either.reset(), ControlPart::Both);
@@ -720,18 +836,35 @@ fn a_press_on_a_range_takes_what_is_under_it() {
 #[test]
 fn a_range_has_a_bar_on_each_side() {
     for (vertical, rect) in [
-        (false, Rect::new(Point::new(0.0, 0.0), Size::new(72.0, 24.0))),
-        (true, Rect::new(Point::new(0.0, 0.0), Size::new(24.0, 72.0))),
+        (
+            false,
+            Rect::new(Point::new(0.0, 0.0), Size::new(6.0 * GRID, 2.0 * GRID)),
+        ),
+        (true, Rect::new(Point::new(0.0, 0.0), Size::new(2.0 * GRID, 6.0 * GRID))),
     ] {
-        let low = range_bar_point(rect, vertical, ControlPart::Main, 0.5);
-        let high = range_bar_point(rect, vertical, ControlPart::Second, 0.5);
+        let low = range_bar_point(rect, vertical, ControlPart::Main, 0.5, &loom_style::DARK);
+        let high = range_bar_point(rect, vertical, ControlPart::Second, 0.5, &loom_style::DARK);
         assert_ne!(low, high);
-        assert_eq!(range_bar_at(rect, vertical, low), Some(ControlPart::Main));
-        assert_eq!(range_bar_at(rect, vertical, high), Some(ControlPart::Second));
-        let handle = range_handle(rect, vertical, 0.5);
+        assert_eq!(
+            range_bar_at(rect, vertical, low, &loom_style::DARK),
+            Some(ControlPart::Main)
+        );
+        assert_eq!(
+            range_bar_at(rect, vertical, high, &loom_style::DARK),
+            Some(ControlPart::Second)
+        );
+        let handle = range_handle(rect, vertical, 0.5, &loom_style::DARK);
         assert!(!handle.contains(low) && !handle.contains(high), "clear of the handle");
         assert!(rect.contains(low) && rect.contains(high), "inside the cell");
-        assert_eq!(range_bar_at(rect, vertical, range_point(rect, vertical, 0.5)), None);
+        assert_eq!(
+            range_bar_at(
+                rect,
+                vertical,
+                range_point(rect, vertical, 0.5, &loom_style::DARK),
+                &loom_style::DARK
+            ),
+            None
+        );
     }
 }
 
@@ -750,10 +883,10 @@ fn a_drag_delta_is_not_capped() {
 #[test]
 fn a_ghost_adds_a_hollow_mark() {
     let scene = scene();
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut values = PanelValues::new();
     values.set(1, 0, modulated(0.5, ModulationMark::None));
-    let without = ControlGeometry::build(&scene, &values, &palette);
+    let without = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     values.set(
         1,
         0,
@@ -762,9 +895,12 @@ fn a_ghost_adds_a_hollow_mark() {
             ..modulated(0.5, ModulationMark::None)
         },
     );
-    let with = ControlGeometry::build(&scene, &values, &palette);
+    let with = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
     assert_eq!(with.shapes.len(), without.shapes.len() + 1);
-    assert_eq!(with.key.0, without.key.0, "the scene is not rebuilt");
+    assert_eq!(
+        with.key.generations[0], without.key.generations[0],
+        "the scene is not rebuilt"
+    );
     assert_ne!(with.key, without.key, "the control values changed");
 }
 
@@ -773,8 +909,8 @@ fn a_ghost_adds_a_hollow_mark() {
 #[test]
 fn a_clip_light_shortens_the_bar() {
     let rect = Rect::new(Point::ORIGIN, Size::new(36.0, 72.0));
-    let plain = meter_track(rect, false);
-    let with_light = meter_track(rect, true);
+    let plain = meter_track(rect, false, &loom_style::DARK);
+    let with_light = meter_track(rect, true, &loom_style::DARK);
     assert!(with_light.height < plain.height);
     assert!(with_light.y > plain.y);
     assert!(with_light.y + with_light.height < meter_hold_centre(rect).y);
@@ -881,20 +1017,163 @@ fn no_arrow_step_on_a_button_or_a_display() {
 /// An option's bounds hold the point a click on that option lands on.
 #[test]
 fn an_option_is_where_a_click_finds_it() {
-    let rect = Rect::new(Point::new(10.0, 20.0), Size::new(6.0 * GRID, 4.0 * GRID));
+    let rect = Rect::new(Point::new(10.0, 20.0), Size::new(6.0 * GRID, 7.0 * GRID));
     let options: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
     let radio = WidgetViewKind::Radio {
         options: options.clone(),
     };
     for index in 0..3 {
-        let bounds = option_bounds(&radio, rect, index).unwrap();
+        let bounds = option_bounds(&radio, rect, index, &loom_style::DARK).unwrap();
         assert_eq!(radio_option(rect, 3, bounds.center()), Some(index));
     }
-    assert_eq!(option_bounds(&radio, rect, 3), None);
+    assert_eq!(option_bounds(&radio, rect, 3, &loom_style::DARK), None);
     let segmented = WidgetViewKind::Segmented { options, width: 6 };
     for index in 0..3 {
-        let bounds = option_bounds(&segmented, rect, index).unwrap();
-        assert_eq!(segment_at(rect, 3, bounds.center()), Some(index));
+        let bounds = option_bounds(&segmented, rect, index, &loom_style::DARK).unwrap();
+        assert_eq!(segment_at(rect, 3, bounds.center(), &loom_style::DARK), Some(index));
     }
-    assert_eq!(option_bounds(&WidgetViewKind::Toggle, rect, 0), None);
+    assert_eq!(option_bounds(&WidgetViewKind::Toggle, rect, 0, &loom_style::DARK), None);
+}
+
+/// A knob is a recessed body in the knob body colour, its range arc in the
+/// control edge, its value arc and an orange pointer at the value's angle,
+/// turned from the top; no part of it is white (visual-system.md, Knobs).
+#[test]
+fn a_knob_has_a_recessed_body_and_an_orange_pointer() {
+    let scene = scene_with(vec![(WidgetViewKind::Knob { steps: 0 }, 0)]);
+    let style = loom_style::DARK;
+    let mut values = PanelValues::new();
+    values.set(
+        1,
+        0,
+        WidgetValue {
+            position: 0.5,
+            ..WidgetValue::default()
+        },
+    );
+    let built = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
+    let knob = &style.canvas.knob;
+    let body = built
+        .shapes
+        .iter()
+        .find(|s| s.fill() == packed(style.surfaces.knob_body))
+        .unwrap();
+    assert_eq!(body.rect()[2], 2.0 * knob.body, "the body's size");
+    let pointer = built
+        .shapes
+        .iter()
+        .find(|s| s.fill() == packed(style.roles.value))
+        .unwrap();
+    assert_eq!(pointer.rect()[2], knob.pointer, "the pointer's width");
+    assert!(
+        (pointer.rect()[3] - (knob.body - knob.pointer_from)).abs() < 1e-4,
+        "to the body's edge"
+    );
+    assert!(
+        (pointer.angle() - (knob.start + knob.sweep * 0.5)).abs() < 1e-5,
+        "at the value's angle"
+    );
+    assert!(
+        built
+            .arcs
+            .iter()
+            .any(|a| a.colour() == packed(style.surfaces.control_edge)),
+        "the range"
+    );
+    assert!(
+        built.arcs.iter().any(|a| a.colour() == packed(style.roles.value)),
+        "the value"
+    );
+    for white in [style.roles.selection, style.surfaces.text] {
+        assert!(
+            built
+                .shapes
+                .iter()
+                .all(|s| s.fill() != packed(white) && s.border() != packed(white))
+        );
+    }
+}
+
+/// No handle is white (visual-system.md, Marks on controls, rule 5): a
+/// fader's handle, a range's two handles, and an XY pad's point each have
+/// a `canvas.controls.handle_edge` edge, its token's width, at least the
+/// mark width; no part of them is the selection white or the text colour;
+/// and the handle shows where it sits at 3:1 or more (WCAG 2.2, SC 1.4.11):
+/// its edge on the tile, its body on the track.
+#[test]
+fn no_handle_is_white_and_each_edge_reads() {
+    use loom_style::measure::contrast_ratio;
+    let style = loom_style::DARK;
+    let scene = scene_with(vec![
+        (
+            WidgetViewKind::Fader {
+                vertical: false,
+                steps: 0,
+            },
+            0,
+        ),
+        (
+            WidgetViewKind::Range {
+                vertical: false,
+                parts: two_parts(),
+            },
+            3,
+        ),
+        (WidgetViewKind::XyPad { parts: two_parts() }, 6),
+    ]);
+    let mut values = PanelValues::new();
+    for index in 0..3 {
+        values.set(
+            1,
+            index,
+            WidgetValue {
+                position: 0.5,
+                ..WidgetValue::default()
+            },
+        );
+    }
+    let built = ControlGeometry::build(&scene, &values, crate::Steps::default(), &style);
+    let edge = packed(style.canvas.controls.handle_edge);
+    let handles: Vec<_> = built.shapes.iter().filter(|s| s.border() == edge).collect();
+    assert_eq!(handles.len(), 4, "the fader's, the range's two, and the point");
+    let width = style.canvas.controls.handle_edge_width;
+    assert!(handles.iter().all(|s| s.border_width() == width));
+    assert!(width >= loom_style::floors::MARK_WIDTH);
+    for white in [style.roles.selection, style.surfaces.text] {
+        let white = packed(white);
+        assert!(
+            built.shapes.iter().all(|s| s.border() != white && s.fill() != white),
+            "no handle is white"
+        );
+    }
+    // The edge reads on the tile, and the handle's dark body on the track
+    // (drawn in the control edge colour): no one edge colour other than
+    // near white could be 3:1 against both, so the handle's two parts
+    // share the work.
+    let on_tile = contrast_ratio(style.canvas.controls.handle_edge, style.surfaces.tile);
+    assert!(on_tile >= 3.0, "the edge on the tile: {on_tile}");
+    let body_on_track = contrast_ratio(style.surfaces.control_body, style.surfaces.control_edge);
+    assert!(body_on_track >= 3.0, "the body on the track: {body_on_track}");
+}
+
+/// A face's band rebuilds the control buffer only when it changes: the
+/// same band again, as an unchanged reading gives, moves no generation, so
+/// nothing is rebuilt (module-faces.md, The band).
+#[test]
+fn an_unchanged_band_moves_no_generation() {
+    let mut values = PanelValues::new();
+    values.set_band(4, 0, "cutoff", Some([0.2, 0.4]));
+    let (generation, live, steady) = (
+        values.generation(),
+        values.live_generation(),
+        values.steady_generation(),
+    );
+    values.set_band(4, 0, "cutoff", Some([0.2, 0.4]));
+    assert_eq!(values.generation(), generation, "the same band rebuilds nothing");
+    values.set_band(4, 0, "cutoff", Some([0.2, 0.5]));
+    assert_ne!(values.live_generation(), live, "a new band is a live change");
+    assert_eq!(values.steady_generation(), steady);
+    assert_eq!(values.band(4, 0, "cutoff"), Some([0.2, 0.5]));
+    values.set_band(4, 0, "cutoff", None);
+    assert_eq!(values.band(4, 0, "cutoff"), None);
 }

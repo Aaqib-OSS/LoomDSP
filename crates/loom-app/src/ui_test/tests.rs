@@ -608,7 +608,10 @@ fn mapping_options_rows_open_and_edit() {
         index: 0,
     }));
     ui.redraw();
-    assert!(ui.text("the low end of its range must be below the high end").is_some());
+    assert!(
+        ui.text("Warning: the low end of its range must be below the high end")
+            .is_some()
+    );
     let options = |ui: &Ui| {
         ui.app()
             .session
@@ -631,7 +634,7 @@ fn mapping_options_rows_open_and_edit() {
         index: 0,
     }));
     ui.redraw();
-    assert!(ui.text("Not a number").is_some());
+    assert!(ui.text("Warning: Not a number").is_some());
 
     // Good text applies on Enter, as one undo step.
     ui.send(Message::Learn(crate::learn::Message::MidiRangeText {
@@ -705,7 +708,7 @@ fn select_new(ui: &mut Ui, kind: &str) -> ModuleId {
     let _ = ui
         .app_mut()
         .send(Message::Inspector(crate::inspector::Message::SelectModule(id.0)));
-    ui.redraw();
+    ui.centre_on(id.0);
     id
 }
 
@@ -724,7 +727,7 @@ fn resizing_scope_with_pointer_and_keyboard() {
     ui.app_mut().session.positions.insert(scope.0, (300.0, 100.0));
     ui.app_mut().refresh();
     ui.app_mut().session.edits.history.clear();
-    ui.redraw();
+    ui.centre_on(scope.0);
     let tile = ui.app().session.scene.module(scope.0).unwrap();
     let bounds = tile.bounds();
     let original = (tile.width(), tile.height());
@@ -757,8 +760,10 @@ fn resizing_scope_with_pointer_and_keyboard() {
         )
     );
     assert_ne!(ui.app().session.scene.generation(), generation);
+    // The output moves with the right edge and keeps its row: the extra
+    // height goes to the display.
     let output_after = resized.output_position(0);
-    assert!(output_after.x > output_before.x && output_after.y > output_before.y);
+    assert!(output_after.x > output_before.x && output_after.y == output_before.y);
     assert!(
         matches!(ui.app().session.scene.hit(output_after, 4.0), loom_canvas::Hit::Port(port) if port.module == scope.0 && port.output)
     );
@@ -1266,7 +1271,10 @@ fn examples_open_readably_and_frame_inside_the_canvas() {
     for patch in ["subtractive.ron", "modulation.ron"] {
         let mut ui = Ui::open(patch);
         let view = ui.canvas();
-        assert!(view.camera.zoom >= 7.5 / 9.0 - 1e-4);
+        // Between the zoom where port labels are 7.5 px and the default
+        // zoom (visual-system.md, Default zoom).
+        assert!(view.camera.zoom >= loom_canvas::READABLE_ZOOM - 1e-4);
+        assert!(view.camera.zoom <= loom_canvas::DEFAULT_ZOOM + 1e-4);
         assert!(view.bounds.width < WINDOW.width, "the inspector takes space");
         ui.move_to(view.bounds.center());
         ui.tap(Key::Character('f'), Modifiers::NONE);
@@ -1281,8 +1289,9 @@ fn examples_open_readably_and_frame_inside_the_canvas() {
     }
 }
 
-/// On the automatically placed patch, Transport leads the second row even
-/// though its top is slightly lower. Walking back visits the same rows.
+/// On the automatically placed patch, Tab walks the tiles by visual row:
+/// Transport, under the tall MIDI Note, starts the third row. Walking back
+/// visits the same rows.
 /// Past either end, the walk leaves the canvas: Tab for the right column's
 /// tab list, Shift+Tab for the top run's last stop (ui-layer.md, section
 /// 6, rule 1).
@@ -1292,7 +1301,7 @@ fn tab_visits_subtractive_by_visual_row_in_both_directions() {
     let centre = ui.canvas().bounds.center();
     ui.move_to(centre);
     let key = Key::Tab;
-    let expected = [1, 3, 4, 11, 10, 5, 6, 8, 9, 7];
+    let expected = [1, 3, 4, 11, 5, 6, 8, 9, 10, 7];
     for &id in &expected {
         ui.tap(key, Modifiers::NONE);
         assert_eq!(ui.app().session.selection.iter().copied().collect::<Vec<_>>(), [id]);
@@ -1321,8 +1330,14 @@ fn a_segment_click_changes_the_mode_and_hides_its_controls() {
     ui.app_mut().refresh();
     ui.step::<crate::ui_test::Input>(&[]);
     let tile = ui.app().session.scene.module(env.0).unwrap().clone();
-    let rect = tile.widget_bounds(1).expect("the mode segments");
-    let ad = loom_canvas::segment_centre(rect, 1, 2);
+    let mode = loom_modules::env::ENVELOPE
+        .panel
+        .widgets
+        .iter()
+        .position(|w| w.bind() == "mode")
+        .expect("Mode");
+    let rect = tile.widget_bounds(mode).expect("the mode segments");
+    let ad = loom_canvas::segment_centre(rect, 1, 2, crate::canvas::canvas_style());
     let at = ui.canvas().to_window(ad);
     ui.move_to(at);
     ui.press();
@@ -1490,7 +1505,7 @@ fn a_select_only_parameter_is_a_modulation_target() {
 
 /// The square of the XY pad on a new `test.panel`, in world units.
 fn pad_area(ui: &mut Ui, id: ModuleId) -> Rect {
-    loom_canvas::xy_area(ui.control_bounds(id.0, "pad_x"))
+    loom_canvas::xy_area(ui.control_bounds(id.0, "pad_x"), crate::canvas::canvas_style())
 }
 
 /// A parameter's position on its control.
@@ -1684,9 +1699,12 @@ fn an_xy_pad_takes_a_drop_at_its_nearest_edge_and_marks_each_axis() {
             .depth
     };
     let before = (depth(&ui), param_value(&ui, id, "pad_x"));
-    let at = ui
-        .canvas()
-        .to_window(loom_canvas::xy_edge_point(area, loom_canvas::ControlPart::Main, 0.5));
+    let at = ui.canvas().to_window(loom_canvas::xy_edge_point(
+        area,
+        loom_canvas::ControlPart::Main,
+        0.5,
+        &loom_style::DARK,
+    ));
     ui.drag(at, Point::new(at.x + 20.0, at.y), 4);
     assert!(depth(&ui) > before.0, "the bar changes the depth");
     assert_eq!(param_value(&ui, id, "pad_x"), before.1, "and not the value");
@@ -2371,7 +2389,7 @@ fn the_inspector_takes_typed_values() {
     assert!(ui.app().session.value_draft.is_none());
 
     let _ = ui.app_mut().send(text("abc"));
-    assert_eq!(field(&ui).unwrap().error.as_deref(), Some("Not a number in Hz"));
+    assert_eq!(field(&ui).unwrap().error.as_deref(), Some("Type a number"));
     let _ = ui
         .app_mut()
         .send(Message::Inspector(crate::inspector::Message::ValueSubmit {
@@ -2974,7 +2992,7 @@ fn rgba8(c: loom_ui_core::Color) -> [u8; 4] {
 
 /// The canvas background as RGB.
 fn canvas_background() -> [u8; 3] {
-    let c = rgba8(loom_canvas::Palette::default().background);
+    let c = rgba8(loom_style::DARK.surfaces.canvas);
     [c[0], c[1], c[2]]
 }
 
@@ -3053,10 +3071,12 @@ fn a_capture_after_new_shows_the_new_canvas() {
         ..crate::control::Found::default()
     };
     let tile = crate::control::locate(ui.app(), &id.0.to_string(), &found).expect("the tile is shown");
-    // Its ports stand a little outside it.
+    // Its ports stand a little outside it, and its shadow falls below it.
+    let shadow = loom_style::DARK.canvas.tile.shadow;
+    let below = shadow.offset_y + shadow.blur;
     let tile = Rect::new(
-        Point::new(tile.x - 8.0, tile.y - 8.0),
-        loom_ui_core::Size::new(tile.width + 16.0, tile.height + 16.0),
+        Point::new(tile.x - below, tile.y - below),
+        loom_ui_core::Size::new(tile.width + 2.0 * below, tile.height + 2.0 * below),
     );
     for (x, y) in inside(ui.canvas().bounds) {
         let rgb = pixel_at(&after, x as f32, y as f32);
@@ -3386,4 +3406,33 @@ fn leaving_the_window_forgets_the_pointer() {
     assert!(ui.cursor.is_some());
     ui.step(&[Input::pointer(loom_ui_core::PointerEvent::LeftWindow)]);
     assert_eq!(ui.cursor, None);
+}
+
+/// Cmd+=, Cmd+-, and Cmd+0 zoom the canvas while a toolbar button holds
+/// the focus, about the view's centre, and the button keeps the focus;
+/// Home stays the toolbar's (visual-system.md, Zoom from the keyboard).
+#[test]
+fn the_zoom_keys_work_from_a_focused_toolbar_button() {
+    let mut ui = Ui::open("subtractive.ron");
+    // Tab onto the first tile, then Shift+Tab out of the canvas to the top
+    // run's last stop.
+    ui.tap(Key::Tab, Modifiers::NONE);
+    ui.tap(Key::Tab, Modifiers::SHIFT);
+    let button = ui.app().top_stops().last().cloned().expect("a toolbar stop");
+    assert_eq!(ui.runtime().focused(), Some(&button), "the button has the focus");
+    let shortcut = Modifiers::platform_shortcut();
+    let before = ui.canvas().camera.zoom;
+    ui.tap(Key::Character('='), shortcut);
+    let zoom = ui.canvas().camera.zoom;
+    assert!(
+        (zoom - before * loom_canvas::ZOOM_STEP).abs() < 1e-4,
+        "{before} to {zoom}"
+    );
+    assert_eq!(ui.runtime().focused(), Some(&button), "the button keeps the focus");
+    ui.tap(Key::Character('-'), shortcut);
+    assert!((ui.canvas().camera.zoom - before).abs() < 1e-4);
+    ui.tap(Key::Character('0'), shortcut);
+    assert_eq!(ui.canvas().camera.zoom, 1.0);
+    ui.tap(Key::Home, Modifiers::NONE);
+    assert_eq!(ui.canvas().camera.zoom, 1.0, "Home is the toolbar's there");
 }

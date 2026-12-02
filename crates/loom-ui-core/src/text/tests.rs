@@ -16,6 +16,7 @@ const STYLE: TextStyle = TextStyle {
     size: 10.0,
     line_height: 1.5,
     weight: Weight::Regular,
+    tabular: false,
 };
 
 /// Spans cover the text from its start, and a span past its end is cut.
@@ -61,4 +62,13 @@ fn default_measure_spans_ignores_the_spans() {
         Half.measure_spans("abc", &spans, STYLE, None),
         Half.measure("abc", STYLE, None)
     );
+}
+
+/// The three weights sit on the usual scale, regular under medium under
+/// bold.
+#[test]
+fn a_weight_is_its_value_on_the_usual_scale() {
+    assert_eq!(Weight::Regular.value(), 400.0);
+    assert_eq!(Weight::Medium.value(), 500.0);
+    assert_eq!(Weight::Bold.value(), 700.0);
 }

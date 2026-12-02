@@ -124,11 +124,11 @@ run = [
 ]
 
 [tasks.wasm]
-description = "Build the engine crates for WebAssembly (hard rule 6)"
+description = "Build the engine crates and the style definition for WebAssembly (hard rule 6, ADR-0054)"
 # Warnings as errors, as in CI. This target is built only here, so the flag
 # does not cause rebuilds of the native build.
 env = { RUSTFLAGS = "-D warnings" }
-run = "cargo build --target wasm32-unknown-unknown -p loom-rt -p loom-dsp -p loom-midi -p loom-core -p loom-modules -p loom-patch"
+run = "cargo build --target wasm32-unknown-unknown -p loom-rt -p loom-dsp -p loom-midi -p loom-core -p loom-modules -p loom-patch -p loom-style"
 
 [tasks.msrv]
 description = "Check that the workspace still builds with the minimum Rust version"
@@ -172,6 +172,14 @@ run = [
   "sh scripts/test-check-test-targets.sh",
   "sh scripts/check-test-targets.sh",
 ]
+
+[tasks.gallery-pictures]
+description = "Draw each gallery view with the real fonts as PNG files in four colour visions, in target/gallery (needs a GPU adapter; CI uses lavapipe)"
+# For people, never compared: the gate is the gallery's own tests
+# (docs/design/visual-system.md, Token export and gallery). CI's Gallery
+# pictures job runs this and attaches the folder as the gallery artifact.
+env = { LOOM_GALLERY_CAPTURE = "1" }
+run = "cargo test -p loom-app --lib gallery_tests::capture"
 
 [tasks.portable]
 description = "Check that the portable crates use no files, processes, threads, or clocks (hard rule 6)"

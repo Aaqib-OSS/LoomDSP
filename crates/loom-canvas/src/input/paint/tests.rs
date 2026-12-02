@@ -36,11 +36,16 @@ fn widget(kind: WidgetViewKind, label: &str) -> WidgetView {
 /// One module titled "Osc" with one port on each side and the widgets
 /// given.
 fn scene(widgets: Vec<WidgetView>) -> Scene {
+    scene_with_ports(widgets, HoverText::default())
+}
+
+/// The same module, its ports' hover text `hover`.
+fn scene_with_ports(widgets: Vec<WidgetView>, hover: HoverText) -> Scene {
     let port = |label: &str| PortView {
         label: label.into(),
-        hover: HoverText::default(),
-        colour: Color::WHITE,
-        shape: PortShape::Round,
+        hover: hover.clone(),
+        signal: loom_style::SignalRole::Audio,
+        shape: PortShape::Circle,
         badge: 0,
         follows_transport: None,
     };
@@ -48,10 +53,11 @@ fn scene(widgets: Vec<WidgetView>) -> Scene {
         vec![ModuleView {
             size: None,
             unknown: false,
+            voices: 1,
             id: 1,
             title: "Osc".into(),
             hover: HoverText::default(),
-            accent: Color::BLACK,
+            icon: None,
             position: Point::new(40.0, 40.0),
             inputs: vec![port("in")],
             outputs: vec![port("out")],
@@ -99,7 +105,7 @@ fn still(model: &CanvasModel<'_>, still: Still) -> CanvasInput {
 }
 
 /// The kinds of what was painted from `from` on, as one letter each:
-/// `B`egin, `Q`uad, `S`egment, shadow (`D`), `T`ext, `E`nd.
+/// `B`egin, `Q`uad, `S`egment, shadow (`D`), `T`ext, `I`con, `E`nd.
 fn kinds(recorder: &Recorder, from: usize) -> String {
     recorder.painted[from..]
         .iter()
@@ -109,6 +115,7 @@ fn kinds(recorder: &Recorder, from: usize) -> String {
             Painted::Segment(_) => 'S',
             Painted::Shadow(_) => 'D',
             Painted::Text { .. } | Painted::Spans { .. } => 'T',
+            Painted::Icon(_) => 'I',
             Painted::End => 'E',
         })
         .collect()
@@ -144,7 +151,8 @@ fn a_tile_paints_its_title_ports_and_captions() {
 }
 
 /// Zoomed out until the title is too small to read, the canvas paints no
-/// text. A little closer, titles show and labels do not.
+/// text. A little closer, at the header-and-jacks step, titles show and
+/// labels do not. At Reduced, labels show too.
 #[test]
 fn text_too_small_to_read_is_not_painted() {
     let scene = scene(vec![widget(WidgetViewKind::Knob { steps: 0 }, "gain")]);
@@ -168,7 +176,8 @@ fn text_too_small_to_read_is_not_painted() {
             .collect::<Vec<_>>()
     };
     assert!(at(0.2).is_empty());
-    assert_eq!(at(0.7), ["Osc"]);
+    assert_eq!(at(0.6), ["Osc"]);
+    assert!(at(0.7).len() > 1, "{:?}", at(0.7));
 }
 
 /// A knob with keyboard focus shows its value where its caption was, in
@@ -206,7 +215,7 @@ fn a_focused_knob_paints_its_value_for_its_caption() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(value.colour, model.palette.text);
+    assert_eq!(value.colour, model.style.surfaces.text);
 }
 
 /// A focused knob that went inert, such as one bound to a slot whose part
@@ -334,7 +343,7 @@ fn a_typed_field_paints_its_box_text_caret_and_reason_in_order() {
         panic!("the field and the reason's box");
     };
     assert_eq!(field.border_width, 2.0);
-    assert_eq!(field.border, model.palette.warning);
+    assert_eq!(field.border, model.style.roles.warning);
     assert_eq!(layer[5].as_text(), Some("Not a number"));
     assert!(reason.rect.y > field.rect.y, "the reason is under the field");
 }
@@ -429,13 +438,63 @@ fn hover_text_paints_its_box_then_its_lines_top_down() {
     assert!(first.wrap && second.wrap);
     assert_eq!(first.vertical, Vertical::Top);
     assert_eq!(first.style.weight, Weight::Regular);
-    assert_eq!(first.anchor.x, frame.rect.x + HOVER_PADDING);
-    assert_eq!(first.anchor.y, frame.rect.y + HOVER_PADDING);
+    assert_eq!(first.anchor.x, frame.rect.x + loom_style::DARK.canvas.hover.padding);
+    assert_eq!(first.anchor.y, frame.rect.y + loom_style::DARK.canvas.hover.padding);
     assert!(second.anchor.y >= first.anchor.y + first.bounds.height);
     assert!(
         frame.rect.x >= BOUNDS.x && frame.rect.y >= BOUNDS.y,
         "inside the canvas"
     );
+}
+
+/// A port's hover text says what it carries and whether it is connected,
+/// in the text colour, under its description (visual-system.md, Jacks).
+#[test]
+fn a_ports_hover_text_paints_its_connection_line() {
+    let words = "Audio output. Not connected.";
+    let scene = scene_with_ports(
+        Vec::new(),
+        HoverText {
+            description: "What it gives.".into(),
+            connection: Some(words.into()),
+            ..HoverText::default()
+        },
+    );
+    let none = BTreeSet::new();
+    let model = CanvasModel::new(&scene, &none);
+    let out = PortRef {
+        module: 1,
+        output: true,
+        index: 0,
+    };
+    let input = still(
+        &model,
+        Still {
+            pointer: scene.port_position(out),
+            hover_text: true,
+            ..Still::default()
+        },
+    );
+    let recorder = painted(&model, &input);
+    let start = recorder
+        .painted
+        .iter()
+        .position(|piece| matches!(piece, Painted::Begin(_)))
+        .expect("hover text opens a layer");
+    let lines: Vec<_> = recorder.painted[start..]
+        .iter()
+        .filter_map(|piece| match piece {
+            Painted::Text { text, run } => Some((text.as_str(), run.colour)),
+            _ => None,
+        })
+        .collect();
+    let description = lines.iter().position(|(text, _)| *text == "What it gives.");
+    let connection = lines.iter().position(|(text, _)| *text == words);
+    assert!(
+        description.is_some() && connection > description,
+        "the connection line under the description: {lines:?}"
+    );
+    assert_eq!(lines[connection.unwrap()].1, loom_style::DARK.surfaces.text);
 }
 
 /// Long input moves the text left and keeps the caret in the field.
@@ -536,4 +595,157 @@ fn the_canvas_painter_measures_inside_a_layer_without_a_borrow_clash() {
     assert!(!list.is_empty());
     // The text is free again once painting ends.
     assert!(text.try_borrow_mut().is_ok());
+}
+
+/// A tile's family icon is painted before its name, in the icon colour,
+/// with the 1.5 px stroke at every zoom; while it is at least
+/// `canvas.detail.icon` across on screen, and not below, whatever the
+/// title does (visual-system.md, Family icons; criterion 956's own edge).
+#[test]
+fn the_header_icon_shows_before_the_name_down_to_its_edge() {
+    let style = loom_style::DARK;
+    let mut scene = scene(vec![widget(WidgetViewKind::Knob { steps: 0 }, "gain")]);
+    let module = scene.modules()[0].clone();
+    scene = Scene::new(
+        vec![ModuleView {
+            icon: Some("sources"),
+            ..module
+        }],
+        Vec::new(),
+    );
+    let none = BTreeSet::new();
+    let model = CanvasModel::new(&scene, &none);
+    let at = |zoom: f32| {
+        let input = still(
+            &model,
+            Still {
+                camera: Camera {
+                    origin: Point::ORIGIN,
+                    zoom,
+                },
+                ..Still::default()
+            },
+        );
+        painted(&model, &input)
+    };
+    let edge = style.canvas.detail.icon / style.icons.header;
+    let close = at(1.0);
+    let icons: Vec<_> = close
+        .painted
+        .iter()
+        .filter_map(|piece| match piece {
+            Painted::Icon(run) => Some(*run),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(icons.len(), 1, "one icon on the header");
+    let icon = icons[0];
+    assert_eq!(icon.icon.stroke, style.icons.sources.0);
+    assert_eq!(icon.colour, style.icons.colour);
+    assert_eq!(icon.stroke, style.icons.stroke);
+    assert_eq!(icon.rect.width, style.icons.header, "16 at 100% zoom");
+    let title = close
+        .painted
+        .iter()
+        .find_map(|piece| match piece {
+            Painted::Text { text, run } if text == "Osc" => Some(*run),
+            _ => None,
+        })
+        .expect("the title");
+    assert!(
+        icon.rect.x + icon.rect.width < title.anchor.x,
+        "before the name: {icon:?} {title:?}"
+    );
+    let just_above = at(edge * 1.01);
+    assert!(
+        just_above.painted.iter().any(|p| matches!(p, Painted::Icon(_))),
+        "at its edge"
+    );
+    let below = at(edge * 0.99);
+    assert!(
+        !below.painted.iter().any(|p| matches!(p, Painted::Icon(_))),
+        "under its edge"
+    );
+}
+
+/// The focused tile draws at Full at every step: its title, labels, and
+/// captions paint at the farthest zoom, the Reduced step, and the default
+/// zoom, while an unfocused copy far out paints none of them (visual-
+/// system.md, Level of detail, F4; criterion 936).
+#[test]
+fn the_focused_tile_paints_in_full_at_every_zoom() {
+    let scene = scene(vec![widget(WidgetViewKind::Knob { steps: 0 }, "gain")]);
+    let none = BTreeSet::new();
+    let id = scene.modules()[0].id;
+    let texts = |model: &CanvasModel<'_>, zoom| {
+        let input = still(
+            model,
+            Still {
+                camera: Camera {
+                    origin: Point::ORIGIN,
+                    zoom,
+                },
+                ..Still::default()
+            },
+        );
+        painted(model, &input)
+            .texts()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let plain = CanvasModel::new(&scene, &none);
+    let full = texts(&plain, 1.0);
+    assert!(full.contains(&"gain".to_string()), "{full:?}");
+    let focused = CanvasModel::new(&scene, &none).focused_tile(Some(id));
+    for zoom in [crate::camera::MIN_ZOOM, 0.6, 0.7, DEFAULT_ZOOM] {
+        assert_eq!(texts(&focused, zoom), full, "at {zoom}");
+    }
+    assert!(texts(&plain, crate::camera::MIN_ZOOM).is_empty());
+}
+
+/// While motion is reduced, a scope labels its still snapshot "1 s ago" in
+/// the dim text at the bottom right of its drawing area, and its hover
+/// text says why; with full motion it has no label (module-faces.md,
+/// Reduced motion, The age label).
+#[test]
+fn a_snapshot_is_labelled_with_its_age_while_motion_is_reduced() {
+    let scene = scene(vec![widget(WidgetViewKind::Scope, "scope")]);
+    let none = BTreeSet::new();
+    let full = CanvasModel::new(&scene, &none);
+    let texts = painted(&full, &still(&full, Still::default())).texts().join("|");
+    assert!(!texts.contains(crate::Trace::SNAPSHOT_AGE), "{texts}");
+
+    let reduced = CanvasModel::new(&scene, &none).reduced_motion(true);
+    let recorder = painted(&reduced, &still(&reduced, Still::default()));
+    let area = crate::trace::trace_area(scene.module(1).unwrap().widget_bounds(0).unwrap());
+    let on_screen = Rect::new(Point::new(BOUNDS.x + area.x, BOUNDS.y + area.y), area.size());
+    let at = recorder
+        .painted
+        .iter()
+        .position(|piece| matches!(piece, Painted::Text { text, .. } if text == crate::Trace::SNAPSHOT_AGE))
+        .expect("the age label");
+    let (Painted::Quad(backing), Painted::Text { run, .. }) = (&recorder.painted[at - 1], &recorder.painted[at]) else {
+        panic!("a backing, then the label");
+    };
+    assert_eq!(run.colour, loom_style::DARK.surfaces.text_dim);
+    assert_eq!(run.align, Align::Right);
+    assert_eq!(backing.fill, loom_style::DARK.surfaces.canvas, "the area's own fill");
+    assert!(on_screen.contains(run.anchor), "inside the drawing area: {run:?}");
+    assert!(
+        run.anchor.x > on_screen.center().x && run.anchor.y > on_screen.center().y,
+        "bottom right"
+    );
+
+    let centre = scene.module(1).unwrap().widget_bounds(0).unwrap().center();
+    let hovered = still(
+        &reduced,
+        Still {
+            pointer: Some(centre),
+            hover_text: true,
+            ..Still::default()
+        },
+    );
+    let texts = painted(&reduced, &hovered).texts().join("|");
+    assert!(texts.contains(crate::Trace::REDUCED_MOTION), "{texts}");
 }

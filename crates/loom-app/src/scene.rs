@@ -11,35 +11,116 @@ use loom_core::{
     SignalType, WidgetKind,
 };
 use loom_patch::{Direction, End, Hierarchy, ModulePath, Tile};
-use loom_ui_core::{Color, Point};
+use loom_style::SignalRole;
+use loom_ui_core::Point;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Segments across a result preview. About one world unit per segment on a
-/// 12-grid-unit tile keeps its line smooth at close zoom.
+/// Segments across a result preview: about one world unit per segment
+/// across a wide preview keeps its line smooth at the Full step.
 const SHAPE_SEGMENTS: usize = 128;
 
 /// Light and meter values by module and widget, including the right meter side.
 pub type ShownValues = BTreeMap<(u32, usize), (f32, f32, Option<(f32, f32)>)>;
 
-/// Port and cable colour for a signal type (ADR-0007).
-pub fn signal_colour(signal: SignalType) -> Color {
-    let [r, g, b] = signal.colour();
-    Color::rgb8(r, g, b)
-}
+/// Each face's lowest and highest reading over the last second, in Hz, by
+/// module, widget, and the index of the handle parameter it moves, while
+/// motion is reduced (module-faces.md, The band).
+pub type FaceRanges = BTreeMap<(u32, usize, usize), [f32; 2]>;
 
-/// Marker shape for a signal type. Pitch and gate are square, so they differ
-/// from audio and modulation by shape as well as colour (NFR-UX-03).
-fn signal_shape(signal: SignalType) -> PortShape {
+/// The role of a signal type (ADR-0007, ADR-0052): the scene's ports and
+/// cables hold it, and the canvas draws it in the role's colour from the
+/// style definition (ADR-0054). A trigger is a Gate port and a level a
+/// Modulation port, so five types make five roles.
+pub fn signal_role(signal: SignalType) -> SignalRole {
     match signal {
-        SignalType::Pitch | SignalType::Gate => PortShape::Square,
-        SignalType::Audio | SignalType::Modulation | SignalType::Phase => PortShape::Round,
+        SignalType::Audio => SignalRole::Audio,
+        SignalType::Modulation => SignalRole::Modulation,
+        SignalType::Pitch => SignalRole::Pitch,
+        SignalType::Gate => SignalRole::Gate,
+        SignalType::Phase => SignalRole::Phase,
     }
 }
 
-/// Header colour of a module's family, from the shared palette
-/// (ADR-0029, visual-system.md, Module families).
-pub fn family_colour(family: loom_core::Family) -> Color {
-    loom_canvas::Palette::default().families[family.index()]
+/// The jack shape of a signal type (ADR-0052, rule 2): Audio a circle,
+/// Modulation a diamond, Pitch a pill, Gate a square, and Phase a ring with
+/// a hand, so each type differs by shape as well as colour (NFR-UX-03).
+/// The style definition holds the map (`SignalRole::jack`), so the token
+/// export reports it.
+pub(crate) fn signal_shape(signal: SignalType) -> PortShape {
+    signal_role(signal).jack()
+}
+
+/// A signal role's word, as a port's name and hover text say it.
+pub(crate) fn role_word(role: SignalRole) -> &'static str {
+    match role {
+        SignalRole::Audio => "audio",
+        SignalRole::Modulation => "modulation",
+        SignalRole::Pitch => "pitch",
+        SignalRole::Gate => "gate",
+        SignalRole::Phase => "phase",
+    }
+}
+
+/// What a port is, in words: its type and its side, such as "audio
+/// input", or only its side when its module is unknown and it has no type.
+pub(crate) fn port_kind(role: Option<SignalRole>, output: bool) -> String {
+    let side = if output { "output" } else { "input" };
+    match role {
+        Some(role) => format!("{} {side}", role_word(role)),
+        None => side.to_string(),
+    }
+}
+
+/// Gives every port its connection line: its type and side, whether a
+/// cable reaches it, and for an unconnected input of a known module what it
+/// reads, its normal (ADR-0043): "Audio input. Not connected, reads 0." So
+/// the hover text says what the jack's shape and fill show
+/// (visual-system.md, Jacks).
+fn describe_connections(modules: &mut [ModuleView], cables: &[CableView], graph: &loom_core::Graph) {
+    let connected: BTreeSet<(u32, bool, usize)> = cables
+        .iter()
+        .flat_map(|c| [(c.from.0, true, c.from.1), (c.to.0, false, c.to.1)])
+        .collect();
+    for module in modules {
+        let node = graph.node(ModuleId(module.id));
+        let unknown = module.unknown;
+        for (output, ports) in [(false, &mut module.inputs), (true, &mut module.outputs)] {
+            for (index, port) in ports.iter_mut().enumerate() {
+                let role = (!unknown).then_some(port.signal);
+                let kind = port_kind(role, output);
+                let mut kind = kind[..1].to_uppercase() + &kind[1..];
+                kind.push('.');
+                let line = if connected.contains(&(module.id, output, index)) {
+                    format!("{kind} Connected.")
+                } else {
+                    let normal = (!output)
+                        .then(|| node.and_then(|n| n.descriptor.inputs.get(index)))
+                        .flatten()
+                        .map(|spec| format!(", reads {}", spec.default.text()))
+                        .unwrap_or_default();
+                    format!("{kind} Not connected{normal}.")
+                };
+                port.hover.connection = Some(line);
+            }
+        }
+    }
+}
+
+/// The name of the sub-patch's icon, a box inside a box: a sub-patch has
+/// no family, so the app names it (visual-system.md, Family icons).
+pub const SUB_PATCH_ICON: &str = "sub_patch";
+
+/// The word for the family an icon stands for: the family's name, or
+/// "Sub-patch". The word a screen reader hears beside the icon, which is
+/// decorative (visual-system.md, Family icons).
+pub fn family_word(icon: &str) -> Option<&'static str> {
+    if icon == SUB_PATCH_ICON {
+        return Some("Sub-patch");
+    }
+    loom_core::Family::ALL
+        .into_iter()
+        .find(|family| family.icon() == icon)
+        .map(loom_core::Family::label)
 }
 
 fn port_view(spec: &PortSpec, width: loom_core::Width) -> PortView {
@@ -53,7 +134,7 @@ fn port_view(spec: &PortSpec, width: loom_core::Width) -> PortView {
     PortView {
         label: spec.label.to_string(),
         hover,
-        colour: signal_colour(spec.signal),
+        signal: signal_role(spec.signal),
         shape: signal_shape(spec.signal),
         badge: 0,
         follows_transport: None,
@@ -128,7 +209,17 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                 WidgetKind::LevelHistory => WidgetViewKind::LevelHistory,
                 WidgetKind::Spectrum => WidgetViewKind::Spectrum,
                 WidgetKind::XyScope { .. } => WidgetViewKind::XyScope,
-                WidgetKind::Shape { width, .. } => WidgetViewKind::Shape { width },
+                WidgetKind::Face { face, width, height } => {
+                    WidgetViewKind::Face(Box::new(crate::faces::view(d, face, width, height, values)))
+                }
+                WidgetKind::Shape { width, .. } => WidgetViewKind::Shape {
+                    width,
+                    signal: d
+                        .outputs
+                        .iter()
+                        .find(|port| port.name == w.bind())
+                        .map(|port| signal_role(port.signal)),
+                },
                 kind if w.is_control() => {
                     let spec = d.param_index(w.bind()).and_then(|index| d.control_spec(index, values));
                     crate::surface::view_kind(kind, spec.as_ref())
@@ -146,6 +237,17 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                 output.map_or((label, HoverText::default()), |p| {
                     (label, HoverText::new(label, p.description, p.name))
                 })
+            } else if let Some(face) = w.face_spec() {
+                // A face says how to use what only the pointer can do there,
+                // and its keyboard twin: Divide's double-click
+                // (module-faces.md, Divide near zero).
+                let how = match face.draws {
+                    loom_core::FaceDraw::NumberLine {
+                        form: loom_core::LineForm::Quotient { .. },
+                    } => crate::faces::RESET_COUNTS_HOW,
+                    _ => "",
+                };
+                ("", HoverText::new("", how, ""))
             } else if w.shows_output() && d.meter_display(w).is_none() {
                 // A display's text is its output's: two texts for one signal
                 // could disagree. A display drawn in a frame has no caption:
@@ -380,7 +482,16 @@ pub fn update_panel_values(
     hierarchy: &Hierarchy,
     shown: &ShownValues,
 ) {
-    update_panel_values_dragging(values, controller, hierarchy, shown, &ClipHolds::default(), None);
+    update_panel_values_dragging(
+        values,
+        controller,
+        hierarchy,
+        shown,
+        &ClipHolds::default(),
+        None,
+        None,
+        &crate::faces::FaceReadings::default(),
+    );
 }
 
 /// Which tiles' live dots a refresh moves.
@@ -434,7 +545,7 @@ pub fn live_dots_in(controller: &Controller, hierarchy: &Hierarchy, scope: LiveS
 /// bound to a parameter with an enabled assignment, on module tiles and on
 /// the sub-patch surfaces that expose the parameter, in `scope`. Values that
 /// did not change leave the panel generation alone, so the canvas rebuilds
-/// nothing, and a dot off screen or at far zoom asks for no frame.
+/// nothing, and a dot off screen or at the header-and-jacks step asks for no frame.
 pub fn update_live_values(
     values: &mut PanelValues,
     controller: &Controller,
@@ -542,9 +653,299 @@ pub fn set_ghosts(
     }
 }
 
+/// Sets one face's picture, description, and bands. The picture is built
+/// again only when its parameters, patched outputs, or rate changed. Each
+/// band runs from the knob to what the module uses: `reading`, its display
+/// value, or for a face that reads none, the modulated parameter; with
+/// reduced motion, the last second's range from `reduced` (module-faces.md,
+/// The band). The description and the bands are live values (rule 2).
+fn fill_face(
+    values: &mut PanelValues,
+    controller: &Controller,
+    hierarchy: &Hierarchy,
+    (id, node, index, face): (ModuleId, &loom_core::Node, usize, &loom_core::FaceSpec),
+    reading: Option<f32>,
+    reduced: Option<&FaceRanges>,
+) {
+    let d = node.descriptor;
+    let sample_rate = controller.config().sample_rate;
+    let patched = |output: &str| crate::faces::is_patched(controller.graph(), id, d, output);
+    let key = crate::faces::value_key(d, node, sample_rate, &patched);
+    let face_value = match values.get(id.0, index).and_then(|v| v.face.as_ref()) {
+        Some(kept) if kept.key == key => kept.clone(),
+        _ => crate::faces::value(d, face, node, sample_rate, &patched),
+    };
+    let slot = hierarchy.slot_of_part(id);
+    // Its description: the settings, what moves each frequency, and the
+    // closing sentence (module-faces.md, rule 2).
+    let mut description: Vec<String> = face_value.parts.iter().skip(1).cloned().collect();
+    let mut bands = Vec::new();
+    for handle in face.handles {
+        let Some(along) = d.param_index(handle.along) else {
+            continue;
+        };
+        let used = match reduced.and_then(|ranges| ranges.get(&(id.0, index, along))) {
+            Some(range) => Some(*range),
+            None => if face.reads.is_empty() {
+                crate::faces::modulated_hz(controller, id, node, along)
+            } else {
+                reading
+            }
+            .map(|hz| [hz, hz]),
+        };
+        let sources = crate::faces::BandSources::of(controller.graph(), id, node, along);
+        description.extend(crate::faces::band_sentence(sources, node, along, used, sample_rate));
+        let band = crate::faces::band(sources, node.params[along], used, sample_rate);
+        bands.push((handle.along, band));
+    }
+    // A measured face's words come with its spectrum, so they are set only
+    // before the first (module-faces.md, Spectrum's face).
+    let measured = face.measured_output().is_some();
+    if measured {
+        description.push("Silent.".to_string());
+    }
+    description.push(crate::faces::PRESS_S.to_string());
+    // The picture is steady; the words move with the readings, so they are
+    // a live value (module-faces.md, rule 2).
+    let value = WidgetValue {
+        face: Some(face_value),
+        ..WidgetValue::default()
+    };
+    let text = description.join(" ");
+    if !measured || values.face_text(id.0, index).is_none() {
+        if let Some(slot) = slot {
+            values.set_face_text(slot.0, index, text.clone());
+        }
+        values.set_face_text(id.0, index, text);
+    }
+    for (along, band) in bands {
+        if let Some(slot) = slot {
+            values.set_band(slot.0, index, along, band);
+        }
+        values.set_band(id.0, index, along, band);
+    }
+    if let Some(slot) = slot {
+        values.set(slot.0, index, value.clone());
+    }
+    values.set(id.0, index, value);
+}
+
+/// Sets one number line's picture, description, and live marks: its
+/// picture again only when its parameters or chosen ranges changed; each
+/// input it draws from the probe on the output its cable comes from, or
+/// its fixed normal with no cable (ADR-0043); its output from its own
+/// probe; Divide's counts since its reset (module-faces.md, Where a face's
+/// live values come from). The marks and the words are live values.
+fn fill_line(
+    values: &mut PanelValues,
+    controller: &Controller,
+    hierarchy: &Hierarchy,
+    (id, node, index, face): (ModuleId, &loom_core::Node, usize, &loom_core::FaceSpec),
+    form: &loom_core::LineForm,
+    readings: &crate::faces::FaceReadings,
+) {
+    let d = node.descriptor;
+    let graph = controller.graph();
+    let sample_rate = controller.config().sample_rate;
+    let patched = |output: &str| crate::faces::is_patched(graph, id, d, output);
+    let key = crate::faces::value_key(d, node, sample_rate, &patched);
+    let face_value = match values.get(id.0, index).and_then(|v| v.face.as_ref()) {
+        Some(kept) if kept.key == key => kept.clone(),
+        _ => crate::faces::value(d, face, node, sample_rate, &patched),
+    };
+    let now = crate::faces::number_line::inputs_now(controller, id, form, readings);
+    let words = crate::faces::number_line::live_words(d, form, node, &now);
+    let live = loom_canvas::LineLive {
+        marks: crate::faces::number_line::marks(d, form, node, &now),
+        notes: crate::faces::number_line::notes(form, &now),
+        words: words.clone(),
+    };
+    let mut description: Vec<String> = face_value.parts.iter().skip(1).cloned().collect();
+    description.extend(words);
+    if crate::faces::voices(controller, id) > 1 {
+        description.push(crate::faces::VOICE_ONE.to_string());
+    }
+    description.push(crate::faces::PRESS_S.to_string());
+    let text = description.join(" ");
+    let value = WidgetValue {
+        face: Some(face_value),
+        ..WidgetValue::default()
+    };
+    let slot = hierarchy.slot_of_part(id);
+    for tile in slot.map(|s| s.0).into_iter().chain([id.0]) {
+        values.set_face_text(tile, index, text.clone());
+        values.set_line_live(tile, index, live.clone());
+        values.set(tile, index, value.clone());
+    }
+}
+
+/// Sets one phase ring's picture, description, and live phases, as
+/// [`fill_line`] does for a number line (module-faces.md, Which phase ring
+/// is which).
+fn fill_ring(
+    values: &mut PanelValues,
+    controller: &Controller,
+    hierarchy: &Hierarchy,
+    (id, node, index, face): (ModuleId, &loom_core::Node, usize, &loom_core::FaceSpec),
+    form: &loom_core::RingForm,
+    readings: &crate::faces::FaceReadings,
+) {
+    let d = node.descriptor;
+    let graph = controller.graph();
+    let sample_rate = controller.config().sample_rate;
+    let patched = |output: &str| crate::faces::is_patched(graph, id, d, output);
+    let key = crate::faces::value_key(d, node, sample_rate, &patched);
+    let face_value = match values.get(id.0, index).and_then(|v| v.face.as_ref()) {
+        Some(kept) if kept.key == key => kept.clone(),
+        _ => crate::faces::value(d, face, node, sample_rate, &patched),
+    };
+    let now = match readings.held_rings.get(&(id.0, index)) {
+        Some(held) => held.clone(),
+        None => crate::faces::phase_ring::inputs_now(controller, id, index, form, readings),
+    };
+    let (mut live, handles) = crate::faces::phase_ring::live(form, node, &now);
+    let words = crate::faces::phase_ring::live_words(form, node, &now);
+    live.words = words.clone();
+    let mut description: Vec<String> = face_value.parts.iter().skip(1).cloned().collect();
+    description.extend(words);
+    if crate::faces::voices(controller, id) > 1 {
+        description.push(crate::faces::VOICE_ONE.to_string());
+    }
+    description.push(crate::faces::PRESS_S.to_string());
+    let text = description.join(" ");
+    let value = WidgetValue {
+        face: Some(face_value),
+        ..WidgetValue::default()
+    };
+    let slot = hierarchy.slot_of_part(id);
+    for tile in slot.map(|s| s.0).into_iter().chain([id.0]) {
+        values.set_face_text(tile, index, text.clone());
+        values.set(tile, index, value.clone());
+        values.set_ring_live(tile, index, live.clone(), handles.clone());
+    }
+}
+
+/// Whether a phase ring of `visible` modules reads the transport's bar
+/// phase: an unpatched phase input whose normal it is, on a ring that reads
+/// its phase input, so not Euclidean Rhythm in Clock mode. Its probe exists
+/// only then (module-faces.md, Only while drawn).
+pub fn rings_read_the_bar(controller: &Controller, visible: &[u32]) -> bool {
+    let graph = controller.graph();
+    visible.iter().any(|&module| {
+        let id = ModuleId(module);
+        let Some(node) = graph.node(id) else {
+            return false;
+        };
+        let d = node.descriptor;
+        d.panel.widgets.iter().any(|w| {
+            let Some(loom_core::FaceDraw::PhaseRing { form }) = w.face_spec().map(|face| face.draws) else {
+                return false;
+            };
+            if crate::faces::phase_ring::clocked(&form, node) {
+                return false;
+            }
+            form.input().and_then(|name| d.input_index(name)).is_some_and(|port| {
+                d.inputs[port].default == loom_core::PortDefault::BarPhase
+                    && graph.source_of(loom_core::InputRef { module: id, port }).is_none()
+            })
+        })
+    })
+}
+
+/// The outputs the number lines of `visible` modules read: each one's own
+/// output, and the output each patched input it draws comes from, so a
+/// face and a meter on one output share one probe (module-faces.md, Only
+/// while drawn).
+pub fn line_outputs(controller: &Controller, visible: &[u32]) -> Vec<OutputRef> {
+    let graph = controller.graph();
+    let mut outputs = Vec::new();
+    for &module in visible {
+        let id = ModuleId(module);
+        let Some(node) = graph.node(id) else {
+            continue;
+        };
+        let d = node.descriptor;
+        for w in d.panel.widgets {
+            let (output, inputs) = match w.face_spec().map(|face| face.draws) {
+                Some(loom_core::FaceDraw::NumberLine { form }) => (Some(form.output()), form.inputs()),
+                Some(loom_core::FaceDraw::PhaseRing { form }) => {
+                    // Euclidean Rhythm in Clock mode reads no phase input.
+                    let reads = !crate::faces::phase_ring::clocked(&form, node);
+                    (form.output(), form.input().filter(|_| reads).into_iter().collect())
+                }
+                _ => continue,
+            };
+            if let Some(port) = output.and_then(|output| d.outputs.iter().position(|p| p.name == output)) {
+                outputs.push(OutputRef { module: id, port });
+            }
+            for name in inputs {
+                if let Some(port) = d.input_index(name)
+                    && let Some(from) = graph.source_of(loom_core::InputRef { module: id, port })
+                {
+                    outputs.push(from);
+                }
+            }
+        }
+    }
+    outputs
+}
+
+/// The faces that read no display value and whose handle frequencies an
+/// enabled assignment moves, in `scope`: EQ's sections and Crossover's
+/// splits. Their band follows `Controller::modulated`, which no light
+/// reading brings, so a live frame moves it (module-faces.md, The band).
+/// Each comes with the handle parameters an assignment moves.
+pub fn modulated_faces<'g>(
+    controller: &'g Controller,
+    hierarchy: &'g Hierarchy,
+    scope: LiveScope<'g>,
+) -> impl Iterator<Item = (ModuleId, usize, Vec<usize>)> + 'g {
+    let graph = controller.graph();
+    graph
+        .nodes()
+        .filter(move |(id, _)| scope.takes(*id, hierarchy))
+        .flat_map(move |(id, node)| {
+            let d = node.descriptor;
+            d.panel.widgets.iter().enumerate().filter_map(move |(index, w)| {
+                let face = w.face_spec().filter(|face| face.reads.is_empty())?;
+                let moved: Vec<usize> = face
+                    .handles
+                    .iter()
+                    .filter_map(|handle| d.param_index(handle.along))
+                    .filter(|&along| crate::faces::BandSources::of(graph, id, node, along).assignments > 0)
+                    .collect();
+                (!moved.is_empty()).then_some((id, index, moved))
+            })
+        })
+}
+
+/// Moves the bands and descriptions of [`modulated_faces`], for the
+/// refresh on every live frame. Values that did not change keep the
+/// generation, so the canvas rebuilds nothing.
+pub fn update_face_bands(
+    values: &mut PanelValues,
+    controller: &Controller,
+    hierarchy: &Hierarchy,
+    scope: LiveScope<'_>,
+    reduced: Option<&FaceRanges>,
+) {
+    let faces: Vec<_> = modulated_faces(controller, hierarchy, scope).collect();
+    for (id, index, _) in faces {
+        let Some(node) = controller.graph().node(id) else {
+            continue;
+        };
+        let Some(face) = node.descriptor.panel.widgets[index].face_spec() else {
+            continue;
+        };
+        fill_face(values, controller, hierarchy, (id, node, index, face), None, reduced);
+    }
+}
+
 /// As [`update_panel_values`], while the arc of a knob is dragged: that
 /// knob's arc shows only `dragging`, the assignment being changed, so the
-/// user sees what moves (`docs/design/modulation.md`, Arc drag).
+/// user sees what moves (`docs/design/modulation.md`, Arc drag). `reduced`
+/// holds the faces' ranges over the last second while motion is reduced.
+#[allow(clippy::too_many_arguments)]
 pub fn update_panel_values_dragging(
     values: &mut PanelValues,
     controller: &Controller,
@@ -552,6 +953,8 @@ pub fn update_panel_values_dragging(
     shown: &ShownValues,
     holds: &ClipHolds,
     dragging: Option<loom_core::AssignmentId>,
+    reduced: Option<&FaceRanges>,
+    readings: &crate::faces::FaceReadings,
 ) {
     let reaches = crate::modulation::reaches(controller.graph());
     let sample_rate = controller.config().sample_rate;
@@ -566,6 +969,23 @@ pub fn update_panel_values_dragging(
             // A display's reading is a live value; a control's value and
             // a shape are not.
             let mut display = false;
+            // A face's picture, and its bands: each handle's frequency from
+            // the knob to what the module uses, from its `cutoff` reading
+            // or, for a face that reads none, the modulated parameter
+            // (module-faces.md, The band). The band is a live value.
+            if let WidgetKind::Face { face, .. } = w.kind {
+                if let loom_core::FaceDraw::NumberLine { form } = face.draws {
+                    fill_line(values, controller, hierarchy, (id, node, index, face), &form, readings);
+                    continue;
+                }
+                if let loom_core::FaceDraw::PhaseRing { form } = face.draws {
+                    fill_ring(values, controller, hierarchy, (id, node, index, face), &form, readings);
+                    continue;
+                }
+                let reading = shown.get(&(id.0, index)).map(|(stored, _, _)| *stored);
+                fill_face(values, controller, hierarchy, (id, node, index, face), reading, reduced);
+                continue;
+            }
             let value = if let WidgetKind::Shape { sample, .. } = w.kind {
                 WidgetValue {
                     shape: (0..=SHAPE_SEGMENTS)
@@ -972,10 +1392,16 @@ pub fn spectrum_outputs(controller: &Controller, modules: &[u32]) -> Vec<Spectru
         let d = node.descriptor;
         let on = |name: &str| d.param_index(name).is_some_and(|i| node.params[i] >= 0.5);
         for (index, w) in d.panel.widgets.iter().enumerate() {
-            if w.kind != WidgetKind::Spectrum {
+            // The Spectrum widget, or a face that measures, as Spectrum's
+            // does from the same probe (module-faces.md, Spectrum's face).
+            let measured = w.face_spec().and_then(|face| face.measured_output());
+            if w.kind != WidgetKind::Spectrum && measured.is_none() {
                 continue;
             }
-            let Some(port) = d.outputs.iter().position(|p| p.name == w.bind()) else {
+            let Some(probed) = w.probed_output() else {
+                continue;
+            };
+            let Some(port) = d.outputs.iter().position(|p| p.name == probed) else {
                 continue;
             };
             spectra.push(SpectrumOutput {
@@ -1101,6 +1527,21 @@ pub fn build_with_clock(
         .filter(|(id, _)| on_level(*id))
         .map(|(id, node)| {
             let d = node.descriptor;
+            let report = controller.last_report();
+            let input_width = |port: usize| {
+                graph
+                    .source_of(InputRef { module: id, port })
+                    .map_or(loom_core::Width::MONO, |source| report.width(source))
+            };
+            // The module runs as as many voices as its widest port carries,
+            // in or out: the compiler gives no count of its own
+            // (visual-system.md, Module anatomy, POLY).
+            let voices = (0..d.inputs.len())
+                .map(input_width)
+                .chain((0..d.outputs.len()).map(|port| report.width(OutputRef { module: id, port })))
+                .map(|width| width.voices)
+                .max()
+                .unwrap_or(1);
             let mut inputs: Vec<PortView> = d
                 .inputs
                 .iter()
@@ -1108,12 +1549,7 @@ pub fn build_with_clock(
                 .map(|(port, spec)| PortView {
                     follows_transport: transport_default(spec)
                         .filter(|_| !cabled.contains(&InputRef { module: id, port })),
-                    ..port_view(
-                        spec,
-                        graph
-                            .source_of(InputRef { module: id, port })
-                            .map_or(loom_core::Width::MONO, |source| controller.last_report().width(source)),
-                    )
+                    ..port_view(spec, input_width(port))
                 })
                 .collect();
             let mut outputs: Vec<PortView> = d
@@ -1129,8 +1565,8 @@ pub fn build_with_clock(
                 let port = |name: &str| PortView {
                     label: name.to_string(),
                     hover: HoverText::new(name, "Not known to this version of LoomDSP", name),
-                    colour: signal_colour(SignalType::Modulation),
-                    shape: PortShape::Round,
+                    signal: signal_role(SignalType::Modulation),
+                    shape: PortShape::Circle,
                     badge: 0,
                     follows_transport: None,
                 };
@@ -1148,19 +1584,23 @@ pub fn build_with_clock(
             ModuleView {
                 size: sizes.get(&id.0).copied(),
                 unknown: node.unknown.is_some(),
+                voices: u32::try_from(voices).unwrap_or(u32::MAX),
                 id: id.0,
                 title: if let Some(source) = clock_source.filter(|_| d.role.is_transport()) {
                     format!("Following {source} clock")
                 } else {
                     names.module(id)
                 },
-                accent: family_colour(d.family),
-                // The header's hover text: family first, so colour is
-                // never the only cue (ADR-0029), and the type ID as the name.
+                // A module missing from this build has no family to show.
+                icon: node.unknown.is_none().then(|| d.family.icon()),
+                // The header's hover text: the family word first, since the
+                // header's icon is decorative and stands for it, and the
+                // type ID as the name.
                 hover: loom_canvas::HoverText {
                     description: format!("{}. {}", d.family.label(), d.description),
                     name: Some(d.id.to_string()),
                     note: None,
+                    connection: None,
                 },
                 position: positions.get(&id.0).map_or(Point::ORIGIN, |&(x, y)| Point::new(x, y)),
                 inputs,
@@ -1221,7 +1661,7 @@ pub fn build_with_clock(
     let tile_port = |name: &str, signal: SignalType, description: &str| PortView {
         label: name.to_string(),
         hover: HoverText::new(name, description, name),
-        colour: signal_colour(signal),
+        signal: signal_role(signal),
         shape: signal_shape(signal),
         badge: 0,
         follows_transport: None,
@@ -1241,7 +1681,6 @@ pub fn build_with_clock(
         port
     };
     let place = |id: ModuleId| positions.get(&id.0).map_or(Point::ORIGIN, |&(x, y)| Point::new(x, y));
-    let structure = family_colour(loom_core::Family::Interface);
     for (id, tile) in hierarchy.structural_tiles(level) {
         let lid = hierarchy.path_of(id).last();
         let view = match tile {
@@ -1255,8 +1694,9 @@ pub fn build_with_clock(
                         description: format!("Sub-patch. {name} is a patch inside this one. Double-click to open it."),
                         name: Some(loom_patch::SUBPATCH_KIND.to_string()),
                         note: None,
+                        connection: None,
                     },
-                    accent: structure,
+                    icon: Some(SUB_PATCH_ICON),
                     position: place(id),
                     size: sizes.get(&id.0).copied(),
                     unknown: false,
@@ -1270,6 +1710,13 @@ pub fn build_with_clock(
                         .iter()
                         .map(|(_, port)| output_port(port, &(lid, port.clone()), "An output of the sub-patch."))
                         .collect(),
+                    // A sub-patch runs as as many voices as its widest output
+                    // carries.
+                    voices: outputs
+                        .iter()
+                        .map(|(_, port)| width_from(&(lid, port.clone())).voices)
+                        .max()
+                        .map_or(1, |voices| u32::try_from(voices).unwrap_or(u32::MAX)),
                     panel: crate::surface::surface_panel(graph, hierarchy, id),
                 }
             }
@@ -1307,11 +1754,13 @@ pub fn build_with_clock(
                         ),
                         name: Some(direction.kind().to_string()),
                         note: None,
+                        connection: None,
                     },
-                    accent: d.map_or(structure, |d| family_colour(d.family)),
+                    icon: Some(d.map_or(loom_core::Family::Interface, |d| d.family).icon()),
                     position: place(id),
                     size: sizes.get(&id.0).copied(),
                     unknown: false,
+                    voices: 1,
                     inputs,
                     outputs,
                     panel: d.map_or_else(
@@ -1337,7 +1786,7 @@ pub fn build_with_clock(
                 let role_port = |port: &loom_core::RolePort, into: bool| PortView {
                     label: port.label.to_string(),
                     hover: HoverText::new(port.label, port.description, port.name),
-                    colour: signal_colour(port.signal),
+                    signal: signal_role(port.signal),
                     shape: signal_shape(port.signal),
                     badge: if into {
                         0
@@ -1400,11 +1849,15 @@ pub fn build_with_clock(
                         },
                         name: Some(state.role.kind()),
                         note: None,
+                        connection: None,
                     },
-                    accent: part_node.map_or(structure, |node| family_colour(node.descriptor.family)),
+                    // A filled slot shows its part's family; an empty one
+                    // has none to show.
+                    icon: part_node.map(|node| node.descriptor.family.icon()),
                     position: place(id),
                     size: sizes.get(&id.0).copied(),
                     unknown: false,
+                    voices: 1,
                     inputs: state.role.inputs.iter().map(|port| role_port(port, true)).collect(),
                     outputs: state.role.outputs.iter().map(|port| role_port(port, false)).collect(),
                     panel,
@@ -1465,7 +1918,7 @@ pub fn build_with_clock(
             Tile::Module => None,
         }
     };
-    let cables = level_cables
+    let cables: Vec<CableView> = level_cables
         .into_iter()
         .filter_map(|cable| {
             let (from_id, from_index, from_signal) = port_of(&cable.from, false)?;
@@ -1488,8 +1941,8 @@ pub fn build_with_clock(
             Some(CableView {
                 from: (from_id, from_index),
                 to: (to_id, to_index),
-                colour_from: signal_colour(from_signal),
-                colour_to: signal_colour(to_signal),
+                signal_from: signal_role(from_signal),
+                signal_to: signal_role(to_signal),
                 width: {
                     let width = width_from(&cable.from);
                     match (width.voices > 1, width.sides == 2) {
@@ -1542,6 +1995,7 @@ pub fn build_with_clock(
                 .collect::<Vec<_>>()
         })
         .collect();
+    describe_connections(&mut modules, &cables, graph);
     Scene::new(modules, cables)
         .with_modulations(modulations)
         .with_non_live_controls(non_live)

@@ -43,23 +43,33 @@ fn module(id: u32, x: f32) -> ModuleView {
     let port = || PortView {
         label: "p".into(),
         hover: crate::scene::HoverText::default(),
-        colour: Color::WHITE,
-        shape: PortShape::Round,
+        signal: loom_style::SignalRole::Audio,
+        shape: PortShape::Circle,
         badge: 0,
         follows_transport: None,
     };
     ModuleView {
         size: None,
         unknown: false,
+        voices: 1,
         id,
         title: String::new(),
         hover: crate::scene::HoverText::default(),
-        accent: Color::BLACK,
+        icon: None,
         position: Point::new(x, 0.0),
         inputs: vec![port()],
         outputs: vec![port()],
         panel: PanelView::default(),
     }
+}
+
+/// A point on `module`'s body that is neither its header nor a port row:
+/// the middle of the room under its last row, so a press there takes the
+/// tile.
+fn body(module: &ModuleView) -> Point {
+    let tile = module.bounds();
+    let rows = tile.y + HEADER + module.rows() as f32 * crate::scene::ROW;
+    Point::new(tile.center_x(), (rows + tile.y + tile.height) * 0.5)
 }
 
 fn widget(kind: WidgetViewKind, x: u8) -> WidgetView {
@@ -160,15 +170,22 @@ fn tab_moves_focus_over_controls_and_skips_lights() {
     assert_eq!(next_focus(&PanelView::default(), None, false), None);
 }
 
+/// The steps' edges are zooms compared with no rounding: the default zoom
+/// is Full, one wheel step out is Reduced, and under the Reduced edge is
+/// the header-and-jacks step (visual-system.md, Level of detail).
 #[test]
-fn detail_follows_the_text_thresholds() {
-    assert_eq!(detail(1.0), Detail::Close);
-    // Port labels hidden, titles shown.
-    assert_eq!(detail(0.7), Detail::Middle);
-    assert_eq!(detail(0.3), Detail::Far);
-    // Framing stops at the first zoom that still draws labels.
-    assert_eq!(detail(READABLE_ZOOM), Detail::Close);
-    assert_eq!(detail(READABLE_ZOOM * 0.9), Detail::Middle);
+fn detail_follows_the_steps_edges() {
+    assert_eq!(detail(1.0), Detail::Full);
+    assert_eq!(detail(DEFAULT_ZOOM), Detail::Full);
+    assert_eq!(detail(DEFAULT_ZOOM.next_down()), Detail::Reduced);
+    assert_eq!(detail(DEFAULT_ZOOM / ZOOM_STEP), Detail::Reduced);
+    assert_eq!(detail(READABLE_ZOOM), Detail::Reduced);
+    assert_eq!(detail(READABLE_ZOOM.next_down()), Detail::HeaderAndJacks);
+    assert_eq!(detail(0.3), Detail::HeaderAndJacks);
+    // The focused tile draws at Full at every zoom.
+    let steps = Steps::new(0.3, Some(4));
+    assert_eq!((steps.of(4), steps.of(5)), (Detail::Full, Detail::HeaderAndJacks));
+    assert_eq!(Steps::new(1.0, Some(4)).full, None, "at Full every tile is");
 }
 
 #[test]
@@ -186,15 +203,17 @@ fn only_lights_on_screen_are_reported() {
         zoom: 1.0,
     };
     let size = Size::new(800.0, 600.0);
-    assert_eq!(visible_lights(&scene, &camera, size), vec![1]);
-    // Zoomed far out, lights are not drawn, so none need reading.
+    assert_eq!(visible_lights(&scene, &camera, size, None), vec![1]);
+    // Zoomed far out, lights are not drawn, so none need reading, but on
+    // the focused tile, whose light still follows its value.
     let far = Camera { zoom: 0.3, ..camera };
-    assert!(visible_lights(&scene, &far, size).is_empty());
+    assert!(visible_lights(&scene, &far, size, None).is_empty());
+    assert_eq!(visible_lights(&scene, &far, size, Some(1)), vec![1]);
 }
 
 /// Only tiles with a control on screen, at a zoom where controls are
 /// drawn, have live dots to move (ui-layer.md, section 2, rule 8): one
-/// panned away has none, and at far zoom none has.
+/// panned away has none, and at the header-and-jacks step none has.
 #[test]
 fn only_controls_on_screen_are_reported() {
     let mut shown = module(1, 0.0);
@@ -210,11 +229,16 @@ fn only_controls_on_screen_are_reported() {
         zoom: 1.0,
     };
     let size = Size::new(800.0, 600.0);
-    assert_eq!(visible_controls(&scene, &camera, size), vec![1]);
-    let middle = Camera { zoom: 0.7, ..camera };
-    assert_eq!(visible_controls(&scene, &middle, size), vec![1], "control shapes draw");
+    assert_eq!(visible_controls(&scene, &camera, size, None), vec![1]);
+    let reduced = Camera { zoom: 0.7, ..camera };
+    assert_eq!(visible_controls(&scene, &reduced, size, None), vec![1], "controls draw");
     let far = Camera { zoom: 0.3, ..camera };
-    assert!(visible_controls(&scene, &far, size).is_empty());
+    assert!(visible_controls(&scene, &far, size, None).is_empty());
+    assert_eq!(
+        visible_controls(&scene, &far, size, Some(1)),
+        vec![1],
+        "the focused tile's do"
+    );
 }
 
 #[test]
@@ -238,7 +262,7 @@ fn a_control_focused_by_keyboard_has_a_ring_clear_of_its_caption() {
     let ring = overlay.shapes.last().unwrap().rect();
     let module = &scene.modules()[0];
     let mut caption = None;
-    tile_text::for_each(module, |item| {
+    tile_text::for_each(module, &loom_style::DARK, |item| {
         if item.kind == TextKind::Caption(0) {
             caption = Some(item.bounds());
         }
@@ -301,7 +325,7 @@ fn hover_text_is_about_the_port_or_control_under_the_pointer() {
     assert_eq!(canvas.hover_target(&on(Hit::Nothing)), None);
     // On a port's label: the port's hover text (#92).
     let mut label = None;
-    tile_text::for_each(&scene.modules()[0], |item| {
+    tile_text::for_each(&scene.modules()[0], &loom_style::DARK, |item| {
         if item.kind == TextKind::Port(port) {
             label = Some(item.bounds().center());
         }
@@ -322,6 +346,7 @@ fn the_header_hovers_with_the_module_family() {
         description: "Sources. A test module.".into(),
         name: Some("test.module".into()),
         note: None,
+        connection: None,
     };
     let tile = m.bounds();
     let scene = Scene::new(vec![m], Vec::new());
@@ -337,7 +362,9 @@ fn the_header_hovers_with_the_module_family() {
         Some(HoverTarget::Title(1))
     );
     assert_eq!(canvas.hover_target(&at(tile.y + HEADER + 30.0)), None);
-    let (_, hover, value, anchor) = canvas.hover_content(HoverTarget::Title(1)).unwrap();
+    let (_, hover, value, anchor) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Title(1))
+        .unwrap();
     assert!(hover.description.starts_with("Sources."));
     assert_eq!(value, None);
     assert_eq!(anchor.height, HEADER);
@@ -355,7 +382,7 @@ fn a_port_label_over_a_header_hovers_as_the_port() {
     let mut below = module(1, 0.0);
     below.panel = panel();
     let mut label = None;
-    tile_text::for_each(&below, |item| {
+    tile_text::for_each(&below, &loom_style::DARK, |item| {
         if item.kind == TextKind::Port(port) {
             label = Some(item.bounds().center());
         }
@@ -388,7 +415,7 @@ fn a_port_label_over_a_light_hovers_as_the_port() {
     };
     let below = module(1, 0.0);
     let mut label = None;
-    tile_text::for_each(&below, |item| {
+    tile_text::for_each(&below, &loom_style::DARK, |item| {
         if item.kind == TextKind::Port(port) {
             label = Some(item.bounds().center());
         }
@@ -466,11 +493,15 @@ fn a_light_shows_its_description_and_value() {
         canvas.hover_target(&resting_on(&scene, 2, 0)),
         Some(HoverTarget::Control(2, 0))
     );
-    let (_, hover, value, _) = canvas.hover_content(HoverTarget::Control(1, 1)).unwrap();
+    let (_, hover, value, _) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Control(1, 1))
+        .unwrap();
     assert_eq!(hover.description, "Lit while a key is held.");
     assert_eq!(value, Some("Gate: 1.00"));
     // A knob's value shows on the knob, not in the hover text.
-    let (_, _, value, _) = canvas.hover_content(HoverTarget::Control(1, 0)).unwrap();
+    let (_, _, value, _) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Control(1, 0))
+        .unwrap();
     assert_eq!(value, None);
 
     // A light with no description shows none.
@@ -563,8 +594,8 @@ fn cable(from: u32, to: u32) -> CableView {
     CableView {
         from: (from, 0),
         to: (to, 0),
-        colour_from: Color::WHITE,
-        colour_to: Color::WHITE,
+        signal_from: loom_style::SignalRole::Audio,
+        signal_to: loom_style::SignalRole::Audio,
         width: crate::CableWidth::Mono,
         delayed: false,
     }
@@ -580,8 +611,11 @@ fn chain() -> Scene {
 }
 
 /// Activity fills both ends of a cable without changing cable geometry.
+/// A port carrying signal shows its activity ring from the overlay, at
+/// both ends of its cable: a ring with no fill in light on, so filled can
+/// mean patched (visual-system.md, rule 9).
 #[test]
-fn activity_fills_connected_ports_from_overlay() {
+fn activity_rings_connected_ports_from_overlay() {
     let scene = chain();
     let selection = BTreeSet::new();
     let idle = CanvasModel::new(&scene, &selection);
@@ -591,7 +625,10 @@ fn activity_fills_connected_ports_from_overlay() {
     let after = active.overlay(&state, &LinesCache::default());
     assert_eq!(after.cables.len(), before.cables.len());
     assert_eq!(after.shapes.len(), before.shapes.len() + 2);
-    assert!(after.shapes.iter().take(2).all(|shape| shape.fill()[3] > 0.0));
+    let green = loom_ui::paint::packed(loom_style::DARK.roles.light_on);
+    let rings: Vec<_> = after.shapes.iter().filter(|shape| shape.border() == green).collect();
+    assert_eq!(rings.len(), 2, "one ring at each end");
+    assert!(rings.iter().all(|ring| ring.fill()[3] == 0.0), "a ring, not a fill");
 }
 
 #[test]
@@ -619,7 +656,7 @@ fn tiles_stay_draggable_when_zoomed_out() {
     let scene = chain();
     let mut state = CanvasInput::default();
     state.camera.zoom = crate::camera::MIN_ZOOM;
-    let centre = scene.module(2).unwrap().bounds().center();
+    let centre = body(scene.module(2).unwrap());
     assert_eq!(scene.hit(centre, state.hit_radius()), Hit::Module(2));
 }
 
@@ -1243,7 +1280,7 @@ fn a_fader_drag_keeps_its_cursor() {
         let selected = BTreeSet::from([1]);
         let canvas = CanvasModel::new(&scene, &selected).values(&values);
         let rect = scene.module(1).unwrap().widget_bounds(0).unwrap();
-        let at = crate::controls::fader_track(rect, vertical).center();
+        let at = crate::controls::fader_track(rect, vertical, &loom_style::DARK).center();
         let mut state = CanvasInput::default();
         drive(&canvas, &mut state, &click(PointerButton::Left), at);
         assert!(matches!(state.interaction, Interaction::Turning { .. }));
@@ -1262,7 +1299,7 @@ fn a_fader_drags_along_its_track_and_its_bar_drags_depth() {
         let selected = BTreeSet::from([1]);
         let canvas = CanvasModel::new(&scene, &selected).values(&values);
         let rect = scene.module(1).unwrap().widget_bounds(0).unwrap();
-        let at = crate::controls::fader_track(rect, vertical).center();
+        let at = crate::controls::fader_track(rect, vertical, &loom_style::DARK).center();
         let way = |d: f32| {
             if vertical {
                 Point::new(at.x, at.y - d)
@@ -1305,7 +1342,7 @@ fn a_fader_drags_along_its_track_and_its_bar_drags_depth() {
         drive(&canvas, &mut state, &released, across);
 
         // The bar drags depth.
-        let bar = crate::controls::fader_bar_point(rect, vertical, 0.5);
+        let bar = crate::controls::fader_bar_point(rect, vertical, 0.5, &loom_style::DARK);
         let on_bar = |d: f32| {
             if vertical {
                 Point::new(bar.x, bar.y - d)
@@ -1689,11 +1726,7 @@ fn bad_typed_text_blocks_enter_until_it_is_corrected() {
     let selected = BTreeSet::from([1]);
     let canvas = CanvasModel::new(&scene, &selected)
         .values(&values)
-        .typed_check(|_, _, text| {
-            text.parse::<f32>()
-                .map(|_| ())
-                .map_err(|_| "Not a number in Hz".to_string())
-        });
+        .typed_check(|_, _, text| text.parse::<f32>().map(|_| ()).map_err(|_| "Type a number".to_string()));
     let at = scene.module(1).unwrap().bounds().center();
     let mut state = CanvasInput {
         focus: FocusState::at(1, 0, false, FocusMode::Browse),
@@ -1701,7 +1734,7 @@ fn bad_typed_text_blocks_enter_until_it_is_corrected() {
     };
     use Key;
     type_text(&canvas, &mut state, "1a", at);
-    assert_eq!(state.focus.typed().unwrap().draft.error(), Some("Not a number in Hz"));
+    assert_eq!(state.focus.typed().unwrap().draft.error(), Some("Type a number"));
     assert!(drive(&canvas, &mut state, &key_event(Key::Enter, true), at).is_empty());
     assert!(state.focus.typed().is_some(), "bad text keeps the field open");
     drive(&canvas, &mut state, &key_event(Key::Backspace, true), at);
@@ -1827,7 +1860,7 @@ fn a_redraw_ends_gestures_and_holds_when_the_canvas_is_not_interactive() {
 
     let scene = chain();
     let selected = BTreeSet::from([1]);
-    let tile = scene.module(1).unwrap().bounds().center();
+    let tile = body(scene.module(1).unwrap());
     let canvas = CanvasModel::new(&scene, &selected);
     let mut state = CanvasInput::default();
     let pressed = drive(&canvas, &mut state, &click(PointerButton::Left), tile);
@@ -1974,7 +2007,7 @@ fn paste_goes_to_the_pointer_or_the_centre_of_the_view() {
 fn modifiers_stay_current_while_the_canvas_is_not_interactive() {
     let scene = chain();
     let selected = BTreeSet::from([1]);
-    let tile = scene.module(2).unwrap().bounds().center();
+    let tile = body(scene.module(2).unwrap());
     let shift = Event::Key(KeyEvent::ModifiersChanged(SHIFT));
     let mut state = CanvasInput::default();
 
@@ -2767,11 +2800,23 @@ fn dropping_an_output_on_a_control_assigns_it() {
     }));
     let (events, on_light) = drop_on(&canvas, &scene, 1);
     assert_eq!(events, vec![CanvasEvent::AssignCancel, CanvasEvent::GestureEnd]);
+    let knob = scene.module(2).unwrap().widget_bounds(0).unwrap();
     assert_eq!(
         on_knob,
-        on_light + 1,
+        on_light + knob_drop_dashes(knob, CanvasInput::default().camera.zoom),
         "only a control that takes the drop is highlighted"
     );
+}
+
+/// How many dashes the drop target draws round a knob at `zoom`: along each
+/// edge of the knob's focus ring, one dash for each step of dash and gap,
+/// the last cut short (visual-system.md, Marks on controls).
+fn knob_drop_dashes(rect: Rect, zoom: f32) -> usize {
+    let (ring, _) = crate::controls::focus_ring(&WidgetViewKind::Knob { steps: 0 }, rect, &loom_style::DARK);
+    let [on, off] = loom_style::DARK.canvas.drop_target_dash;
+    let step = (on + off) / zoom;
+    let per_edge = |length: f32| (length / step).ceil() as usize;
+    2 * per_edge(ring.width) + 2 * per_edge(ring.height)
 }
 
 /// In MIDI learn mode a drop on a control makes no assignment, and
@@ -2829,14 +2874,19 @@ fn output_hover_text_goes_above_its_badge() {
         index: 0,
     };
     let badge = scene.badge_bounds(1, 0).unwrap();
-    let (_, _, _, anchor) = canvas.hover_content(HoverTarget::Port(out)).unwrap();
+    let (_, _, _, anchor) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Port(out))
+        .unwrap();
     assert!(
         anchor.y <= badge.y && anchor.x + anchor.width >= badge.x + badge.width,
         "{anchor:?}"
     );
     let input = PortRef { output: false, ..out };
-    let (_, _, _, anchor) = canvas.hover_content(HoverTarget::Port(input)).unwrap();
-    assert!(anchor.width <= 2.0 * PORT_RADIUS + 1e-3, "{anchor:?}");
+    let (_, _, _, anchor) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Port(input))
+        .unwrap();
+    let (jack, _) = DARK.jack_size(scene.port(input).unwrap().shape);
+    assert!(anchor.width <= jack + 1e-3, "{anchor:?}");
 }
 
 fn escape() -> Event {
@@ -2899,7 +2949,12 @@ fn a_still_seeds_pointer_pin_drag_and_hover_text() {
         &canvas.still_state(Still { drag: None, ..wiring }, Instant::now()),
         &LinesCache::default(),
     );
-    assert_eq!(overlay.shapes.len(), resting.shapes.len() + 1, "the drop highlight");
+    let knob_rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
+    assert_eq!(
+        overlay.shapes.len(),
+        resting.shapes.len() + knob_drop_dashes(knob_rect, state.camera.zoom),
+        "the drop highlight's dashes"
+    );
 
     // A cable pulled off an input assigns nothing on a drop, so the
     // control is not highlighted.
@@ -3045,8 +3100,8 @@ fn dragging_the_range_ring_changes_depth() {
     let none = BTreeSet::new();
     let canvas = CanvasModel::new(&scene, &none).values(&values);
     let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
-    let centre = crate::controls::knob_centre(rect);
-    let ring = Point::new(centre.x, centre.y - 12.0);
+    let centre = crate::controls::knob_centre(rect, &loom_style::DARK);
+    let ring = Point::new(centre.x, centre.y - loom_style::DARK.canvas.knob.range_radius);
 
     let mut state = CanvasInput {
         pinned: Some(OUT),
@@ -3292,7 +3347,7 @@ fn matrix_line_preserves_pinned_and_hovered_lines() {
 fn matrix_keyboard_focus_keeps_canvas_pointer_active() {
     let scene = chain();
     let selected = BTreeSet::from([1]);
-    let tile = scene.module(2).unwrap().bounds().center();
+    let tile = body(scene.module(2).unwrap());
     let canvas = CanvasModel::new(&scene, &selected).focus_policy(CanvasFocusPolicy {
         matrix_keyboard: true,
         ..CanvasFocusPolicy::default()
@@ -3320,13 +3375,13 @@ fn a_zero_length_arc_still_takes_a_depth_drag() {
     );
     let none = BTreeSet::new();
     let canvas = CanvasModel::new(&scene, &none).values(&values);
-    let centre = crate::controls::knob_centre(scene.module(2).unwrap().widget_bounds(0).unwrap());
+    let centre = crate::controls::knob_centre(scene.module(2).unwrap().widget_bounds(0).unwrap(), &loom_style::DARK);
     let mut state = CanvasInput::default();
     drive(
         &canvas,
         &mut state,
         &click(PointerButton::Left),
-        Point::new(centre.x + 12.0, centre.y),
+        Point::new(centre.x + loom_style::DARK.canvas.knob.range_radius, centre.y),
     );
     assert!(matches!(state.interaction, Interaction::Depth { .. }));
 }
@@ -3340,7 +3395,7 @@ fn the_range_ring_shows_the_resize_cursor_above_the_cell() {
     let (scene, values) = modulated_scene();
     let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
     // On the ring, just above the cell: the hit test finds the tile.
-    let (centre, distance) = crate::controls::knob_range_ring(rect);
+    let (centre, distance) = crate::controls::knob_range_ring(rect, &loom_style::DARK);
     let above = Point::new(centre.x, centre.y - distance);
     assert!(above.y < rect.y, "the point should be above the cell");
     let none = BTreeSet::new();
@@ -3371,7 +3426,7 @@ fn an_unmodulated_knob_has_no_range_ring() {
     let values = PanelValues::new();
     let none = BTreeSet::new();
     let canvas = CanvasModel::new(&scene, &none).values(&values);
-    let centre = crate::controls::knob_centre(scene.module(2).unwrap().widget_bounds(0).unwrap());
+    let centre = crate::controls::knob_centre(scene.module(2).unwrap().widget_bounds(0).unwrap(), &loom_style::DARK);
     // Beside the knob, inside its cell, where the ring would be.
     let ring = Point::new(centre.x + 12.0, centre.y);
     let mut state = CanvasInput::default();
@@ -3386,8 +3441,8 @@ fn a_pulled_cable_dropped_on_a_control_does_not_assign() {
     let cable = CableView {
         from: (1, 0),
         to: (2, 0),
-        colour_from: Color::WHITE,
-        colour_to: Color::WHITE,
+        signal_from: loom_style::SignalRole::Audio,
+        signal_to: loom_style::SignalRole::Audio,
         width: crate::CableWidth::Mono,
         delayed: false,
     };
@@ -3720,7 +3775,7 @@ fn right_click_elsewhere_opens_no_menu() {
             index: 0,
         })
         .unwrap();
-    let tile = scene.module(1).unwrap().bounds().center();
+    let tile = body(scene.module(1).unwrap());
     assert!(matches!(
         right_click(&canvas, &mut CanvasInput::default(), tile).as_slice(),
         [CanvasEvent::TileMenu {
@@ -3805,20 +3860,24 @@ fn hover_text_follows_the_part_under_the_pointer() {
         ..CanvasInput::default()
     };
 
-    let area = xy_area(scene.module(1).unwrap().widget_bounds(0).unwrap());
+    let area = xy_area(scene.module(1).unwrap().widget_bounds(0).unwrap(), &loom_style::DARK);
     let bottom = at(Point::new(area.center_x(), area.y + area.height - 2.0));
     assert_eq!(canvas.hover_target(&bottom), Some(HoverTarget::Control(1, 0)));
     let left = at(Point::new(area.x + 2.0, area.center_y()));
     assert_eq!(canvas.hover_target(&left), Some(HoverTarget::Second(1, 0)));
-    let (label, hover, _, _) = canvas.hover_content(HoverTarget::Second(1, 0)).unwrap();
+    let (label, hover, _, _) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Second(1, 0))
+        .unwrap();
     assert_eq!((label, hover.description.as_str()), ("Second", "The second value."));
-    let (label, _, _, _) = canvas.hover_content(HoverTarget::Control(1, 0)).unwrap();
+    let (label, _, _, _) = canvas
+        .hover_content(&CanvasInput::default(), HoverTarget::Control(1, 0))
+        .unwrap();
     assert_eq!(label, "First");
 
     let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
-    let low = at(crate::controls::range_point(rect, false, 0.1));
+    let low = at(crate::controls::range_point(rect, false, 0.1, &loom_style::DARK));
     assert_eq!(canvas.hover_target(&low), Some(HoverTarget::Control(2, 0)));
-    let high = at(crate::controls::range_point(rect, false, 0.9));
+    let high = at(crate::controls::range_point(rect, false, 0.9, &loom_style::DARK));
     assert_eq!(canvas.hover_target(&high), Some(HoverTarget::Second(2, 0)));
 }
 
@@ -3949,7 +4008,7 @@ fn a_double_click_on_the_tile_body_opens_nothing() {
     let selected = BTreeSet::from([1]);
     let canvas = CanvasModel::new(&scene, &selected);
     let tile = scene.module(1).unwrap().bounds();
-    let body = tile.center();
+    let body = body(scene.module(1).unwrap());
     assert!(body.y >= tile.y + HEADER, "the centre is below the header");
     let mut state = CanvasInput::default();
     let released = Event::Pointer(PointerEvent::Released(PointerButton::Left));
@@ -4721,9 +4780,8 @@ fn the_map_rebuilds_its_marks_when_only_its_graph_changes() {
         lines: vec![MapLine {
             from: 1,
             to: 2,
-            width: 1.0,
-            colour: Color::WHITE,
-            dash: 0.0,
+            kind: MapLineKind::Signal(loom_style::SignalRole::Audio),
+            stereo: false,
         }],
         ..MapGraph::default()
     };
@@ -4745,6 +4803,42 @@ fn the_map_rebuilds_its_marks_when_only_its_graph_changes() {
     };
     assert_eq!(paint(&graph, 1), 1);
     assert_eq!(paint(&MapGraph::default(), 2), 0);
+}
+
+/// The map's miniature tiles take the tile colour with its edge, the same
+/// for every family: no family has a colour (visual-system.md, What stays
+/// of the family colours).
+#[test]
+fn the_maps_tiles_take_the_tile_colour_and_its_edge() {
+    use loom_ui::paint::testing::{Painted, Recorder};
+    let style = loom_style::DARK;
+    let scene = Scene::new(vec![module(1, 0.0), module(2, 300.0)], Vec::new());
+    let selection = BTreeSet::new();
+    let state = CanvasInput::default();
+    let bounds = Rect::new(Point::ORIGIN, Size::new(800.0, 600.0));
+    let graph = MapGraph::default();
+    let mut recorder = Recorder::default();
+    let mut model = CanvasModel::new(&scene, &selection);
+    model.map = Some(MapView {
+        graph: &graph,
+        generation: 1,
+        auto: false,
+        text_size: 12.0,
+    });
+    model.paint_map(&state, bounds, &mut recorder);
+    let tiles: Vec<_> = recorder
+        .painted
+        .iter()
+        .filter_map(|piece| match piece {
+            Painted::Quad(quad) if quad.fill == style.surfaces.tile => Some(*quad),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tiles.len(), 2, "one per tile");
+    for tile in tiles {
+        assert_eq!(tile.border, style.surfaces.tile_edge);
+        assert_eq!(tile.border_width, style.canvas.map.tile_edge);
+    }
 }
 
 /// The measuring animation runs on animation frames: each frame moves the
@@ -5077,7 +5171,7 @@ fn a_press_moves_no_camera_and_a_key_does() {
     let selected = BTreeSet::from([2]);
     let canvas = CanvasModel::new(&scene, &selected);
     let mut state = CanvasInput::default();
-    state.camera.origin = Point::new(-760.0, 0.0);
+    state.camera.origin = Point::new(-820.0, 0.0);
     let knob = state
         .camera
         .to_screen(scene.module(2).unwrap().widget_bounds(0).unwrap().center());
@@ -5104,4 +5198,487 @@ fn a_press_moves_no_camera_and_a_key_does() {
         "{tabbed:?}"
     );
     assert_ne!(state.camera.origin, origin);
+}
+
+/// A knob's sizes come from the one style the canvas draws with, for the
+/// drawing and for the hit test alike: with a copy of the dark theme whose
+/// range arc is farther out, the arc and the live dot move out together,
+/// and a press on the new arc drags depth while a press on the old one does
+/// not.
+#[test]
+fn a_restyled_knob_draws_and_hits_its_range_arc_together() {
+    let (scene, mut values) = modulated_scene();
+    values.set(
+        2,
+        0,
+        crate::controls::WidgetValue {
+            position: 0.5,
+            modulation: crate::controls::ModulationMark::Range { low: 0.5, high: 0.75 },
+            live: Some(0.6),
+            ..Default::default()
+        },
+    );
+    let mut wide = loom_style::DARK;
+    wide.canvas.knob.range_radius = 19.0;
+    let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
+    let centre = crate::controls::knob_centre(rect, &loom_style::DARK);
+
+    let built = crate::controls::ControlGeometry::build(&scene, &values, crate::Steps::default(), &wide);
+    let assignment = loom_ui::paint::packed(wide.roles.assignment);
+    let dot = built
+        .shapes
+        .iter()
+        .find(|s| s.fill() == assignment)
+        .expect("the live dot");
+    let [x, y, w, h] = dot.rect();
+    let d = Point::new(x + w * 0.5, y + h * 0.5) - centre;
+    let from_centre = d.x.hypot(d.y);
+    assert!(
+        (from_centre - 19.0).abs() < 1e-3,
+        "the live dot is on the new arc: {from_centre}"
+    );
+
+    // Just outside the new arc: inside its hit band, and past the dark
+    // theme's.
+    let none = BTreeSet::new();
+    let past = Point::new(centre.x + 21.0, centre.y);
+    let restyled = CanvasModel::new(&scene, &none).values(&values).style(&wide);
+    let dark = CanvasModel::new(&scene, &none).values(&values);
+    assert_eq!(
+        restyled.range_ring_part(2, 0, past),
+        Some(ControlPart::Main),
+        "the new arc takes depth"
+    );
+    assert_eq!(
+        dark.range_ring_part(2, 0, past),
+        None,
+        "the dark theme's arc ends before it"
+    );
+    let (_, reach) = crate::controls::knob_range_ring(rect, &wide);
+    assert!(
+        reach > loom_style::DARK.canvas.knob.range_radius,
+        "scripts aim at the new arc too"
+    );
+}
+
+/// Sends one key event with the pointer away from the canvas, as when the
+/// canvas holds the keys and the pointer is elsewhere.
+fn drive_away(canvas: &CanvasModel<'_>, state: &mut CanvasInput, event: &Event) -> Vec<CanvasEvent> {
+    let bounds = Rect::new(Point::ORIGIN, Size::new(800.0, 600.0));
+    let mut out = Reaction::default();
+    canvas.handle(state, Some(event), None, bounds, Instant::now(), &mut out);
+    out.events
+}
+
+/// A key typed with `modifiers`, giving `c` as its character.
+fn char_key(c: char, modifiers: Modifiers) -> Event {
+    Event::Key(KeyEvent::Pressed {
+        key: Key::Character(c),
+        modifiers,
+        text: Some(c.to_string()),
+        repeat: false,
+        code: loom_ui_core::Code::Other,
+    })
+}
+
+/// The zoom keys work with the pointer over the canvas and with it away
+/// (visual-system.md, Zoom from the keyboard): Cmd+= and Cmd++ zoom in one
+/// wheel step, with or without Shift, Cmd+- out one step, and Cmd+0 to
+/// 100%. Over the canvas the point under the pointer holds still; away,
+/// the focused tile's centre; with no focused tile, the view's centre.
+#[test]
+fn the_zoom_keys_work_with_the_pointer_anywhere() {
+    let scene = chain();
+    let none = BTreeSet::new();
+    let canvas = CanvasModel::new(&scene, &none);
+    let fresh = || {
+        let mut state = CanvasInput::default();
+        state.camera.zoom = 0.5;
+        state
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..command()
+    };
+    for event in [char_key('=', command()), char_key('+', shift), char_key('+', command())] {
+        let mut state = fresh();
+        let at = Point::new(300.0, 200.0);
+        let world = state.camera.to_world(at);
+        let events = drive(&canvas, &mut state, &event, at);
+        assert!(events.iter().any(|e| matches!(e, CanvasEvent::Camera(_))), "{events:?}");
+        assert!((state.camera.zoom - 0.5 * ZOOM_STEP).abs() < 1e-5);
+        let held = state.camera.to_screen(world);
+        assert!(
+            held.distance(at) < 1e-2,
+            "the point under the pointer holds still: {held:?}"
+        );
+    }
+    // Away from the canvas: the view's centre holds still.
+    let mut state = fresh();
+    let centre = Point::new(400.0, 300.0);
+    let world = state.camera.to_world(centre);
+    drive_away(&canvas, &mut state, &char_key('-', command()));
+    assert!((state.camera.zoom - 0.5 / ZOOM_STEP).abs() < 1e-5);
+    assert!(state.camera.to_screen(world).distance(centre) < 1e-2);
+    // With a focused tile, its centre holds still.
+    let focused = CanvasModel::new(&scene, &none).focused_tile(Some(2));
+    let mut state = fresh();
+    let tile = scene.module(2).unwrap().bounds().center();
+    let before = state.camera.to_screen(tile);
+    drive_away(&focused, &mut state, &char_key('=', command()));
+    assert!(state.camera.to_screen(tile).distance(before) < 1e-2);
+    // Cmd+0 sets 100% from anywhere.
+    let mut state = fresh();
+    drive_away(&canvas, &mut state, &char_key('0', command()));
+    assert_eq!(state.camera.zoom, 1.0);
+    // Without Cmd, `-` and `=` do not zoom.
+    let mut state = fresh();
+    drive_away(&canvas, &mut state, &char_key('=', Modifiers::default()));
+    assert_eq!(state.camera.zoom, 0.5);
+}
+
+/// Home and F frame the patch with the pointer anywhere, never zooming in
+/// past the default zoom; Cmd+F does not frame, so it stays free for find.
+#[test]
+fn home_and_f_frame_the_patch_up_to_the_default_zoom() {
+    let scene = chain();
+    let none = BTreeSet::new();
+    let canvas = CanvasModel::new(&scene, &none);
+    for event in [key_event(Key::Home, true), char_key('f', Modifiers::default())] {
+        let mut state = CanvasInput::default();
+        state.camera.zoom = 2.0;
+        drive_away(&canvas, &mut state, &event);
+        assert_eq!(
+            state.camera.zoom, DEFAULT_ZOOM,
+            "a small patch frames at the default zoom"
+        );
+        let visible = state.camera.visible(Size::new(800.0, 600.0));
+        for tile in scene.modules() {
+            assert!(visible.contains(tile.bounds().position()), "{}", tile.id);
+        }
+    }
+    let mut state = CanvasInput::default();
+    state.camera.zoom = 2.0;
+    drive_away(&canvas, &mut state, &char_key('f', command()));
+    assert_eq!(state.camera.zoom, 2.0, "Cmd+F does not frame");
+}
+
+/// With a control focused, Cmd+- zooms out and opens no value field: the
+/// canvas starts typing a value on `-` only with no modifier.
+#[test]
+fn command_minus_on_a_focused_control_zooms_and_types_nothing() {
+    let mut tile = module(1, 0.0);
+    tile.panel = panel();
+    let scene = Scene::new(vec![tile], Vec::new());
+    let selected = BTreeSet::from([1]);
+    let canvas = CanvasModel::new(&scene, &selected);
+    let mut state = CanvasInput::default();
+    drive_away(&canvas, &mut state, &key_event(Key::Enter, true));
+    assert!(state.focused_control().is_some());
+    let zoom = state.camera.zoom;
+    drive_away(&canvas, &mut state, &char_key('-', command()));
+    assert!(state.focus.typed().is_none(), "no value field");
+    assert!((state.camera.zoom - zoom / ZOOM_STEP).abs() < 1e-5);
+    // An open value field keeps the zoom keys.
+    type_text(&canvas, &mut state, "5", Point::new(-50.0, -50.0));
+    assert!(state.focus.typed().is_some(), "a value field opened");
+    let zoom = state.camera.zoom;
+    drive_away(&canvas, &mut state, &char_key('=', command()));
+    assert_eq!(state.camera.zoom, zoom, "the field keeps Cmd+=");
+}
+
+/// A tile at the header-and-jacks step draws no control, so a press where
+/// one sits takes the tile: a drag there moves it and turns no hidden knob.
+/// The same press on the focused tile, which draws at Full, takes the
+/// knob (panels.md, Level of detail).
+#[test]
+fn far_out_a_press_on_a_hidden_control_takes_the_tile() {
+    let mut tile = module(2, 0.0);
+    tile.panel = panel();
+    let scene = Scene::new(vec![tile], Vec::new());
+    let none = BTreeSet::new();
+    let knob = scene.module(2).unwrap().widget_bounds(0).unwrap().center();
+    let press = |canvas: &CanvasModel<'_>| {
+        let mut state = CanvasInput::default();
+        state.camera.zoom = 0.3;
+        let at = state.camera.to_screen(knob);
+        let hit = canvas.hit(&state, knob);
+        drive(canvas, &mut state, &click(PointerButton::Left), at);
+        (hit, state.interaction)
+    };
+    let (hit, interaction) = press(&CanvasModel::new(&scene, &none));
+    assert_eq!(hit, Hit::Module(2));
+    assert!(matches!(interaction, Interaction::Moving { .. }), "{interaction:?}");
+    let focused = CanvasModel::new(&scene, &none).focused_tile(Some(2));
+    let (hit, interaction) = press(&focused);
+    assert_eq!(hit, Hit::Widget { module: 2, widget: 0 });
+    assert!(matches!(interaction, Interaction::Turning { .. }), "{interaction:?}");
+}
+
+/// The resize grip takes a press over its 24 px square in the tile's
+/// corner, but only where the tile itself would take it: a control in that
+/// corner keeps its press. The hit test runs first, then the grip.
+#[test]
+fn the_grip_takes_its_corner_but_not_a_control_there() {
+    let mut tile = module(2, 0.0);
+    tile.panel = PanelView {
+        width: 9,
+        height: 7,
+        widgets: vec![
+            widget(WidgetViewKind::Scope, 0),
+            WidgetView {
+                y: 5,
+                ..widget(WidgetViewKind::Toggle, 6)
+            },
+        ],
+    };
+    let scene = Scene::new(vec![tile], Vec::new());
+    let none = BTreeSet::new();
+    let canvas = CanvasModel::new(&scene, &none);
+    let m = scene.module(2).unwrap();
+    let grip = crate::scene::grip_target(m).expect("a growable tile");
+    let toggle = m.widget_bounds(1).unwrap();
+    let both = grip
+        .intersection(toggle)
+        .expect("the toggle reaches into the grip's square");
+    let press = |world: Point| {
+        let mut state = CanvasInput::default();
+        let at = state.camera.to_screen(world);
+        drive(&canvas, &mut state, &click(PointerButton::Left), at);
+        state.interaction
+    };
+    let on_toggle = press(both.center());
+    assert!(!matches!(on_toggle, Interaction::Resizing { .. }), "{on_toggle:?}");
+    let corner = Point::new(grip.x + grip.width - 1.0, grip.y + grip.height - 1.0);
+    assert!(!toggle.contains(corner));
+    assert!(matches!(press(corner), Interaction::Resizing { .. }));
+}
+
+/// A pointer resting on the grip's corner, where a press takes the grip,
+/// gives the grip the hover outline other operable parts take, in
+/// `control_edge` at the row hover's width on screen, and the hover text
+/// "Drag to resize."; resting on a control that reaches into that corner
+/// gives neither, the control keeping its own (visual-system.md, Module
+/// anatomy, the resize grip).
+#[test]
+fn a_hover_on_the_grip_shows_its_mark_and_text_but_not_on_a_control_there() {
+    let mut tile = module(2, 0.0);
+    tile.panel = PanelView {
+        width: 9,
+        height: 7,
+        widgets: vec![
+            widget(WidgetViewKind::Scope, 0),
+            WidgetView {
+                y: 5,
+                ..widget(WidgetViewKind::Toggle, 6)
+            },
+        ],
+    };
+    let scene = Scene::new(vec![tile], Vec::new());
+    let none = BTreeSet::new();
+    let canvas = CanvasModel::new(&scene, &none);
+    let m = scene.module(2).unwrap();
+    let grip = crate::scene::grip_target(m).expect("a growable tile");
+    let toggle = m.widget_bounds(1).unwrap();
+    let both = grip
+        .intersection(toggle)
+        .expect("the toggle reaches into the grip's square");
+    let corner = Point::new(grip.x + grip.width - 1.0, grip.y + grip.height - 1.0);
+    let outline = super::overlay::grip_mark(m.bounds()).expand(GRID * 0.15);
+    let edge = loom_ui::paint::packed(DARK.surfaces.control_edge);
+    // The hover target once the pointer has rested at `world`, and whether
+    // the overlay draws the grip's outline.
+    let rest = |world: Point| {
+        let mut state = CanvasInput::default();
+        let at = state.camera.to_screen(world);
+        let start = Instant::now();
+        let moment = |now| crate::Moment {
+            pointer: Some(at),
+            bounds: Rect::new(Point::ORIGIN, Size::new(800.0, 600.0)),
+            now,
+        };
+        state.handle(&canvas, &Event::Pointer(PointerEvent::Moved), moment(start));
+        state.handle(&canvas, &Event::Redraw, moment(start + crate::hover::HOVER_DELAY));
+        let shown = state.hover_text.shown();
+        let ringed = canvas.overlay(&state, &LinesCache::default()).shapes.iter().any(|s| {
+            let [x, y, w, h] = s.rect();
+            s.border() == edge
+                && (x - outline.x).abs() < 0.01
+                && (y - outline.y).abs() < 0.01
+                && (w - outline.width).abs() < 0.01
+                && (h - outline.height).abs() < 0.01
+        });
+        let width = canvas
+            .overlay(&state, &LinesCache::default())
+            .shapes
+            .iter()
+            .find(|s| s.border() == edge)
+            .map(|s| s.border_width() * state.camera.zoom);
+        (
+            shown,
+            ringed,
+            width,
+            canvas
+                .hover_content(&state, shown.unwrap_or(HoverTarget::Title(2)))
+                .map(|c| c.0.to_string()),
+        )
+    };
+    let (shown, ringed, width, text) = rest(corner);
+    assert_eq!(shown, Some(HoverTarget::Grip(2)), "the grip's hover text shows");
+    assert_eq!(text.as_deref(), Some(crate::hover::GRIP_TEXT));
+    assert_eq!(crate::hover::GRIP_TEXT, "Drag to resize.");
+    assert!(ringed, "the grip takes the hover outline");
+    assert!(
+        width.is_some_and(|w| (w - DARK.canvas.row_hover.width).abs() < 0.01),
+        "its width on screen: {width:?}"
+    );
+    let (shown, ringed, _, _) = rest(both.center());
+    assert_ne!(shown, Some(HoverTarget::Grip(2)), "the control keeps its hover text");
+    assert!(!ringed, "and the grip takes no outline there");
+}
+
+/// A knob's value ring and its depth ring take separate presses: over a
+/// grid of points round a modulated knob, each press inside the knob's
+/// cell starts exactly one drag, depth on the band from just outside the
+/// value ring to just past the depth ring, and value everywhere else
+/// (visual-system.md, Module anatomy).
+#[test]
+fn a_knobs_two_rings_take_separate_presses() {
+    let (scene, values) = modulated_scene();
+    let none = BTreeSet::new();
+    let canvas = CanvasModel::new(&scene, &none).values(&values);
+    let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
+    let centre = crate::controls::knob_centre(rect, &loom_style::DARK);
+    let knob = &loom_style::DARK.canvas.knob;
+    let band = knob.radius + knob.range_press_inside..=knob.range_press_outside + knob.range_radius;
+    let (mut depth, mut value) = (0, 0);
+    for i in -40..=40 {
+        for j in -40..=40 {
+            let world = Point::new(centre.x + i as f32 * 0.5, centre.y + j as f32 * 0.5);
+            if !rect.contains(world) {
+                continue;
+            }
+            let mut state = CanvasInput::default();
+            let at = state.camera.to_screen(world);
+            drive(&canvas, &mut state, &click(PointerButton::Left), at);
+            let distance = world.distance(centre);
+            match state.interaction {
+                Interaction::Depth { .. } => {
+                    depth += 1;
+                    assert!(band.contains(&distance), "depth at {distance}");
+                }
+                Interaction::Turning { .. } => {
+                    value += 1;
+                    assert!(!band.contains(&distance), "value at {distance}");
+                }
+                ref other => panic!("{other:?} at {distance}"),
+            }
+        }
+    }
+    assert!(depth > 0 && value > 0, "{depth} depth presses, {value} value presses");
+}
+
+/// At the header-and-jacks step an unfocused tile draws no control, so a
+/// press on a modulated knob's depth ring takes the tile and starts no
+/// depth drag; the focused tile, at Full, keeps it.
+#[test]
+fn far_out_a_hidden_depth_ring_takes_no_drag() {
+    let (scene, values) = modulated_scene();
+    let none = BTreeSet::new();
+    let rect = scene.module(2).unwrap().widget_bounds(0).unwrap();
+    let (centre, radius) = crate::controls::knob_range_ring(rect, &loom_style::DARK);
+    let ring = Point::new(centre.x + radius, centre.y);
+    let press = |canvas: &CanvasModel<'_>| {
+        let mut state = CanvasInput::default();
+        state.camera.zoom = 0.3;
+        let at = state.camera.to_screen(ring);
+        drive(canvas, &mut state, &click(PointerButton::Left), at);
+        state.interaction
+    };
+    let plain = CanvasModel::new(&scene, &none).values(&values);
+    assert!(!matches!(press(&plain), Interaction::Depth { .. }));
+    let focused = CanvasModel::new(&scene, &none).values(&values).focused_tile(Some(2));
+    assert!(matches!(press(&focused), Interaction::Depth { .. }));
+}
+
+/// A light is not drawn at the header-and-jacks step, so it shows no hover
+/// text there; at Full it does, and so does the focused tile's far out.
+#[test]
+fn far_out_a_hidden_light_shows_no_hover_text() {
+    let mut tile = module(1, 0.0);
+    tile.panel = panel();
+    tile.panel.widgets[1].hover.description = "Lit while the gate is high.".into();
+    let scene = Scene::new(vec![tile], Vec::new());
+    let none = BTreeSet::new();
+    let light = scene.module(1).unwrap().widget_bounds(1).unwrap().center();
+    let target = |canvas: &CanvasModel<'_>, zoom: f32| {
+        let mut state = CanvasInput {
+            hover: Some(Hit::Module(1)),
+            cursor: Some(light),
+            ..CanvasInput::default()
+        };
+        state.camera.zoom = zoom;
+        canvas.hover_target(&state)
+    };
+    let plain = CanvasModel::new(&scene, &none);
+    assert_eq!(target(&plain, 1.0), Some(HoverTarget::Control(1, 1)));
+    assert_eq!(target(&plain, 0.3), None);
+    let focused = CanvasModel::new(&scene, &none).focused_tile(Some(1));
+    assert_eq!(target(&focused, 0.3), Some(HoverTarget::Control(1, 1)));
+}
+
+/// A cable's hit tolerance follows the borrowed style: a press just past a
+/// dark cable's stroke misses it, and takes the cable drawn wider by
+/// another style.
+#[test]
+fn a_cable_hit_follows_the_styles_width() {
+    let scene = chain();
+    let none = BTreeSet::new();
+    let from = scene.port_position(OUT).unwrap();
+    let to = scene
+        .port_position(PortRef {
+            module: 2,
+            output: false,
+            index: 0,
+        })
+        .unwrap();
+    let middle = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+    let mut wide = loom_style::DARK;
+    wide.canvas.cable.width = 40.0;
+    let mut state = CanvasInput::default();
+    state.camera.zoom = 4.0;
+    let past = Point::new(middle.x, middle.y + 15.0);
+    let dark = CanvasModel::new(&scene, &none);
+    assert_ne!(dark.hit(&state, past), Hit::Cable(0));
+    let restyled = CanvasModel::new(&scene, &none).style(&wide);
+    assert_eq!(restyled.hit(&state, past), Hit::Cable(0));
+}
+
+/// A measured run opens at the default zoom, the edge of the Full step,
+/// around the scene's centre, or at the zoom and centre it asks for,
+/// instead of fitting the whole scene (module-faces.md, rule 5).
+#[test]
+fn an_opening_frames_at_the_default_zoom_or_the_one_asked() {
+    let scene = chain();
+    let none = BTreeSet::new();
+    let bounds = Rect::new(Point::ORIGIN, Size::new(800.0, 600.0));
+    let moment = Moment {
+        pointer: None,
+        bounds,
+        now: Instant::now(),
+    };
+    let world = scene.bounds().expect("a scene with modules");
+    let opened = |model: CanvasModel<'_>| {
+        let mut state = CanvasInput::default();
+        state.handle(&model, &Event::Redraw, moment);
+        state.camera
+    };
+    let camera = opened(CanvasModel::new(&scene, &none).opening(None, None));
+    assert_eq!(camera.zoom, loom_style::DARK.detail_zooms().full);
+    let centre = camera.to_world(Point::new(400.0, 300.0));
+    assert!((centre.x - world.center().x).abs() < 0.01 && (centre.y - world.center().y).abs() < 0.01);
+    let camera = opened(CanvasModel::new(&scene, &none).opening(Some(2.0), Some(Point::new(10.0, 20.0))));
+    assert_eq!(camera.zoom, 2.0);
+    let centre = camera.to_world(Point::new(400.0, 300.0));
+    assert!((centre.x - 10.0).abs() < 0.01 && (centre.y - 20.0).abs() < 0.01);
 }

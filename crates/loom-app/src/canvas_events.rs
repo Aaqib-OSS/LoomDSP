@@ -57,6 +57,7 @@ impl App {
     pub(crate) fn apply_canvas_event(&mut self, event: CanvasEvent) {
         match event {
             CanvasEvent::PointerDown => {}
+            CanvasEvent::ReadFace { module, widget } => self.read_face(module, widget),
             CanvasEvent::TypedFieldChanged => {}
             CanvasEvent::AssignDrag { from, start, at, zoom } => {
                 self.session
@@ -71,10 +72,23 @@ impl App {
                         port: from.index,
                     };
                     self.assign(source, ModuleId(module), index);
+                    self.note_param_edit(module, index);
                 }
             }
             CanvasEvent::AssignCancel => self.session.gestures.cancel_drag(),
+            CanvasEvent::HandleFocused(handle) => self.a11y.handle = handle,
+            // The status line says once that faces are simplified, and the
+            // note goes when the last steps back up, if it still shows
+            // (module-faces.md, rule 5).
+            CanvasEvent::FacesSimplified(true) => self.alerts.say(crate::faces::SIMPLIFIED_NOTE),
+            CanvasEvent::FacesSimplified(false) => {
+                if self.alerts.status() == crate::faces::SIMPLIFIED_NOTE {
+                    self.alerts.say("");
+                }
+            }
             CanvasEvent::FocusChanged(control) => {
+                // A handle picked in the new focus follows as its own event.
+                self.a11y.handle = None;
                 if control.is_some() {
                     self.session.outline.focus_port = None;
                 }
@@ -132,6 +146,7 @@ impl App {
             CanvasEvent::SelectByKey(id) => {
                 self.session.outline.focus_port = None;
                 self.session.selection = [id].into();
+                self.focus_by_key = true;
                 let has_controls = self
                     .session
                     .scene
@@ -342,6 +357,13 @@ impl App {
             }
             CanvasEvent::ClearClip { module, widget } => self.reset_clip((module, widget), false),
             CanvasEvent::ResetMeter { module, widget } => self.reset_clip((module, widget), true),
+            // Only a face whose archetype gives a double-click acts on it:
+            // Divide's resets its counts.
+            CanvasEvent::FaceDoubleClicked { module, widget } => {
+                if self.counts_face(module, widget).is_some() {
+                    self.reset_counts(module);
+                }
+            }
             CanvasEvent::VisibleDisplays(ids) => {
                 self.set_visible_displays(ids);
                 self.sync_probes();
@@ -351,7 +373,7 @@ impl App {
                 self.session.visible_controls = Some(ids.into_iter().collect());
                 // A control that comes on screen shows its live dot where it
                 // is now, not where it was when it left.
-                self.update_live_values();
+                self.update_live_values(self.clock.now());
             }
             CanvasEvent::TraceDetail(full) => {
                 self.session.full_traces = full;

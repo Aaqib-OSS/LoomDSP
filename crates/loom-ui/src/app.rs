@@ -195,10 +195,9 @@ pub trait App: 'static {
     }
 
     /// How hover text looks (ui-layer.md, section 5, rule 11), from the
-    /// app's style tokens. The default is plain and readable.
-    fn hint_style(&self) -> crate::HintStyle {
-        crate::HintStyle::default()
-    }
+    /// app's style tokens. There is no default: `loom-ui` is a general
+    /// toolkit and takes every look from its host (ADR-0054).
+    fn hint_style(&self) -> crate::HintStyle;
 
     /// The message for a move of the runtime's keyboard focus, if the app
     /// wants to know: to rebuild its accessibility tree, which reports the
@@ -408,6 +407,8 @@ pub struct Context<'a, M> {
     pub(crate) ids: Option<&'a std::cell::RefCell<IdTable>>,
     /// A focus effect waits for a layout to give its element the focus.
     pub(crate) focus_waits: bool,
+    /// The latest input that pressed something was a key, not the pointer.
+    pub(crate) by_key: bool,
 }
 
 impl<'a, M> Context<'a, M> {
@@ -425,7 +426,17 @@ impl<'a, M> Context<'a, M> {
             customs: None,
             ids: None,
             focus_waits: false,
+            by_key: false,
         }
+    }
+
+    /// True when the latest input that pressed something was a key, and
+    /// false after a pointer press: what moved the focus, for a ring that
+    /// shows only for focus reached by the keys, as CSS's
+    /// `:focus-visible` does. A screen reader's action is neither, so it
+    /// leaves this as it was. False outside a runtime.
+    pub fn focus_by_key(&self) -> bool {
+        self.by_key
     }
 
     /// True while a focus effect waits for the next layout to give its
@@ -557,4 +568,4 @@ impl<'a, M> Context<'a, M> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

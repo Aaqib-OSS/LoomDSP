@@ -55,6 +55,25 @@ impl Shape {
         shape
     }
 
+    /// The same box turned by `angle` radians, clockwise on screen, about
+    /// its own centre: the shape stage turns a box with no extra cost, so a
+    /// diamond is a square turned by a quarter of a half turn.
+    #[must_use]
+    pub fn turned(mut self, angle: f32) -> Self {
+        self.params[3] = angle;
+        self
+    }
+
+    /// The angle the box is turned by, in radians.
+    pub fn angle(&self) -> f32 {
+        self.params[3]
+    }
+
+    /// The corner radius.
+    pub fn radius(&self) -> f32 {
+        self.params[0]
+    }
+
     /// A filled rectangle rotated about the centre of the mark.
     fn segment(segment: Segment, origin: Point) -> Self {
         let delta = segment.to - segment.from;
@@ -189,6 +208,7 @@ impl PaintPlan {
                                                 rect.x -= target.origin.x;
                                                 rect.y -= target.origin.y;
                                                 Shape::new(rect, quad.radius, quad.fill, quad.border, quad.border_width)
+                                                    .turned(quad.angle)
                                             }
                                             PaintBox::Segment(segment) => Shape::segment(segment, target.origin),
                                             PaintBox::Shadow(shadow) => {
@@ -211,6 +231,27 @@ impl PaintPlan {
                                 match atlas.place(glyph, face, clip, origin, target.scale) {
                                     Ok(Some(quad)) => plan.glyphs.push(quad),
                                     Ok(None) => {}
+                                    Err(Full) if atlas.grow() => continue 'frame,
+                                    Err(Full) => {
+                                        atlas.skipped += 1;
+                                        plan.skipped += 1;
+                                    }
+                                }
+                            }
+                            Draw::Glyphs(start..plan.glyphs.len() as u32)
+                        }
+                        Batch::Icons(range) => {
+                            let start = plan.glyphs.len() as u32;
+                            for icon in &list.icons[range.start as usize..range.end as usize] {
+                                let Some(clip) = icon.clip.intersection(layer.clip) else {
+                                    continue;
+                                };
+                                let before = atlas.skipped;
+                                match atlas.place_icon(icon, clip, origin, target.scale) {
+                                    Ok(Some(quad)) => plan.glyphs.push(quad),
+                                    // An icon too large to hold is counted
+                                    // by the atlas; the frame counts it too.
+                                    Ok(None) => plan.skipped += atlas.skipped - before,
                                     Err(Full) if atlas.grow() => continue 'frame,
                                     Err(Full) => {
                                         atlas.skipped += 1;

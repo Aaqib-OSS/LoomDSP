@@ -392,6 +392,7 @@ impl<A: App> Panels<'_, A> {
 pub(crate) fn ring(bounds: Rect, radius: f32, style: crate::focus::RingStyle) -> Quad {
     let grow = style.offset + style.width;
     Quad {
+        angle: 0.0,
         rect: Rect::new(
             Point::new(bounds.x - grow, bounds.y - grow),
             Size::new(bounds.width + 2.0 * grow, bounds.height + 2.0 * grow),
@@ -484,6 +485,7 @@ impl Layout {
             if look.draws_box() {
                 let (border_width, border) = look.border.unwrap_or((0.0, Color::TRANSPARENT));
                 painter.quad(Quad {
+                    angle: 0.0,
                     rect: bounds,
                     fill: shown
                         .and_then(|shown| shown.background)
@@ -504,7 +506,25 @@ impl Layout {
                 paint_slider(bounds, slider, painter, style);
             }
             if let Some(glyph) = record.glyph {
-                paint_glyph(bounds, glyph, painter);
+                paint_glyph(bounds, glyph, painter, style);
+            }
+            if let Some(quads) = &record.drawing {
+                for quad in quads {
+                    let mut quad = *quad;
+                    quad.rect.x += bounds.x;
+                    quad.rect.y += bounds.y;
+                    painter.quad(quad);
+                }
+            }
+            if let Some(look) = record.icon {
+                painter.icon(&crate::paint::IconRun {
+                    icon: look.icon,
+                    grid: look.grid,
+                    rect: bounds,
+                    stroke: look.stroke,
+                    colour: look.colour,
+                    clip,
+                });
             }
             if let Some(text) = self.text(index) {
                 let content = moved(record.content, by);
@@ -605,12 +625,6 @@ impl Layout {
     }
 }
 
-/// The thickness of a radio mark's ring, in logical pixels.
-const MARK_RING: f32 = 1.5;
-
-/// The size of the dot in a chosen radio's mark, in logical pixels.
-const MARK_DOT: f32 = 6.0;
-
 /// Paints a scroll container's thumb, moved by `by`, when its content
 /// overflows: over its own clip's layer, which has ended, so the content
 /// never covers it. A record that is no container paints nothing.
@@ -619,6 +633,7 @@ fn paint_thumb(record: &Record, by: Vector, painter: &mut dyn TextPainter) {
         return;
     };
     painter.quad(Quad {
+        angle: 0.0,
         rect: moved(thumb, by),
         fill: scroll.style.thumb,
         border: Color::TRANSPARENT,
@@ -631,47 +646,41 @@ fn paint_thumb(record: &Record, by: Vector, painter: &mut dyn TextPainter) {
 /// radio is `selected`.
 fn paint_mark(bounds: Rect, selected: bool, painter: &mut dyn TextPainter, style: &PanelStyle) {
     painter.quad(Quad {
+        angle: 0.0,
         rect: bounds,
         fill: Color::TRANSPARENT,
         border: style.mark,
-        border_width: MARK_RING,
+        border_width: style.radio.ring,
         radius: bounds.width.min(bounds.height) / 2.0,
     });
     if selected {
+        let dot = style.radio.dot;
         let centre = Point::new(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(
-                Point::new(centre.x - MARK_DOT / 2.0, centre.y - MARK_DOT / 2.0),
-                Size::new(MARK_DOT, MARK_DOT),
+                Point::new(centre.x - dot / 2.0, centre.y - dot / 2.0),
+                Size::new(dot, dot),
             ),
             fill: style.mark,
             border: Color::TRANSPARENT,
             border_width: 0.0,
-            radius: MARK_DOT / 2.0,
+            radius: dot / 2.0,
         });
     }
 }
-
-/// The thickness of a check box's border, in logical pixels (section 5,
-/// rule 17).
-const CHECK_BORDER: f32 = 1.0;
-
-/// The radius of a check box's corners, in logical pixels.
-const CHECK_RADIUS: f32 = 2.0;
-
-/// The thickness of a check box's check mark, in logical pixels.
-const CHECK_STROKE: f32 = 2.0;
 
 /// Paints a check box's box in `bounds`: off, its edge; on, filled, with
 /// a check mark on the fill (`PanelStyle::check`).
 fn paint_check(bounds: Rect, on: bool, painter: &mut dyn TextPainter, style: &PanelStyle) {
     let look = style.check;
     painter.quad(Quad {
+        angle: 0.0,
         rect: bounds,
         fill: if on { look.fill } else { Color::TRANSPARENT },
         border: if on { look.fill } else { look.edge },
-        border_width: CHECK_BORDER,
-        radius: CHECK_RADIUS,
+        border_width: look.border,
+        radius: look.radius,
     });
     if on {
         // A tick: down from the left, then up to the right.
@@ -681,7 +690,7 @@ fn paint_check(bounds: Rect, on: bool, painter: &mut dyn TextPainter, style: &Pa
             painter.segment(Segment {
                 from,
                 to,
-                width: CHECK_STROKE,
+                width: look.stroke,
                 colour: look.mark,
             });
         }
@@ -690,7 +699,7 @@ fn paint_check(bounds: Rect, on: bool, painter: &mut dyn TextPainter, style: &Pa
 
 /// Paints a drawn mark in `bounds`: a select's V, or a chosen option's
 /// tick, in two strokes.
-fn paint_glyph(bounds: Rect, glyph: crate::select::Glyph, painter: &mut dyn TextPainter) {
+fn paint_glyph(bounds: Rect, glyph: crate::select::Glyph, painter: &mut dyn TextPainter, style: &PanelStyle) {
     use crate::select::Glyph;
     let at = |x: f32, y: f32| Point::new(bounds.x + x * bounds.width, bounds.y + y * bounds.height);
     let (points, colour) = match glyph {
@@ -701,7 +710,7 @@ fn paint_glyph(bounds: Rect, glyph: crate::select::Glyph, painter: &mut dyn Text
         painter.segment(Segment {
             from,
             to,
-            width: CHECK_STROKE * 0.75,
+            width: style.check.stroke * 0.75,
             colour,
         });
     }
@@ -711,13 +720,15 @@ fn paint_glyph(bounds: Rect, glyph: crate::select::Glyph, painter: &mut dyn Text
 /// it filled from the minimum or the middle to the thumb, and the round
 /// thumb at its position.
 fn paint_slider(bounds: Rect, slider: &crate::slider::Slider, painter: &mut dyn TextPainter, style: &PanelStyle) {
-    use crate::slider::{Fill, THUMB, TRACK, thumb_centre, travel};
+    use crate::slider::{Fill, thumb_centre, travel};
+    let look = slider.look();
+    let (thumb_size, track_size) = (look.thumb, look.track);
     let middle = bounds.y + bounds.height / 2.0;
-    let (left, length) = travel(bounds);
+    let (left, length) = travel(bounds, thumb_size);
     let track = |from: f32, to: f32| {
         Rect::new(
-            Point::new(from.min(to), middle - TRACK / 2.0),
-            Size::new((to - from).abs(), TRACK),
+            Point::new(from.min(to), middle - track_size / 2.0),
+            Size::new((to - from).abs(), track_size),
         )
     };
     // The track runs across the whole element, so it starts at the left
@@ -726,44 +737,36 @@ fn paint_slider(bounds: Rect, slider: &crate::slider::Slider, painter: &mut dyn 
     painter.quad(Quad::filled(
         track(bounds.x, bounds.x + bounds.width),
         style.track,
-        TRACK / 2.0,
+        track_size / 2.0,
     ));
-    let thumb = thumb_centre(bounds, slider.position());
+    let thumb = thumb_centre(bounds, thumb_size, slider.position());
     let start = match slider.fill() {
         Fill::FromMin => bounds.x,
         Fill::FromMiddle => left + length / 2.0,
     };
-    painter.quad(Quad::filled(track(start, thumb.x), style.primary, TRACK / 2.0));
+    painter.quad(Quad::filled(track(start, thumb.x), style.primary, track_size / 2.0));
     painter.quad(Quad::filled(
         Rect::new(
-            Point::new(thumb.x - THUMB / 2.0, thumb.y - THUMB / 2.0),
-            Size::new(THUMB, THUMB),
+            Point::new(thumb.x - thumb_size / 2.0, thumb.y - thumb_size / 2.0),
+            Size::new(thumb_size, thumb_size),
         ),
         style.primary,
-        THUMB / 2.0,
+        thumb_size / 2.0,
     ));
     // The ghost mark, over the thumb: a hollow ring in the text colour.
     if let Some(ghost) = slider.ghost_position() {
-        let at = thumb_centre(bounds, ghost);
+        let at = thumb_centre(bounds, thumb_size, ghost);
+        let size = look.ghost;
         painter.quad(Quad {
-            rect: Rect::new(
-                Point::new(at.x - GHOST / 2.0, at.y - GHOST / 2.0),
-                Size::new(GHOST, GHOST),
-            ),
+            angle: 0.0,
+            rect: Rect::new(Point::new(at.x - size / 2.0, at.y - size / 2.0), Size::new(size, size)),
             fill: Color::TRANSPARENT,
             border: style.text,
-            border_width: GHOST_BORDER,
-            radius: GHOST / 2.0,
+            border_width: look.ghost_border,
+            radius: size / 2.0,
         });
     }
 }
-
-/// The size of a slider's ghost mark, in logical pixels (section 5, rule
-/// 16).
-const GHOST: f32 = 10.0;
-
-/// The width of a ghost mark's ring, in logical pixels.
-const GHOST_BORDER: f32 = 1.5;
 
 /// `value` in logical pixels, moved to the nearest whole physical pixel
 /// at `scale`.
@@ -772,8 +775,10 @@ fn snap(value: f32, scale: f32) -> f32 {
 }
 
 /// Paints a text field: its selection, its text, and its caret when
-/// `focused`, from its editor's layout, in a layer cut to `shows`, with its
-/// text's start at the corner of `content`, slid left by its scroll.
+/// `focused`, from its editor's layout or, for a single-line field, the
+/// painter's own measure where it has one ([`Painter::field_geometry`]), in
+/// a layer cut to `shows`, with its text's start at the corner of
+/// `content`, slid left by its scroll.
 #[allow(clippy::too_many_arguments)]
 fn paint_field(
     state: &FieldState,
@@ -785,10 +790,18 @@ fn paint_field(
     style: &PanelStyle,
     scale: f32,
 ) {
-    let start = Point::new(content.x - state.scroll(), content.y);
+    let many = state.lines() == crate::field::Lines::Many;
+    // A painter with a measure of its own places a single-line field's
+    // parts by it; the window's painter keeps the editor's.
+    let geometry = (!many)
+        .then(|| painter.field_geometry(&state.painted(text.style)))
+        .flatten()
+        .unwrap_or_else(|| state.geometry());
+    let start = Point::new(content.x - geometry.scroll, content.y);
     painter.begin_layer(shows);
-    for rect in state.selection() {
+    for rect in &geometry.selection {
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(Point::new(start.x + rect.x, start.y + rect.y), rect.size()),
             fill: style.selection,
             border: Color::TRANSPARENT,
@@ -817,14 +830,13 @@ fn paint_field(
     // A multi-line field's text wraps at the width its editor wraps at, so
     // the letters sit on the lines its caret and selection do (section 8,
     // rule 7); a single-line field's runs on, to scroll inside its box.
-    let many = state.lines() == crate::field::Lines::Many;
     painter.text(&TextRun {
         text: state.text(),
         anchor: start,
         bounds: if many {
             Size::new(state.shown_width(), content.height)
         } else {
-            Size::new(state.text_width().max(content.width), content.height)
+            Size::new(geometry.text_width.max(content.width), content.height)
         },
         align: Align::Left,
         vertical: Vertical::Top,
@@ -838,8 +850,9 @@ fn paint_field(
     // Text the input method is composing is underlined, as the platforms
     // show it (section 8, rule 4): one line of a physical pixel at the
     // foot of each box it covers, in the text colour.
-    for rect in state.preedit_boxes() {
+    for rect in &geometry.preedit {
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(
                 Point::new(start.x + rect.x, snap(start.y + rect.y + rect.height - width, scale)),
                 Size::new(rect.width, width),
@@ -850,8 +863,9 @@ fn paint_field(
             radius: 0.0,
         });
     }
-    if focused && let Some(caret) = state.caret() {
+    if focused && let Some(caret) = geometry.caret {
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(
                 Point::new(snap(start.x + caret.x, scale), snap(start.y + caret.y, scale)),
                 Size::new(width, snap(caret.height, scale)),

@@ -24,11 +24,11 @@ use crate::gpu::{Cable, Overlay};
 use crate::hover::{HoverTarget, HoverTimer};
 use crate::reaction::Reaction;
 use crate::scene::{
-    GRID, HEADER, Hit, HoverText, PORT_HIT_RADIUS, PORT_RADIUS, PortRef, Scene, TILE_WIDTH, WidgetView, WidgetViewKind,
+    GRID, HEADER, Hit, HoverText, PORT_HIT_RADIUS, PortRef, Scene, TILE_WIDTH, WidgetView, WidgetViewKind,
 };
-use crate::theme::Palette;
 use crate::tile_text::{self, LABEL_SIZE, TITLE_SIZE, TextKind};
 use crate::trace::ScopeTraces;
+use loom_style::{DARK, Style};
 use loom_ui::paint::Shape;
 use loom_ui_core::{
     Color, Cursor, Event, Key, KeyEvent, Modifiers, Point, PointerButton, PointerEvent, Rect, ScrollDelta, Size, Vector,
@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 mod event;
+mod face_input;
 mod focus;
 mod frame;
 mod handle;
@@ -48,7 +49,7 @@ mod paint;
 mod panel_input;
 mod select_popup;
 mod typed_field;
-pub use map::{MapGraph, MapLine, MapView};
+pub use map::{MapGraph, MapLine, MapLineKind, MapView};
 
 pub use event::{BrowserPlacement, CanvasEvent, ControlPart};
 pub use frame::FrameCache;
@@ -64,22 +65,23 @@ const DOUBLE_CLICK_SLOP: f32 = 4.0;
 /// How far a right press may move, in screen pixels, and still count as a
 /// click that opens the probe menu rather than a pan.
 const CLICK_SLOP: f32 = 4.0;
-/// Height of a row in the choice popup, in screen pixels.
-pub(crate) const SELECT_ROW_PX: f32 = 23.0;
-/// Minimum popup width in screen pixels, so names stay legible at middle zoom.
-const SELECT_WIDTH_PX: f32 = 124.0;
-/// Titles are drawn when they would be at least this tall on screen.
-pub(crate) const TITLE_MIN_PX: f32 = 6.5;
-/// Port labels are drawn when they would be at least this tall on screen.
-pub(crate) const LABEL_MIN_PX: f32 = 7.5;
-/// The smallest zoom where port labels and captions are drawn. Opening a
-/// patch and framing it (F, Home) never zoom out past it (#455).
-pub const READABLE_ZOOM: f32 = LABEL_MIN_PX / LABEL_SIZE;
-
-/// Opacity of cables that are not in focus. It never changes with hover or
-/// selection, so moving the pointer only changes the cables it points at,
-/// never the whole patch.
-pub(crate) const CABLE_OPACITY: f32 = 0.4;
+/// Height of a row in the choice popup, in screen pixels: a pointer target.
+pub(crate) const SELECT_ROW_PX: f32 = DARK.canvas.select.row;
+/// Minimum popup width in screen pixels, so names stay legible zoomed out.
+const SELECT_WIDTH_PX: f32 = DARK.canvas.select.width;
+/// The smallest zoom where port labels and captions are drawn: the Reduced
+/// step's edge. Opening a patch never zooms out past it (#455).
+pub const READABLE_ZOOM: f32 = DARK.detail_zooms().reduced;
+/// The zoom a patch opens at: the Full step's edge (visual-system.md,
+/// Default zoom). Opening a patch and framing it never zoom in past it.
+pub const DEFAULT_ZOOM: f32 = DARK.default_zoom();
+/// How far one wheel step zooms, and one press of a zoom key: a gesture
+/// (visual-system.md, Zoom from the keyboard).
+pub const ZOOM_STEP: f32 = 1.15;
+/// The least a port's hit radius is on screen, in pixels, at any zoom:
+/// how far a press reaches, not a look (visual-system.md, How a jack is
+/// drawn).
+const PORT_MIN_PX: f32 = 7.0;
 
 /// What MIDI learn mode shows on the canvas. While the canvas has one, a
 /// click on a control arms it instead of changing it.
@@ -107,15 +109,34 @@ type TypedCheck<'a> = Box<dyn Fn(u32, usize, &str) -> Result<(), String> + 'a>;
 pub struct CanvasModel<'a> {
     pub(crate) scene: &'a Scene,
     selection: &'a BTreeSet<u32>,
+    /// The cables drawn selected, by index in the scene. See
+    /// [`CanvasModel::selected_cables`].
+    selected_cables: &'a [usize],
+    /// The tile the keyboard focus is on. See [`CanvasModel::focused_tile`].
+    focused_tile: Option<u32>,
+    /// The port the keyboard follows. See [`CanvasModel::focused_port`].
+    focused_port: Option<PortRef>,
     pub(crate) values: Option<&'a PanelValues>,
     pub(crate) traces: Option<&'a ScopeTraces>,
+    /// The newest pictures of the moving faces, as the app hands them
+    /// over: a store apart from `traces`, whose changes move no key, so a
+    /// picture the frame budget holds back costs no rebuild (`budget.rs`).
+    pub(crate) newest: Option<&'a ScopeTraces>,
     /// Outputs that currently carry a signal; their cable inputs follow.
     activity: Vec<(u32, usize)>,
-    pub(crate) palette: Palette,
+    /// The style definition the canvas reads every colour from (ADR-0054).
+    pub(crate) style: &'a Style,
+    /// The style's fingerprint, taken when it is set: the caches' build
+    /// keys hold it, so a new style rebuilds and uploads what it colours.
+    pub(crate) style_key: u64,
     frame_key: u64,
     browser_key: u64,
     /// A request to move keyboard focus: a key that changes with each
     /// request, and the control to focus.
+    /// The handle a focus request picks inside a face, if it names one: a
+    /// screen reader's Focus on a handle's slider (module-faces.md, A face
+    /// as a focus stop).
+    focus_handle: Option<usize>,
     focus_request: (u64, Option<(u32, usize)>),
     /// The level shown, and its camera when the app has one. See
     /// [`CanvasModel::level`].
@@ -138,9 +159,16 @@ pub struct CanvasModel<'a> {
     pub(crate) map: Option<MapView<'a>>,
     centre_request: (u64, Option<Point>),
     pub(crate) still: Option<Still>,
+    /// The zoom and centre a framing uses in place of fitting the whole
+    /// scene: the zoom, or else the default zoom, and the centre, or else
+    /// the scene's. For a measured run (`loom-app --measure`).
+    opening: Option<(Option<f32>, Option<Point>)>,
     window_drag_line: bool,
     /// Physical pixels per window logical pixel.
     pub(crate) display_scale: f32,
+    /// True while motion is reduced: the player's choice resolved with the
+    /// system's setting, by the app (module-faces.md, Reduced motion).
+    pub(crate) reduced_motion: bool,
 }
 
 /// Everything a [`CanvasModel`] gives the canvas to show, as one value a
@@ -154,10 +182,19 @@ pub struct CanvasModel<'a> {
 pub struct DrawKey {
     scene: (u64, u64),
     selection: Vec<u32>,
+    selected_cables: Vec<usize>,
+    focused_tile: Option<u32>,
+    focused_port: Option<PortRef>,
     values: Option<u64>,
     traces: Option<u64>,
+    /// The faces' live words and marks, read only while motion is reduced,
+    /// when each comes as the app steps it. Otherwise the frame budget's
+    /// tick asks for the frame that draws them, so they draw on the shared
+    /// tick and never outside it (module-faces.md, rule 5). It builds no
+    /// control.
+    marks: Option<u64>,
     activity: Vec<(u32, usize)>,
-    palette: Palette,
+    style: Style,
     frame_key: u64,
     browser_key: u64,
     focus_request: (u64, Option<(u32, usize)>),
@@ -174,6 +211,7 @@ pub struct DrawKey {
     still: Option<Still>,
     window_drag_line: bool,
     display_scale: f32,
+    reduced_motion: bool,
 }
 
 /// How a still image of the canvas starts: its camera, the control with
@@ -323,6 +361,7 @@ impl PointerDrag {
             Interaction::Resizing { module, .. } => Self::Resize(*module),
             Interaction::Turning { module, widget, .. }
             | Interaction::Pad { module, widget, .. }
+            | Interaction::Handle { module, widget, .. }
             | Interaction::Range { module, widget, .. } => Self::Knob(*module, *widget),
             Interaction::Holding { module, widget } => Self::Button(*module, *widget),
             Interaction::Wiring { from, pulled } => Self::Wire {
@@ -352,6 +391,13 @@ impl CanvasView {
     }
 }
 
+/// The dark theme's fingerprint, taken once: a model that sets no style
+/// reads it every frame.
+fn dark_key() -> u64 {
+    static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| loom_style::DARK.fingerprint())
+}
+
 impl<'a> CanvasModel<'a> {
     /// What to show for a scene and the current selection, with every other
     /// setting at its default.
@@ -359,13 +405,19 @@ impl<'a> CanvasModel<'a> {
         Self {
             scene,
             selection,
+            selected_cables: &[],
+            focused_tile: None,
+            focused_port: None,
             values: None,
             traces: None,
+            newest: None,
             activity: Vec::new(),
-            palette: Palette::default(),
+            style: &loom_style::DARK,
+            style_key: dark_key(),
             frame_key: 0,
             browser_key: 0,
             focus_request: (0, None),
+            focus_handle: None,
             level_key: 0,
             level_camera: None,
             animate: false,
@@ -379,8 +431,10 @@ impl<'a> CanvasModel<'a> {
             map: None,
             centre_request: (0, None),
             still: None,
+            opening: None,
             window_drag_line: false,
             display_scale: 1.0,
+            reduced_motion: false,
         }
     }
 
@@ -393,13 +447,21 @@ impl<'a> CanvasModel<'a> {
         let Self {
             scene,
             selection,
+            selected_cables,
+            focused_tile,
+            focused_port,
             values,
             traces,
+            // A new picture there is drawn only from the frame budget's
+            // tick, which asks for its own frame.
+            newest: _,
             activity,
-            palette,
+            style,
+            style_key: _,
             frame_key,
             browser_key,
             focus_request,
+            focus_handle: _,
             level_key,
             level_camera,
             animate,
@@ -413,16 +475,22 @@ impl<'a> CanvasModel<'a> {
             map,
             centre_request,
             still,
+            opening: _,
             window_drag_line,
             display_scale,
+            reduced_motion,
         } = self;
         DrawKey {
             scene: (scene.generation(), scene.overlay_generation()),
             selection: selection.iter().copied().collect(),
+            selected_cables: selected_cables.to_vec(),
+            focused_tile: *focused_tile,
+            focused_port: *focused_port,
             values: values.map(PanelValues::generation),
             traces: traces.map(ScopeTraces::generation),
+            marks: values.filter(|_| *reduced_motion).map(PanelValues::marks_generation),
             activity: activity.clone(),
-            palette: *palette,
+            style: (*style).clone(),
             frame_key: *frame_key,
             browser_key: *browser_key,
             focus_request: *focus_request,
@@ -439,13 +507,95 @@ impl<'a> CanvasModel<'a> {
             still: *still,
             window_drag_line: *window_drag_line,
             display_scale: *display_scale,
+            reduced_motion: *reduced_motion,
         }
     }
 
-    /// What the pointer hits, with cables at their actual rendered width.
+    /// What the pointer hits, with cables at their actual rendered width. A
+    /// face's handle, within its target, wins over the tile under it
+    /// (module-faces.md, A face as a focus stop), where the face is drawn.
     fn hit(&self, state: &CanvasInput, world: Point) -> Hit {
-        self.scene
-            .hit_at_scale(world, state.hit_radius(), state.camera.zoom * self.display_scale)
+        let hit = self.scene.hit_at_scale(
+            world,
+            state.hit_radius(),
+            state.camera.zoom * self.display_scale,
+            self.steps(state),
+            &self.style.canvas.cable,
+        );
+        if let Hit::Module(module) = hit
+            // A handle is drawn, and so hit, only at Full.
+            && self.steps(state).of(module) == Detail::Full
+            && let Some((widget, handle)) = self.handle_at(module, world)
+        {
+            return Hit::Handle { module, widget, handle };
+        }
+        hit
+    }
+
+    /// The moving faces: each face that draws from a probe, on a tile at
+    /// the Full or Reduced step, with its newest picture. The frame budget
+    /// shares out the Full step's (`held`). Farther out a face redraws only
+    /// on change, so it takes its pictures as they come, at most once a
+    /// tick (ui-layer.md, section 3, rule 9). At the header-and-jacks step
+    /// it draws no picture.
+    pub(crate) fn moving_faces(&self, state: &CanvasInput) -> Vec<crate::budget::MovingFace<'_>> {
+        let steps = self.steps(state);
+        let focus = state.focus.control();
+        let mut faces = Vec::new();
+        for module in self.scene.modules() {
+            let held = match steps.of(module.id) {
+                Detail::Full => true,
+                Detail::Reduced => false,
+                Detail::HeaderAndJacks => continue,
+            };
+            for (widget, view) in module.panel.widgets.iter().enumerate() {
+                let Some(face) = view.face().filter(|_| !view.hidden) else {
+                    continue;
+                };
+                // A measured face's newest trace; a number line's or a
+                // ring's live marks (module-faces.md, Drawing).
+                let value = self
+                    .values
+                    .and_then(|v| v.get(module.id, widget))
+                    .and_then(|v| v.face.as_ref());
+                let newest = if face.measured {
+                    self.newest
+                        .and_then(|newest| newest.get(module.id, widget))
+                        .map(crate::budget::Newest::Trace)
+                } else if value.is_some_and(|v| v.number_line.is_some()) {
+                    self.values
+                        .and_then(|v| v.line_live(module.id, widget))
+                        .map(crate::budget::Newest::Line)
+                } else if value.is_some_and(|v| v.phase_ring.is_some()) {
+                    self.values
+                        .and_then(|v| v.ring_live(module.id, widget))
+                        .map(crate::budget::Newest::Ring)
+                } else {
+                    continue;
+                };
+                faces.push(crate::budget::MovingFace {
+                    face: (module.id, widget),
+                    newest,
+                    key: self
+                        .values
+                        .and_then(|values| values.get(module.id, widget))
+                        .and_then(|value| value.face.as_ref())
+                        .map(|value| value.key),
+                    focused: focus == Some((module.id, widget)),
+                    selected: self.selection.contains(&module.id),
+                    area: module
+                        .widget_bounds(widget)
+                        .map_or(0.0, |rect| rect.width * rect.height),
+                    held,
+                });
+            }
+        }
+        faces
+    }
+
+    /// The step each tile draws at now: the zoom's, but the focused tile's.
+    pub(crate) fn steps(&self, state: &CanvasInput) -> Steps {
+        Steps::new(state.camera.zoom, state.full_tile(self))
     }
 
     /// Starts the canvas with this camera and focus instead of framing the
@@ -455,6 +605,15 @@ impl<'a> CanvasModel<'a> {
     /// usual.
     pub fn still(mut self, still: Still) -> Self {
         self.still = Some(still);
+        self
+    }
+
+    /// Frames the patch at `zoom`, or else the default zoom, the edge of
+    /// the Full step, around `centre`, or else the scene's centre, instead
+    /// of fitting the whole scene. A measured run opens so, to measure what
+    /// a player sees at the default zoom (module-faces.md, rule 5).
+    pub fn opening(mut self, zoom: Option<f32>, centre: Option<Point>) -> Self {
+        self.opening = Some((zoom, centre));
         self
     }
 
@@ -522,6 +681,15 @@ impl<'a> CanvasModel<'a> {
         self
     }
 
+    /// Sets the moving faces' newest pictures, a store apart from the
+    /// traces: the canvas takes from it only on the frame budget's tick, so
+    /// a new picture there asks for no frame and rebuilds nothing until then
+    /// (module-faces.md, rule 5).
+    pub fn newest(mut self, newest: &'a ScopeTraces) -> Self {
+        self.newest = Some(newest);
+        self
+    }
+
     /// Sets the scope traces (`docs/design/panels.md`, Drawing the scope
     /// trace). They have their own GPU buffer: a new trace uploads only it.
     pub fn traces(mut self, traces: &'a ScopeTraces) -> Self {
@@ -535,9 +703,63 @@ impl<'a> CanvasModel<'a> {
         self
     }
 
-    /// Sets the colours.
-    pub fn palette(mut self, palette: Palette) -> Self {
-        self.palette = palette;
+    /// The cables drawn selected, by their index in the scene: each with a
+    /// white edge along its length (visual-system.md, Selection and focus).
+    /// No gesture selects a cable in M2.5, so the app names none.
+    pub fn selected_cables(mut self, cables: &'a [usize]) -> Self {
+        self.selected_cables = cables;
+        self
+    }
+
+    /// The tile the keyboard focus is on, which draws the focus ring
+    /// outside its white edge. The app sets it when a key or a screen
+    /// reader reached the one selected tile, and clears it on a pointer
+    /// press, so a tile selected by the pointer shows its edge and no ring
+    /// (visual-system.md, Selection and focus, When each shows).
+    pub fn focused_tile(mut self, tile: Option<u32>) -> Self {
+        self.focused_tile = tile;
+        self
+    }
+
+    /// The tile this model draws the focus ring round, as the host set it
+    /// with [`CanvasModel::focused_tile`].
+    pub fn tile_with_ring(&self) -> Option<u32> {
+        self.focused_tile
+    }
+
+    /// The port the keyboard follows, whose row draws the focus ring. The
+    /// app sets it on the same terms as [`CanvasModel::focused_tile`]: the
+    /// last move was by key, and the canvas holds the focus
+    /// (visual-system.md, Jacks).
+    pub fn focused_port(mut self, port: Option<PortRef>) -> Self {
+        self.focused_port = port;
+        self
+    }
+
+    /// The port whose row draws the focus ring, as the host set it with
+    /// [`CanvasModel::focused_port`].
+    pub fn port_with_ring(&self) -> Option<PortRef> {
+        self.focused_port
+    }
+
+    /// The style this model draws with: a host that draws beside the canvas,
+    /// such as a cable dragged over the window's panels, takes its colours
+    /// from it too.
+    pub fn drawn_style(&self) -> &'a Style {
+        self.style
+    }
+
+    /// The style with the fingerprint taken when it was set, for the
+    /// cached builds' keys.
+    pub(crate) fn styled(&self) -> crate::gpu::Styled<'a> {
+        crate::gpu::Styled::with_key(self.style, self.style_key)
+    }
+
+    /// Sets the style definition the canvas reads its colours from. The
+    /// default is [`loom_style::DARK`].
+    pub fn style(mut self, style: &'a Style) -> Self {
+        self.style = style;
+        self.style_key = style.fingerprint();
         self
     }
 
@@ -585,6 +807,12 @@ impl<'a> CanvasModel<'a> {
         self
     }
 
+    /// The handle the focus request picks, when its control is a face.
+    pub fn focus_handle(mut self, handle: Option<usize>) -> Self {
+        self.focus_handle = handle;
+        self
+    }
+
     /// Moves the camera continuously in a slow loop. For measuring frame
     /// rate while panning and zooming (ADR-0010 performance gates).
     pub fn animate(mut self, animate: bool) -> Self {
@@ -597,6 +825,18 @@ impl<'a> CanvasModel<'a> {
     pub fn display_scale(mut self, scale: f32) -> Self {
         self.display_scale = scale;
         self
+    }
+
+    /// Whether motion is reduced (module-faces.md, Reduced motion): the
+    /// app resolves the player's choice with the system's setting.
+    pub fn reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced_motion = reduced;
+        self
+    }
+
+    /// True while motion is reduced.
+    pub fn is_motion_reduced(&self) -> bool {
+        self.reduced_motion
     }
 
     /// A screen reader's draft edit, applied when its key changes.
@@ -691,6 +931,7 @@ impl<'a> CanvasModel<'a> {
                 | Interaction::Resizing { .. }
                 | Interaction::Turning { .. }
                 | Interaction::Pad { .. }
+                | Interaction::Handle { .. }
                 | Interaction::Range { .. }
                 | Interaction::Wiring { .. }
                 | Interaction::Depth { .. }
@@ -786,7 +1027,8 @@ impl Default for CanvasFocusPolicy {
 pub(crate) struct LinesCache(pub(crate) RefCell<Option<(LinesKey, Overlay)>>);
 
 /// What the modulation lines depend on: the scene (assignments and module
-/// positions), the pin, what the pointer is on, and the selection.
+/// positions), the pin, what the pointer is on, the selection, and the
+/// style.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LinesKey {
     scene: u64,
@@ -795,6 +1037,8 @@ pub(crate) struct LinesKey {
     hover: Option<Hit>,
     selection: Vec<u32>,
     matrix_line: Option<crate::scene::ModulationView>,
+    /// The fingerprint of the style the lines were coloured with.
+    style: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -826,6 +1070,19 @@ enum Interaction {
         original: Size,
         current: Size,
         minimum: Size,
+    },
+    /// A face's handle is dragged: each axis, `along` then `across`, moves
+    /// its knob twin's position through the knob's throw
+    /// (module-faces.md, How a handle moves).
+    Handle {
+        module: u32,
+        /// The face's widget index.
+        widget: usize,
+        /// Where the pointer was on screen at the last move.
+        last: Point,
+        /// Each axis's twin, the piece of it the axis moves, and its
+        /// position now.
+        axes: [Option<(usize, ControlPart, f32)>; 2],
     },
     Turning {
         module: u32,
@@ -908,7 +1165,7 @@ impl Interaction {
             Self::Resizing { .. } => Cursor::ResizeDiagonal,
             Self::Turning { drag, .. } | Self::Depth { drag, .. } | Self::Range { drag, .. } => drag_cursor(drag),
             Self::Holding { .. } => Cursor::Pointer,
-            Self::Pad { .. } | Self::Wiring { .. } | Self::Selecting { .. } => Cursor::Crosshair,
+            Self::Pad { .. } | Self::Handle { .. } | Self::Wiring { .. } | Self::Selecting { .. } => Cursor::Crosshair,
             Self::Idle => return None,
         })
     }
@@ -979,6 +1236,10 @@ pub struct CanvasInput {
     hover_text: HoverTimer,
     /// The last press on a control, for double-click.
     last_click: Option<(Instant, u32, usize, ControlPart)>,
+    /// The last press on a face's handle, for double-click: when, the
+    /// module, the face, and the handle, so two presses on two handles of
+    /// one face are no double-click.
+    last_handle_click: Option<(Instant, u32, usize, usize)>,
     /// The last press on empty canvas, in screen coordinates, for
     /// double-click.
     last_empty_click: Option<(Instant, Point)>,
@@ -1012,6 +1273,10 @@ pub struct CanvasInput {
     /// What had the keys when the canvas last looked: the focused control,
     /// or else the one selected tile, so a change is noticed once.
     revealed: Option<(u32, Option<usize>)>,
+    /// The moving faces' pictures under the frame budget (`budget.rs`).
+    pub(crate) faces: crate::budget::MovingFaces,
+    /// The time of the last event, for a tick due at once.
+    last_now: Option<Instant>,
 }
 
 /// The moment an event arrives in: where the pointer is, where the canvas
@@ -1101,6 +1366,7 @@ impl CanvasInput {
             self.fitted = None;
         }
         let before = self.focus.control();
+        let handle_before = self.focus.face_handle().map(|face| face.handle);
         let typed = model.report_typed.then(|| self.focus.typed().cloned()).flatten();
         model.on_event(self, event, moment.pointer, moment.bounds, moment.now, &mut out);
         match event {
@@ -1109,10 +1375,18 @@ impl CanvasInput {
             _ => {}
         }
         self.reveal_focus(model, moment.bounds, &mut out);
+        self.last_now = Some(moment.now);
+        self.tick_faces(model, moment.now, &mut out);
         // Whatever moved the focus, the app hears of it once, here.
         let after = self.focus.control();
+        let handle_after = self.focus.face_handle().map(|face| face.handle);
         if after != before {
             out.emit(CanvasEvent::FocusChanged(after));
+            if handle_after.is_some() {
+                out.emit(CanvasEvent::HandleFocused(handle_after));
+            }
+        } else if handle_after != handle_before {
+            out.emit(CanvasEvent::HandleFocused(handle_after));
         } else if model.report_typed && typed.as_ref() != self.focus.typed() {
             out.emit(CanvasEvent::TypedFieldChanged);
         }
@@ -1192,7 +1466,50 @@ impl CanvasInput {
             EditGroupView::Open { due } => Some(due),
             _ => None,
         };
-        [edit_group, self.hover_text.due()].into_iter().flatten().min()
+        let faces = (!model.reduced_motion && self.faces.waiting(&model.moving_faces(self)))
+            .then(|| self.faces.budget.next_tick().or(self.last_now))
+            .flatten();
+        [edit_group, self.hover_text.due(), faces].into_iter().flatten().min()
+    }
+
+    /// Notes the canvas's last frame: how long the shell measured it took
+    /// to build and upload, and the units it built, which the host counts
+    /// with [`FrameCache::built`]. The frame budget learns from it what a
+    /// unit costs (module-faces.md, rule 5).
+    pub fn frame_measured(&mut self, took: std::time::Duration, units: u32) {
+        self.faces.budget.measured(took, units);
+    }
+
+    /// What one unit of drawing costs, as the frame budget last learned it
+    /// from the shell's frame times; `None` before the first.
+    pub fn unit_cost(&self) -> Option<std::time::Duration> {
+        self.faces.budget.unit()
+    }
+
+    /// True for a moving face the frame budget stepped down.
+    pub fn is_simplified(&self, module: u32, widget: usize) -> bool {
+        self.faces.is_simplified((module, widget))
+    }
+
+    /// One tick of the moving faces' budget at `now`, when one is due: the
+    /// pictures it lets draw ask for a frame, and the first face stepped
+    /// down, or the last stepped back up, is reported. With reduced motion
+    /// each face shows its snapshot as it comes, so nothing is held.
+    fn tick_faces(&mut self, model: &CanvasModel<'_>, now: Instant, out: &mut Reaction) {
+        if model.reduced_motion {
+            if let Some(simplified) = self.faces.clear() {
+                out.emit(CanvasEvent::FacesSimplified(simplified));
+            }
+            return;
+        }
+        let faces = model.moving_faces(self);
+        let (redraw, simplified) = self.faces.tick(now, &faces);
+        if redraw {
+            out.redraw();
+        }
+        if let Some(simplified) = simplified {
+            out.emit(CanvasEvent::FacesSimplified(simplified));
+        }
     }
 
     /// The pointer shape to show: the one of the gesture in progress, or
@@ -1259,11 +1576,23 @@ impl CanvasInput {
         }
     }
 
+    /// The tile drawn at Full at every zoom: the one the keyboard focus is
+    /// on, the one whose port the keys follow, or the one whose control has
+    /// the focus (visual-system.md, Level of detail, F4).
+    pub(crate) fn full_tile(&self, model: &CanvasModel<'_>) -> Option<u32> {
+        model
+            .focused_tile
+            .or(model.focused_port.map(|port| port.module))
+            .or(self.focus.control().map(|(module, _)| module))
+    }
+
     fn hit_radius(&self) -> f32 {
         // At least 7 screen pixels, so ports stay easy to grab when zoomed
         // out. At most a quarter of a tile's width, so the middle of a tile
         // always grabs the tile, not a port.
-        PORT_HIT_RADIUS.max(7.0 / self.camera.zoom).min(TILE_WIDTH * 0.25)
+        PORT_HIT_RADIUS
+            .max(PORT_MIN_PX / self.camera.zoom)
+            .min(TILE_WIDTH * 0.25)
     }
 }
 
@@ -1288,52 +1617,120 @@ fn relative(pointer: Option<Point>, bounds: Rect) -> Option<Point> {
     pointer.map(|p| Point::new(p.x - bounds.x, p.y - bounds.y))
 }
 
-/// How much a zoom level shows (panels.md, Level of detail).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Detail {
-    /// Port labels and panel text.
-    Close,
-    /// Titles and control shapes, no other text.
-    Middle,
-    /// Plain tiles: no text, no controls.
-    Far,
+/// What a tile draws at a zoom: the steps of visual-system.md, Level of
+/// detail. Each step's edge is a zoom from `Style::detail_zooms`, compared
+/// with no rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Detail {
+    /// Everything: the face in full, the controls, labels, values, and jacks
+    /// with their activity rings. At the default zoom and closer.
+    Full,
+    /// The controls, labels, values, and jacks; a face shows its main mark
+    /// and a trace display its simple form.
+    Reduced,
+    /// The header (its icon and name) and the jacks, with their shape and
+    /// fill: no rows, controls, labels, or activity rings.
+    HeaderAndJacks,
 }
 
-pub(crate) fn detail(zoom: f32) -> Detail {
-    let quantise = |size: f32| (size * 2.0).round() / 2.0;
-    if quantise(LABEL_SIZE * zoom) >= LABEL_MIN_PX {
-        Detail::Close
-    } else if quantise(TITLE_SIZE * zoom) >= TITLE_MIN_PX {
-        Detail::Middle
+/// The step a tile at `zoom` draws, unless it is the focused tile, which
+/// draws at Full at every zoom (`CanvasInput::full_tile`).
+pub fn detail(zoom: f32) -> Detail {
+    let zooms = DARK.detail_zooms();
+    if zoom >= zooms.full {
+        Detail::Full
+    } else if zoom >= zooms.reduced {
+        Detail::Reduced
     } else {
-        Detail::Far
+        Detail::HeaderAndJacks
     }
 }
 
-/// Modules with a light or meter on screen, at a zoom where they are drawn.
-fn visible_lights(scene: &Scene, camera: &Camera, size: Size) -> Vec<u32> {
-    if detail(camera.zoom) == Detail::Far {
-        return Vec::new();
+/// The step `module` draws: Full for the focused tile `full`, else the
+/// zoom's.
+pub(crate) fn tile_detail(zoom: f32, module: u32, full: Option<u32>) -> Detail {
+    Steps::new(zoom, full).of(module)
+}
+
+/// The step each tile draws in one frame: the zoom's, but the focused
+/// tile's, which is Full at every zoom (visual-system.md, Level of
+/// detail). A cache whose content depends on the step keys on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Steps {
+    /// The zoom's step.
+    pub zoom: Detail,
+    /// The tile drawn at Full whatever the zoom: the one that holds the
+    /// keyboard focus, or whose part does. `None` at the Full step, where
+    /// every tile is at Full anyway.
+    pub full: Option<u32>,
+}
+
+impl Default for Steps {
+    /// Every tile at Full.
+    fn default() -> Self {
+        Self {
+            zoom: Detail::Full,
+            full: None,
+        }
     }
+}
+
+impl Steps {
+    /// The steps at `zoom`, with `full` the focused tile.
+    pub fn new(zoom: f32, full: Option<u32>) -> Self {
+        let zoom = detail(zoom);
+        Self {
+            zoom,
+            full: full.filter(|_| zoom != Detail::Full),
+        }
+    }
+
+    /// The step `module` draws.
+    pub fn of(self, module: u32) -> Detail {
+        if Some(module) == self.full {
+            Detail::Full
+        } else {
+            self.zoom
+        }
+    }
+
+    /// These steps as the control cache sees them. The controls draw the
+    /// same at Full and Reduced, so with no face every tile is at Full
+    /// until the header-and-jacks step, and a focus move at Reduced
+    /// rebuilds nothing. A face draws only its main mark at Reduced, so
+    /// with `faces` the cache keys on the steps themselves
+    /// (panel-widgets.md, rule 9).
+    pub fn for_controls(self, faces: bool) -> Self {
+        if faces || self.zoom == Detail::HeaderAndJacks {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// Modules with a light or meter on screen, at a step where they are drawn:
+/// every one but at the header-and-jacks step, where only the focused tile
+/// `full` draws them, so its live values still move.
+fn visible_lights(scene: &Scene, camera: &Camera, size: Size, full: Option<u32>) -> Vec<u32> {
     let visible = camera.visible(size);
     scene
         .modules()
         .iter()
+        .filter(|m| tile_detail(camera.zoom, m.id, full) != Detail::HeaderAndJacks)
         .filter(|m| m.panel.widgets.iter().any(|w| !w.is_control()) && m.bounds().intersects(visible))
         .map(|m| m.id)
         .collect()
 }
 
-/// Modules with a control on screen, at a zoom where controls are drawn:
+/// Modules with a control on screen, at a step where controls are drawn:
 /// the ones whose live dots need moving (ui-layer.md, section 2, rule 8).
-fn visible_controls(scene: &Scene, camera: &Camera, size: Size) -> Vec<u32> {
-    if detail(camera.zoom) == Detail::Far {
-        return Vec::new();
-    }
+fn visible_controls(scene: &Scene, camera: &Camera, size: Size, full: Option<u32>) -> Vec<u32> {
     let visible = camera.visible(size);
     scene
         .modules()
         .iter()
+        .filter(|m| tile_detail(camera.zoom, m.id, full) != Detail::HeaderAndJacks)
         .filter(|m| m.panel.widgets.iter().any(|w| w.is_control()) && m.bounds().intersects(visible))
         .map(|m| m.id)
         .collect()

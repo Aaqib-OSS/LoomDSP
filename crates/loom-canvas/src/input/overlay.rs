@@ -2,6 +2,135 @@
 
 use super::*;
 
+mod marks;
+
+/// The resize grip's mark, the box its two strokes fill, in the corner of
+/// a tile with `bounds`.
+pub(super) fn grip_mark(bounds: Rect) -> Rect {
+    Rect::new(
+        Point::new(
+            bounds.x + bounds.width - GRID * 0.65,
+            bounds.y + bounds.height - GRID * 0.65,
+        ),
+        Size::new(GRID * 0.4, GRID * 0.4),
+    )
+}
+
+impl CanvasModel<'_> {
+    /// A face's marks over the scene (module-faces.md): the thicker curve
+    /// of the response the handles sit on while the face has the focus, and
+    /// of a response whose output's row has the focus or the pointer; and,
+    /// for keyboard focus, the face's ring or its picked handle's. Every
+    /// ring lies inside the face's area with its outer edge 2 px in, its
+    /// width the token's on screen, so it never covers a port row or a
+    /// control.
+    fn face_marks(&self, state: &CanvasInput, overlay: &mut Overlay) {
+        let p = &self.style;
+        let px = 1.0 / state.camera.zoom;
+        let focused = state.focus.control();
+        let ports = [Self::hovered_port(state), self.focused_port];
+        for module in self.scene.modules() {
+            let step = self.steps(state).of(module.id);
+            if step == Detail::HeaderAndJacks {
+                continue;
+            }
+            let full = step == Detail::Full;
+            for widget in 0..module.panel.widgets.len() {
+                let Some((_, layout, value)) = self.face_parts(module.id, widget) else {
+                    continue;
+                };
+                if !layout.fits {
+                    continue;
+                }
+                // A number line's dots and arrows: at the Reduced step,
+                // only the output's dot (rule 7).
+                // What the frame budget let it draw, or with nothing held,
+                // as at the Reduced step or with reduced motion, the newest.
+                if let (Some(picture), Some(values)) = (&value.number_line, self.values) {
+                    let held = state.faces.line((module.id, widget));
+                    let marks = held
+                        .or_else(|| values.line_live(module.id, widget))
+                        .map_or(&[][..], |live| &live.marks);
+                    overlay.shapes.extend(crate::face::number_line::marks(
+                        &layout, picture, marks, full, self.style,
+                    ));
+                }
+                if let (Some(picture), Some(values)) = (&value.phase_ring, self.values)
+                    && let Some(live) = state
+                        .faces
+                        .ring((module.id, widget))
+                        .or_else(|| values.ring_live(module.id, widget))
+                {
+                    overlay
+                        .shapes
+                        .extend(crate::face::phase_ring::marks(&layout, picture, live, full, self.style));
+                }
+                if !full {
+                    continue;
+                }
+                let has_focus = focused == Some((module.id, widget));
+                for (index, curve) in value.curves.iter().enumerate() {
+                    let on_row = ports
+                        .iter()
+                        .flatten()
+                        .any(|port| port.module == module.id && port.output && port.index == curve.output);
+                    let handles_sit_here = index == 0 && !value.handles.is_empty();
+                    if on_row || (has_focus && handles_sit_here) {
+                        overlay.shapes.extend(crate::face::emphasis(&layout, curve, self.style));
+                    }
+                }
+                if !(has_focus && state.focus.tab_control().is_some() && self.selection.contains(&module.id)) {
+                    continue;
+                }
+                let inner = layout.area.expand(-crate::face::FOCUS_INSET * px);
+                let width = p.chrome.focus.width * px;
+                let picked = state.focus.face_handle().and_then(|face| {
+                    value
+                        .handles
+                        .get(face.handle)
+                        .filter(|place| place.shown)
+                        .map(|place| (face, *place))
+                });
+                match picked {
+                    Some((face, place)) => {
+                        let reach = (p.chrome.focus.gap + p.chrome.focus.width) * px;
+                        let ring = keep_inside(layout.handle_rect(place).expand(reach), inner);
+                        let width = if face.grab { width * 2.0 } else { width };
+                        overlay.shapes.push(marks::ring(
+                            ring,
+                            ring.width.min(ring.height) * 0.5,
+                            width,
+                            p.roles.focus,
+                        ));
+                    }
+                    None => overlay
+                        .shapes
+                        .push(marks::ring(inner, p.faces.well.radius, width, p.roles.focus)),
+                }
+            }
+        }
+    }
+}
+
+/// `rect` moved, as little as it can, to lie inside `bounds`; a rect larger
+/// than `bounds` is centred on it.
+fn keep_inside(rect: Rect, bounds: Rect) -> Rect {
+    let fit = |start: f32, size: f32, low: f32, room: f32| {
+        if size >= room {
+            low + (room - size) * 0.5
+        } else {
+            start.clamp(low, low + room - size)
+        }
+    };
+    Rect::new(
+        Point::new(
+            fit(rect.x, rect.width, bounds.x, bounds.width),
+            fit(rect.y, rect.height, bounds.y, bounds.height),
+        ),
+        rect.size(),
+    )
+}
+
 /// The mapping label that replaces a caption in MIDI learn mode, if this text
 /// is the caption of a mapped control (midi-learn.md, Making a mapping).
 pub(crate) fn learned_label(learn: Option<&LearnView>, module: u32, kind: TextKind) -> Option<&str> {
@@ -19,7 +148,8 @@ impl CanvasModel<'_> {
     /// screen, not the size of the patch.
     pub(crate) fn overlay_in(&self, state: &CanvasInput, lines: &LinesCache, visible: Rect) -> Overlay {
         let mut overlay = self.overlay(state, lines);
-        let p = &self.palette;
+        let p = &self.style;
+        let px = 1.0 / state.camera.zoom;
         // MIDI learn mode outlines every control on screen, and the armed
         // one more strongly, so the user sees what a click will do.
         if let Some(learn) = self.learn {
@@ -38,15 +168,17 @@ impl CanvasModel<'_> {
                     let Some(rect) = module.widget_bounds(index) else {
                         continue;
                     };
-                    let (ring, radius) = focus_ring(&view.kind, rect);
+                    // The armed control's outline in the value orange, and
+                    // the others a thinner ring in the focus blue, each its
+                    // token's width on screen (visual-system.md, Marks on
+                    // controls).
+                    let (ring, radius) = focus_ring(&view.kind, rect, self.style);
                     let (colour, width) = if learn.armed == Some((module.id, index)) {
-                        (p.selection, 2.5)
+                        (p.canvas.learn_armed, p.canvas.learn_armed_width)
                     } else {
-                        (p.focus, 1.0)
+                        (p.roles.focus, p.canvas.learn_ready_width)
                     };
-                    overlay
-                        .shapes
-                        .push(Shape::new(ring, radius, Color::TRANSPARENT, colour, width));
+                    overlay.shapes.push(marks::ring(ring, radius, width * px, colour));
                 }
             }
         }
@@ -57,25 +189,54 @@ impl CanvasModel<'_> {
     /// keeps the modulation lines between frames.
     pub(super) fn overlay(&self, state: &CanvasInput, lines: &LinesCache) -> Overlay {
         let mut overlay = Overlay::default();
-        let p = &self.palette;
+        let p = &self.style;
+        // A world length that is one pixel on screen: the overlay's rings
+        // and edges keep their token's width on screen at every zoom.
+        let px = 1.0 / state.camera.zoom;
 
+        // The resize grip: two short diagonal strokes in the tile's corner.
         for tile in self.scene.modules().iter().filter(|tile| tile.is_growable()) {
-            let bounds = tile.bounds();
-            let grip = Rect::new(
-                Point::new(
-                    bounds.x + bounds.width - GRID * 0.65,
-                    bounds.y + bounds.height - GRID * 0.65,
-                ),
-                Size::new(GRID * 0.4, GRID * 0.4),
-            );
-            overlay
-                .shapes
-                .push(Shape::new(grip, 1.0, p.focus, Color::TRANSPARENT, 0.0));
+            let grip = grip_mark(tile.bounds());
+            let (left, top) = (grip.x, grip.y);
+            let (right, bottom) = (grip.x + grip.width, grip.y + grip.height);
+            let (mid_x, mid_y) = (grip.center().x, grip.center().y);
+            let width = p.canvas.grip_width * px;
+            overlay.shapes.push(marks::stroke(
+                Point::new(left, bottom),
+                Point::new(right, top),
+                width,
+                p.canvas.grip,
+            ));
+            overlay.shapes.push(marks::stroke(
+                Point::new(mid_x, bottom),
+                Point::new(right, mid_y),
+                width,
+                p.canvas.grip,
+            ));
+        }
+        // The grip under the pointer, where a press would take it, takes
+        // the hover outline other operable parts take: `control_edge`, its
+        // width in screen pixels, round the mark (visual-system.md, Module
+        // anatomy, the resize grip).
+        if matches!(state.interaction, Interaction::Idle)
+            && let Some(tile) = state.cursor.and_then(|world| self.resize_at(state, world))
+        {
+            let around = grip_mark(tile.bounds()).expand(GRID * 0.15);
+            overlay.shapes.push(marks::ring(
+                around,
+                p.canvas.row_hover.radius,
+                p.canvas.row_hover.width * px,
+                p.surfaces.control_edge,
+            ));
         }
 
         // Live port markers use the overlay buffer. A state change uploads
-        // only these shapes and never rebuilds tiles or cables (#63).
-        if detail(state.camera.zoom) == Detail::Close {
+        // only these shapes and never rebuilds tiles or cables (#63). The
+        // activity ring is the first mark a jack drops: not drawn at the
+        // header-and-jacks step, but on the focused tile (visual-system.md,
+        // Jacks).
+        let steps = Steps::new(state.camera.zoom, state.full_tile(self));
+        {
             let mut drawn = std::collections::HashSet::new();
             for cable in self.scene.cables() {
                 if !self.activity.contains(&cable.from) {
@@ -93,20 +254,19 @@ impl CanvasModel<'_> {
                         index: cable.to.1,
                     },
                 ] {
-                    if !drawn.insert(port) {
+                    if steps.of(port.module) == Detail::HeaderAndJacks || !drawn.insert(port) {
                         continue;
                     }
+                    // The activity ring: a circle in light on, its gap from
+                    // the jack where smallest (visual-system.md, How a jack
+                    // is drawn). It grows with the jack, in world units.
                     if let (Some(centre), Some(view)) = (self.scene.port_position(port), self.scene.port(port)) {
-                        let r = PORT_RADIUS - 1.0;
+                        // Its size follows the jack's, which is layout.
+                        let r = loom_style::DARK.activity_ring(view.shape) * 0.5;
                         let rect = Rect::new(Point::new(centre.x - r, centre.y - r), Size::new(2.0 * r, 2.0 * r));
-                        let corner = if view.shape == crate::scene::PortShape::Round {
-                            r
-                        } else {
-                            r * 0.3
-                        };
                         overlay
                             .shapes
-                            .push(Shape::new(rect, corner, view.colour, Color::TRANSPARENT, 0.0));
+                            .push(marks::ring(rect, r, p.canvas.ring.width, p.roles.light_on));
                     }
                 }
             }
@@ -149,30 +309,79 @@ impl CanvasModel<'_> {
                     index: cable.to.1,
                 };
                 if let (Some(a), Some(b)) = (self.scene.port_position(from), self.scene.port_position(to)) {
-                    overlay.cables.push(Cable::installed(a, b, cable).focused());
+                    overlay.cables.push(Cable::installed(a, b, cable, p).focused());
                 }
+            }
+        }
+
+        // A selected cable: under it, the white edge on each side, then a
+        // strip in the canvas's colour for the gap the focus ring would sit
+        // outside, each wider than the one it lies on by its own width on
+        // each side, in screen pixels (visual-system.md, Selection and
+        // focus). No gesture selects a cable in M2.5: the app names none.
+        for &index in self.selected_cables {
+            let Some(cable) = self.scene.cables().get(index) else {
+                continue;
+            };
+            let ends = (
+                self.scene.port_position(PortRef {
+                    module: cable.from.0,
+                    output: true,
+                    index: cable.from.1,
+                }),
+                self.scene.port_position(PortRef {
+                    module: cable.to.0,
+                    output: false,
+                    index: cable.to.1,
+                }),
+            );
+            if let (Some(a), Some(b)) = ends {
+                let line = Cable::installed(a, b, cable, p).focused();
+                let (zoom, scale) = (state.camera.zoom, self.display_scale);
+                let edge = p.canvas.selection.edge;
+                let gap = p.chrome.focus.gap;
+                let strip = |extra: f32, colour: Color| line.widened(extra, zoom, scale).solid(colour);
+                overlay.cables.push(strip(2.0 * (edge + gap), p.surfaces.canvas));
+                overlay.cables.push(strip(2.0 * edge, p.roles.selection));
+                overlay.cables.push(line);
             }
         }
 
         self.modulation_lines(state, lines, &mut overlay);
 
+        // A selected tile's edge turns white, its token's width on screen,
+        // over the tile's own edge; the tile is not rebuilt. Close up, the
+        // tile's edge is wider on screen than the token, so the white takes
+        // its width and no grey shows inside it.
+        let selected_edge = (p.canvas.selection.edge * px).max(p.canvas.tile.edge);
         for id in self.selection {
             if let Some(module) = self.scene.module(*id) {
-                let b = module.bounds().expand(3.0);
-                overlay
-                    .shapes
-                    .push(Shape::new(b, 7.0, Color::TRANSPARENT, p.selection, 1.5));
+                overlay.shapes.push(marks::ring(
+                    module.bounds(),
+                    p.canvas.tile.radius,
+                    selected_edge,
+                    p.roles.selection,
+                ));
             }
         }
-        if let Some(Hit::Port(port)) = state.hover
-            && let Some(centre) = self.scene.port_position(port)
+        // The tile the keyboard reached: the focus ring outside its white
+        // edge, with the gap between, unless a part of it has the focus
+        // (one ring at a time).
+        if let Some(id) = self.focused_tile
+            && self.selection.contains(&id)
+            && state.focus.control().is_none_or(|(module, _)| module != id)
+            && let Some(module) = self.scene.module(id)
         {
-            let r = PORT_RADIUS + 3.0;
-            let rect = Rect::new(Point::new(centre.x - r, centre.y - r), Size::new(2.0 * r, 2.0 * r));
-            overlay
-                .shapes
-                .push(Shape::new(rect, r, Color::TRANSPARENT, p.hover, 1.2));
+            let reach = (p.chrome.focus.gap + p.chrome.focus.width) * px;
+            overlay.shapes.push(marks::ring(
+                module.bounds().expand(reach),
+                p.canvas.tile.radius + reach,
+                p.chrome.focus.width * px,
+                p.roles.focus,
+            ));
         }
+        self.row_marks(state, &mut overlay);
+        self.face_marks(state, &mut overlay);
         // The focus ring shows for keyboard focus only. After a click or a
         // drag the pointer already shows where the user is, and the ring
         // would only crowd the value text (#92).
@@ -181,26 +390,36 @@ impl CanvasModel<'_> {
             && let Some(m) = self.scene.module(module)
             && let (Some(rect), Some(view)) = (m.widget_bounds(widget), m.panel.widgets.get(widget))
             // A control that went inert under the focus, such as one bound
-            // to a slot whose part was just removed, gets no ring.
+            // to a slot whose part was just removed, gets no ring. A face
+            // draws its own (`face_marks`).
             && view.is_control()
         {
-            let (ring, radius) = focus_ring(&view.kind, rect);
+            let (ring, radius) = focus_ring(&view.kind, rect, self.style);
             overlay
                 .shapes
-                .push(Shape::new(ring, radius, Color::TRANSPARENT, p.focus, 1.5));
-            // Inside a range, the picked part has its own outline: thicker
-            // while it is grabbed (panel-widgets.md, rule 4).
+                .push(marks::ring(ring, radius, p.chrome.focus.width * px, p.roles.focus));
+            // Inside a range, the picked part is filled in the focus blue
+            // and ringed in the text colour, the ring twice as wide while it
+            // is grabbed (visual-system.md, Marks on controls, the picked
+            // part's row).
             if let (WidgetViewKind::Range { vertical, .. }, Some(inside)) = (&view.kind, state.focus.range_part()) {
                 let at = |part| self.part_position(m.id, widget, part);
-                let ring = match inside.part {
-                    0 => range_handle(rect, *vertical, at(ControlPart::Main)).expand(2.0),
-                    2 => range_handle(rect, *vertical, at(ControlPart::Second)).expand(2.0),
-                    _ => range_track(rect, *vertical).expand(3.0),
+                let part = match inside.part {
+                    0 => range_handle(rect, *vertical, at(ControlPart::Main), self.style),
+                    2 => range_handle(rect, *vertical, at(ControlPart::Second), self.style),
+                    _ => range_track(rect, *vertical, self.style),
                 };
-                let width = if inside.grab.is_some() { 2.5 } else { 1.5 };
+                let width = p.canvas.part_focus_ring_width * px * if inside.grab.is_some() { 2.0 } else { 1.0 };
+                let radius = part.width.min(part.height) * 0.5;
                 overlay
                     .shapes
-                    .push(Shape::new(ring, 2.0, Color::TRANSPARENT, p.selection, width));
+                    .push(Shape::new(part, radius, p.canvas.part_focus, Color::TRANSPARENT, 0.0));
+                overlay.shapes.push(marks::ring(
+                    part.expand(width),
+                    radius + width,
+                    width,
+                    p.canvas.part_focus_ring,
+                ));
             }
         }
         match &state.interaction {
@@ -213,18 +432,29 @@ impl CanvasModel<'_> {
                     && let Some(m) = self.scene.module(module)
                     && let (Some(rect), Some(view)) = (m.widget_bounds(widget), m.panel.widgets.get(widget))
                 {
+                    // A dashed ring in the value orange, where the focus
+                    // ring would sit, its gap outside the part it takes
+                    // (visual-system.md, Marks on controls).
                     let part = state.cursor.map(|world| self.drop_part(module, widget, world));
-                    let (ring, radius) = match (&view.kind, part) {
-                        (WidgetViewKind::XyPad { .. }, Some(part)) => (xy_edge_ring(xy_area(rect), part), 2.0),
+                    let gap = p.canvas.drop_target_gap * px;
+                    let ring = match (&view.kind, part) {
+                        (WidgetViewKind::XyPad { .. }, Some(part)) => {
+                            xy_edge_ring(xy_area(rect, p), part, p).expand(gap)
+                        }
                         (WidgetViewKind::Range { vertical, .. }, Some(part)) => {
                             let at = self.part_position(module, widget, part);
-                            (range_handle(rect, *vertical, at).expand(2.0), 2.0)
+                            range_handle(rect, *vertical, at, self.style).expand(gap)
                         }
-                        _ => focus_ring(&view.kind, rect),
+                        _ => focus_ring(&view.kind, rect, self.style).0,
                     };
-                    overlay
-                        .shapes
-                        .push(Shape::new(ring, radius, Color::TRANSPARENT, p.hover, 1.5));
+                    let [on, off] = p.canvas.drop_target_dash;
+                    overlay.shapes.extend(marks::dashed(
+                        ring,
+                        p.canvas.drop_target_width * px,
+                        on * px,
+                        off * px,
+                        p.canvas.drop_target,
+                    ));
                 }
                 if !(self.window_drag_line && from.output && !pulled)
                     && let (Some(start), Some(port), Some(cursor)) =
@@ -237,10 +467,11 @@ impl CanvasModel<'_> {
                         }
                         _ => cursor,
                     };
+                    let colour = p.signal(port.signal);
                     let cable = if from.output {
-                        Cable::new(start, end, port.colour, port.colour, false)
+                        Cable::new(start, end, colour, colour, false, p)
                     } else {
-                        Cable::new(end, start, port.colour, port.colour, false)
+                        Cable::new(end, start, colour, colour, false, p)
                     }
                     .focused();
                     overlay.cables.push(cable);
@@ -251,18 +482,26 @@ impl CanvasModel<'_> {
                     Point::new(start.x.min(current.x), start.y.min(current.y)),
                     Size::new((start.x - current.x).abs(), (start.y - current.y).abs()),
                 );
+                // Selection white at 8%, with a dashed white edge.
                 overlay
                     .shapes
-                    .push(Shape::new(rect, 2.0, p.marquee, p.selection, 1.0 / state.camera.zoom));
+                    .push(Shape::new(rect, 0.0, p.canvas.marquee, Color::TRANSPARENT, 0.0));
+                let [on, off] = p.canvas.marquee_dash;
+                overlay.shapes.extend(marks::dashed(
+                    rect,
+                    p.canvas.marquee_edge_width * px,
+                    on * px,
+                    off * px,
+                    p.canvas.marquee_edge,
+                ));
             }
             Interaction::Resizing { module, current, .. } => {
                 if let Some(tile) = self.scene.module(*module) {
-                    overlay.shapes.push(Shape::new(
+                    overlay.shapes.push(marks::ring(
                         Rect::new(tile.position, *current),
-                        2.0,
-                        Color::TRANSPARENT,
-                        p.selection,
-                        1.0 / state.camera.zoom,
+                        p.canvas.tile.radius,
+                        p.canvas.selection.edge * px,
+                        p.roles.selection,
                     ));
                 }
             }
@@ -284,6 +523,7 @@ impl CanvasModel<'_> {
             hover: state.hover,
             selection: self.selection.iter().copied().collect(),
             matrix_line: self.matrix_line.clone(),
+            style: self.style_key,
         };
         let mut cache = cache.0.borrow_mut();
         if cache.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -298,14 +538,19 @@ impl CanvasModel<'_> {
     }
 
     pub(super) fn build_modulation_lines(&self, state: &CanvasInput, overlay: &mut Overlay) {
-        let p = &self.palette;
+        let p = &self.style;
         if let Some(port) = self.pin(state)
             && let Some(badge) = self.scene.badge_bounds(port.module, port.index)
         {
-            let ring = badge.expand(1.5);
-            overlay
-                .shapes
-                .push(Shape::new(ring, ring.height * 0.5, Color::TRANSPARENT, p.text, 1.0));
+            let width = p.canvas.modulation.pin_ring;
+            let ring = badge.expand(width);
+            overlay.shapes.push(Shape::new(
+                ring,
+                ring.height * 0.5,
+                Color::TRANSPARENT,
+                p.surfaces.text,
+                width,
+            ));
         }
         let pointed = match state.hover {
             Some(Hit::Port(port) | Hit::Badge(port)) if port.output => Some(port),
@@ -340,18 +585,16 @@ impl CanvasModel<'_> {
                 output: true,
                 index: m.from.1,
             };
-            let (Some(start), Some(end)) = (self.scene.port_position(from), self.scene.modulation_end(m)) else {
+            let (Some(start), Some(end)) = (self.scene.port_position(from), self.scene.modulation_end(m, self.style))
+            else {
                 continue;
             };
             let colour = if m.enabled {
-                p.modulation
+                p.roles.assignment
             } else {
-                Color {
-                    a: p.modulation.a * 0.4,
-                    ..p.modulation
-                }
+                p.assignment_off()
             };
-            let mut line = Cable::new(start, end, colour, colour, true).thin().focused();
+            let mut line = Cable::new(start, end, colour, colour, true, p).thin().focused();
             if !m.enabled {
                 line = line.half_width();
             }
@@ -367,27 +610,101 @@ impl CanvasModel<'_> {
         }
         for id in targets.into_iter().filter(|id| !sources_outlined.contains(id)) {
             if let Some(module) = self.scene.module(id) {
+                let away = p.chrome.space.tight + p.canvas.modulation.end_outline;
                 overlay.shapes.push(Shape::new(
-                    module.bounds().expand(3.0),
-                    7.0,
+                    module.bounds().expand(away),
+                    p.canvas.tile.radius + away,
                     Color::TRANSPARENT,
-                    p.modulation,
-                    1.2,
+                    p.roles.assignment,
+                    p.canvas.modulation.end_outline,
                 ));
             }
         }
         for id in sources_outlined {
             if let Some(module) = self.scene.module(id) {
-                for distance in [3.0, 6.0] {
+                let away = p.chrome.space.tight + p.canvas.modulation.end_outline;
+                for distance in [away, 2.0 * away] {
                     overlay.shapes.push(Shape::new(
                         module.bounds().expand(distance),
-                        7.0 + distance - 3.0,
+                        p.canvas.tile.radius + distance,
                         Color::TRANSPARENT,
-                        p.modulation,
-                        1.2,
+                        p.roles.assignment,
+                        p.canvas.modulation.end_outline,
                     ));
                 }
             }
         }
     }
 }
+
+impl CanvasModel<'_> {
+    /// The port row's marks (visual-system.md, Jacks): the focus ring on
+    /// the row the keys follow, and the hover outline on the row under the
+    /// pointer, on one box from `Style::row_box`, at their tokens' widths on
+    /// screen. At the header-and-jacks step, where the row is not drawn,
+    /// hover rings the jack instead: a mark only, since the row stays the
+    /// port's target.
+    fn row_marks(&self, state: &CanvasInput, overlay: &mut Overlay) {
+        let p = &self.style;
+        let px = 1.0 / state.camera.zoom;
+        let steps = Steps::new(state.camera.zoom, state.full_tile(self));
+        let row_box = |port: PortRef| {
+            let module = self.scene.module(port.module)?;
+            let view = self.scene.port(port)?;
+            let jack = self.scene.port_position(port)?;
+            let far = module.bounds().center_x();
+            // The box is layout, from the one definition, as the label it
+            // rings is: the two cannot drift apart under another style.
+            let row_box = loom_style::DARK.row_box(view.shape, jack, far, crate::scene::ROW, px);
+            Some((row_box, view.shape, jack))
+        };
+        let focused = self.focused_port;
+        if let Some(port) = focused
+            && let Some((rect, _, _)) = row_box(port)
+        {
+            overlay.shapes.push(marks::ring(
+                rect,
+                p.canvas.row_focus_radius,
+                (p.chrome.focus.width * px).min(rect.height * 0.5),
+                p.roles.focus,
+            ));
+        }
+        let Some(Hit::Port(port)) = state.hover else {
+            return;
+        };
+        let Some((rect, shape, jack)) = row_box(port) else {
+            return;
+        };
+        let width = p.canvas.row_hover.width * px;
+        if steps.of(port.module) == Detail::HeaderAndJacks {
+            // Its gap and width are screen pixels, so the gap stays 2 px
+            // when zoomed out.
+            let r = loom_style::DARK.hover_ring(shape, px) * 0.5;
+            let ring = Rect::new(Point::new(jack.x - r, jack.y - r), Size::new(2.0 * r, 2.0 * r));
+            overlay.shapes.push(marks::ring(
+                ring,
+                r,
+                p.canvas.hover_ring.width * px,
+                p.surfaces.control_edge,
+            ));
+            return;
+        }
+        // With focus too, the outline sits inside the ring, by the ring's
+        // width and its own, as far as the row on screen has room.
+        let inset = if focused == Some(port) {
+            ((p.chrome.focus.width + p.canvas.row_hover.width) * px).min((rect.height * 0.5 - width).max(0.0))
+        } else {
+            0.0
+        };
+        let outline = rect.expand(-inset);
+        overlay.shapes.push(marks::ring(
+            outline,
+            p.canvas.row_hover.radius,
+            width.min(outline.height * 0.5),
+            p.surfaces.control_edge,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests;

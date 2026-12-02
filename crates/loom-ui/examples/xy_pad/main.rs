@@ -96,6 +96,28 @@ struct XyApp {
 }
 
 impl App for XyApp {
+    /// This example is a host of its own, not LoomDSP, so it writes its own
+    /// hover text look: dark text on a light box.
+    fn hint_style(&self) -> loom_ui::HintStyle {
+        loom_ui::HintStyle {
+            text: loom_ui_core::TextStyle {
+                size: 12.0,
+                line_height: 1.3,
+                weight: loom_ui_core::Weight::Regular,
+                tabular: false,
+            },
+            colour: loom_ui_core::Color::rgb(0.1, 0.1, 0.1),
+            background: loom_ui_core::Color::rgb(0.95, 0.95, 0.95),
+            border: loom_ui_core::Color::rgb(0.6, 0.6, 0.6),
+            border_width: 1.0,
+            radius: 4.0,
+            padding: 6.0,
+            max_width: 480.0,
+            gap: 2.0,
+            margin: 4.0,
+        }
+    }
+
     type Message = Message;
 
     fn update(&mut self, message: Message, _cx: &Context<'_, Message>) -> Effects<Message> {
@@ -186,6 +208,7 @@ const LABEL: TextStyle = TextStyle {
     size: 15.0,
     line_height: 1.3,
     weight: Weight::Regular,
+    tabular: false,
 };
 
 /// The pad's state: where the dot was when a drag began, while one holds
@@ -332,6 +355,7 @@ impl Custom<XyApp> for PadState {
     fn paint(&self, _app: &XyApp, bounds: Rect, painter: &mut dyn TextPainter) {
         // A border, painted over the GPU drawing.
         painter.quad(Quad {
+            angle: 0.0,
             rect: bounds,
             fill: Color::TRANSPARENT,
             border: Color::rgb(0.4, 0.45, 0.55),
@@ -459,6 +483,7 @@ impl Layers<XyApp> for Window {
             generation: 0,
             target,
             capture: frame.capture,
+            clock: Some(frame.clock),
         };
         renderer.prepare(frame.device, frame.queue, &list, target);
         parts.panels.prepare_gpu(&plan, &gpu);
@@ -508,7 +533,11 @@ fn style() -> PanelStyle {
             edge: grey,
             fill: Color::rgb(0.3, 0.5, 0.9),
             mark: Color::rgb(0.1, 0.1, 0.1),
+            border: 1.0,
+            radius: 2.0,
+            stroke: 2.0,
         },
+        radio: loom_ui::paint::RadioLook { ring: 1.5, dot: 6.0 },
     }
 }
 

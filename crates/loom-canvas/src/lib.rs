@@ -29,42 +29,54 @@
 //! The application owns the data. It builds a [`Scene`], passes it in a
 //! [`CanvasModel`], and applies the [`CanvasEvent`]s the canvas reports.
 
+mod budget;
 mod camera;
 mod controls;
 mod draft;
+mod face;
 mod gpu;
 mod hover;
 mod input;
 mod reaction;
+mod record;
 mod scene;
 mod slot;
 pub mod stats;
-mod theme;
 mod tile_text;
 mod trace;
 
+pub use budget::{Candidate, FrameBudget, Pace, SIMPLIFIED, SIMPLIFIED_WHY, SLICE, TICK};
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM};
 pub use controls::{
     ModulationMark, PanelValues, PartValue, Reading, WidgetValue, fader_bar_point, knob_range_ring, segment_centre,
     xy_area, xy_edge_point,
 };
-pub use controls::{arrow_share, arrow_step, option_bounds, part_bounds, range_bar_point};
+pub use controls::{
+    arrow_share, arrow_step, option_bounds, part_bounds, range_bar_point, range_handle_target, range_piece_step,
+    segment_target,
+};
 pub use draft::{DraftSubmit, TypedDraft};
-pub use gpu::{Cable, CanvasFrame, CanvasRenderer};
+pub use face::number_line::{End, LineLive, LineMark, LinePicture, MarkKind, RulerView, Tick};
+pub use face::phase_ring::{RingLive, RingPicture};
+pub use face::{
+    AXIS_HIGH_HZ, AXIS_LOW_HZ, Archetype, AxisView, FaceCurve, FaceLayout, FaceValue, FaceView, HandlePlace,
+    HandleView, axis_hz, axis_position, name_box, name_places, number_line, octave_lines, phase_ring,
+};
+pub use gpu::{Cable, CanvasFrame, CanvasRenderer, jack_parts, scene_shapes};
 pub use hover::{HOVER_DELAY, HoverTarget};
 pub use input::{
     BrowserPlacement, CanvasEvent, CanvasFocusPolicy, CanvasInput, CanvasModel, CanvasPointer, CanvasTyped, CanvasView,
-    ControlPart, DrawKey, EditGroupView, FrameCache, LearnView, MapGraph, MapLine, MapView, Moment, PointerDrag,
-    READABLE_ZOOM, Still, StillDrag, TypedEdit, TypedRequest,
+    ControlPart, DEFAULT_ZOOM, Detail, DrawKey, EditGroupView, FrameCache, LearnView, MapGraph, MapLine, MapLineKind,
+    MapView, Moment, PointerDrag, READABLE_ZOOM, Steps, Still, StillDrag, TypedEdit, TypedRequest, ZOOM_STEP, detail,
 };
 pub use reaction::Reaction;
+pub use record::{FrameRecord, RecordList};
 pub use scene::{
-    CLOCK_MARK_RADIUS, CableView, CableWidth, GRID, HEADER, Hit, HoverText, LABEL_COLUMNS, ModulationView, ModuleView,
-    PORT_HIT_RADIUS, PanelView, PartText, PortRef, PortShape, PortView, ROW, Scene, TILE_WIDTH, TransportSignal,
-    WidgetView, WidgetViewKind, fit_label, snap, tile_size,
+    CableView, CableWidth, GRID, HEADER, Hit, HoverText, LABEL_COLUMNS, MIN_COLUMNS, ModulationView, ModuleView,
+    PORT_HIT_RADIUS, PanelView, PartText, PortRef, PortShape, PortView, ROW, Scene, TARGET, TILE_WIDTH,
+    TransportSignal, WidgetView, WidgetViewKind, at_least_target, fit_label, grip_target, snap, text_width, tile_size,
 };
 pub use slot::CanvasDrawing;
 pub mod shortcuts;
-pub use theme::{MIN_TEXT_CONTRAST, Palette, contrast_ratio};
 pub use tile_text::{TextItem, TextKind, for_each as for_each_tile_text};
 pub use trace::{MAX_POINTS as MAX_TRACE_POINTS, ScopeTraces, Trace, trace_draw_area};

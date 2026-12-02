@@ -175,6 +175,8 @@ fn dragging_an_off_assignment_keeps_the_live_dot() {
         &BTreeMap::new(),
         &ClipHolds::default(),
         Some(off),
+        None,
+        &crate::faces::FaceReadings::default(),
     );
     let value = values.get(filter.0, knob).unwrap();
     assert!(value.live.is_some());
@@ -238,10 +240,11 @@ fn no_built_in_radio_option_is_cut() {
         let module = ModuleView {
             size: None,
             unknown: false,
+            voices: 1,
             id: 0,
             title: d.name.to_string(),
             hover: loom_canvas::HoverText::default(),
-            accent: family_colour(d.family),
+            icon: Some(d.family.icon()),
             position: Point::ORIGIN,
             inputs: d
                 .inputs
@@ -255,7 +258,7 @@ fn no_built_in_radio_option_is_cut() {
                 .collect(),
             panel: panel_view(d),
         };
-        loom_canvas::for_each_tile_text(&module, |item| {
+        loom_canvas::for_each_tile_text(&module, &loom_style::DARK, |item| {
             if matches!(item.kind, loom_canvas::TextKind::Option(..)) {
                 checked += 1;
                 assert!(!item.content.ends_with('…'), "{}: {} is cut", d.id, item.content);
@@ -283,8 +286,10 @@ fn every_select_choice_fits_its_box() {
     }
 }
 
-/// A tile's header takes its family's colour, and its hover text names
-/// the family first and the type ID as the name (ADR-0029).
+/// A tile's header names its family's icon, not a colour, and its hover
+/// text names the family first and the type ID as the name (ADR-0029,
+/// ADR-0052; the header's fill is the same for every family, which the
+/// canvas's `every_header_is_neutral` checks).
 #[test]
 fn headers_show_their_family() {
     let mut parts = loom_core::create_engine(loom_modules::registry(), loom_core::EngineConfig::default());
@@ -299,13 +304,146 @@ fn headers_show_their_family() {
     }
     let scene = build_flat(&parts.controller, &BTreeMap::new(), &BTreeMap::new());
     for (tile, (kind, family)) in scene.modules().iter().zip(cases) {
-        assert_eq!(tile.accent, family_colour(family), "{kind}");
+        assert_eq!(tile.icon, Some(family.icon()), "{kind}");
         assert!(
             tile.hover.description.starts_with(&format!("{}. ", family.label())),
             "{kind}"
         );
         assert_eq!(tile.hover.name.as_deref(), Some(kind));
     }
+}
+
+/// Envelope's read-only shape preview describes its Out, a Modulation
+/// output, so its line takes the Modulation role (panel-widgets.md,
+/// Read-only shape preview).
+#[test]
+fn envelopes_preview_takes_its_outputs_role() {
+    let mut parts = loom_core::create_engine(loom_modules::registry(), loom_core::EngineConfig::default());
+    parts.controller.add_module("loom.env.envelope").unwrap();
+    let scene = build_flat(&parts.controller, &BTreeMap::new(), &BTreeMap::new());
+    let tile = scene.modules().first().expect("the envelope's tile");
+    let signal = tile
+        .panel
+        .widgets
+        .iter()
+        .find_map(|widget| match widget.kind {
+            WidgetViewKind::Shape { signal, .. } => Some(signal),
+            _ => None,
+        })
+        .expect("the envelope's shape preview");
+    assert_eq!(signal, Some(loom_style::SignalRole::Modulation));
+}
+
+/// A tile with no family shows no icon: an empty slot, which holds no
+/// part, and a module this build does not know, whose descriptor is
+/// missing (visual-system.md, Family icons).
+#[test]
+fn an_empty_slot_and_an_unknown_module_have_no_icon() {
+    let mut app = crate::ui_test::open_app("polysynth.ron");
+    let missing = ModuleId(100);
+    app.session
+        .controller
+        .add_unknown_with_id(
+            missing,
+            loom_core::UnknownModule {
+                kind: "future.effect@1".into(),
+                params: BTreeMap::new(),
+                ranges: BTreeMap::new(),
+                inputs: vec!["in".into()],
+                outputs: vec!["out".into()],
+                parameters: Vec::new(),
+            },
+        )
+        .unwrap();
+    app.commit();
+    let unknown = app.session.scene.module(missing.0).expect("the unknown module's tile");
+    assert_eq!(unknown.icon, None, "an unknown module");
+
+    let text = "Patch(version: 1, metadata: Metadata(name: \"Slot\"), modules: [\
+        PatchModule(id: 1, kind: \"loom.osc.sine@1\"), \
+        PatchModule(id: 2, kind: \"loom.struct.slot@1\", slot: Some(Slot(role: \"loom.role.effect@1\"))), \
+        PatchModule(id: 3, kind: \"loom.io.audio-out@1\")], \
+        cables: [PatchCable(from: (1, \"out\"), to: (2, \"in\")), PatchCable(from: (2, \"out\"), to: (3, \"in\"))])";
+    let patch = loom_patch::Patch::from_ron(text).unwrap();
+    let loaded = crate::Loaded::read(
+        loom_core::EngineConfig::default(),
+        false,
+        crate::Source::Recovered(Box::new(patch)),
+        &loom_patch::NoLibrary,
+    )
+    .unwrap();
+    let scene = build(
+        &loaded.controller,
+        &loaded.hierarchy,
+        &loom_patch::ModulePath::root(),
+        &loaded.positions,
+        &loaded.sizes,
+    );
+    let slot = scene.module(2).expect("the slot's tile");
+    assert_eq!(slot.icon, None, "an empty slot");
+    assert_eq!(
+        scene.module(1).and_then(|tile| tile.icon),
+        Some(loom_core::Family::Sources.icon())
+    );
+}
+
+/// Inside a sub-patch, its Patch In and Patch Out tiles show the plug,
+/// the Interface family's icon, and a sub-patch inside it shows the
+/// sub-patch's (visual-system.md, Family icons; the #944 plan's answers 2
+/// and 4).
+#[test]
+fn patch_in_and_out_show_the_plug() {
+    let mut app = crate::ui_test::open_app("nested-subtractive.ron");
+    app.show_level(&loom_patch::ModulePath::top(2));
+    let scene = &app.session.scene;
+    let plug = Some(loom_core::Family::Interface.icon());
+    let mut seen = (0, 0, 0);
+    for tile in scene.modules() {
+        let kind = tile.hover.name.as_deref().unwrap_or_default();
+        if kind.starts_with("loom.struct.input") {
+            assert_eq!(tile.icon, plug, "{}", tile.title);
+            seen.0 += 1;
+        } else if kind.starts_with("loom.struct.output") {
+            assert_eq!(tile.icon, plug, "{}", tile.title);
+            seen.1 += 1;
+        } else if kind == loom_patch::SUBPATCH_KIND {
+            assert_eq!(tile.icon, Some(SUB_PATCH_ICON), "{}", tile.title);
+            seen.2 += 1;
+        }
+    }
+    assert_eq!(
+        seen,
+        (2, 2, 1),
+        "Voice's two inputs, two outputs, and the Filter sub-patch"
+    );
+}
+
+/// A filled slot shows its part's family icon: inside the effect chain,
+/// each slot holds an effect and shows that module's family's icon (the
+/// #944 plan's answer 4; visual-system.md, Family icons).
+#[test]
+fn a_filled_slot_shows_its_parts_icon() {
+    let mut app = crate::ui_test::open_app("effect-chain.ron");
+    app.show_level(&loom_patch::ModulePath::top(5));
+    let registry = app.session.controller.registry();
+    let mut seen = 0;
+    for (title, part) in [
+        ("Effect 1", "loom.eq.eq"),
+        ("Effect 2", "loom.dyn.dynamics"),
+        ("Effect 3", "loom.time.delay"),
+    ] {
+        let tile = app
+            .session
+            .scene
+            .modules()
+            .iter()
+            .find(|tile| tile.title == title)
+            .unwrap_or_else(|| panic!("{title}'s tile"));
+        let family = registry.resolve(part).expect("the part's descriptor").family;
+        assert_eq!(tile.icon, Some(family.icon()), "{title}");
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
 }
 
 /// No built-in tile cuts a port label or caption, and no two pieces of
@@ -320,10 +458,11 @@ fn no_built_in_tile_text_is_cut_or_overlaps() {
         let module = ModuleView {
             size: None,
             unknown: false,
+            voices: 1,
             id: 0,
             title: d.name.to_string(),
             hover: loom_canvas::HoverText::default(),
-            accent: family_colour(d.family),
+            icon: Some(d.family.icon()),
             position: Point::ORIGIN,
             inputs: d
                 .inputs
@@ -338,7 +477,7 @@ fn no_built_in_tile_text_is_cut_or_overlaps() {
             panel: panel_view(d),
         };
         let mut boxes: Vec<(String, loom_ui_core::Rect)> = Vec::new();
-        loom_canvas::for_each_tile_text(&module, |item| {
+        loom_canvas::for_each_tile_text(&module, &loom_style::DARK, |item| {
             if item.content.ends_with('…') {
                 problems.push(format!("{}: {} is cut", d.id, item.content));
             }
@@ -360,7 +499,7 @@ fn no_built_in_tile_text_is_cut_or_overlaps() {
             }
             boxes.push((item.content.to_string(), text));
         });
-        loom_canvas::for_each_tile_text(&module, |mut item| {
+        loom_canvas::for_each_tile_text(&module, &loom_style::DARK, |mut item| {
             let loom_canvas::TextKind::Caption(index) = item.kind else {
                 return;
             };
@@ -371,7 +510,7 @@ fn no_built_in_tile_text_is_cut_or_overlaps() {
             let caption = item.bounds();
             // An unusually long value exercises the full available width
             // regardless of the parameter's default or a user-defined range.
-            item.content = item.fit_value(&module, "100000000000.0 kHz");
+            item.content = item.fit_value(&module, &loom_style::DARK, "100000000000.0 kHz");
             let value = item.bounds();
             for (name, bounds) in boxes.iter().filter(|(_, bounds)| *bounds != caption) {
                 if value
@@ -519,7 +658,13 @@ fn envelope_preview_follows_parameter_edits() {
     let panel = panel_view(&loom_modules::env::ENVELOPE);
     assert_eq!(panel.widgets[0].label, "Shape");
     assert!(!panel.widgets[0].is_control());
-    assert!(matches!(panel.widgets[1].kind, WidgetViewKind::Segmented { .. }));
+    let mode = loom_modules::env::ENVELOPE
+        .panel
+        .widgets
+        .iter()
+        .position(|w| w.bind() == "mode")
+        .expect("Mode");
+    assert!(matches!(panel.widgets[mode].kind, WidgetViewKind::Segmented { .. }));
     let still_generation = values.generation();
     update_panel_values(&mut values, &parts.controller, &Hierarchy::flat(), &BTreeMap::new());
     assert_eq!(
@@ -545,7 +690,9 @@ fn the_eq_curve_uses_the_engines_sample_rate() {
         parts.controller.set_param_named(eq, "mid_gain", 12.0).unwrap();
         let mut values = PanelValues::new();
         update_panel_values(&mut values, &parts.controller, &Hierarchy::flat(), &BTreeMap::new());
-        values.get(eq.0, 0).unwrap().shape.clone()
+        values.get(eq.0, 0).unwrap().face.as_ref().unwrap().curves[0]
+            .points
+            .clone()
     };
     let (low, high) = (curve(44_100.0), curve(96_000.0));
     // At 20 kHz, the right edge of the curve, the bell measures 1.6 dB at
@@ -1109,4 +1256,315 @@ fn the_test_panel_widened_grows_only_its_far_edge_displays() {
             assert!(a.intersection(b).is_none(), "widgets {i} and {j} overlap");
         }
     }
+}
+
+/// Each signal type maps to its role, and through the style definition to
+/// the role table's colour, a different one for each type (visual-system.md,
+/// Signal colours and shapes; ADR-0054). `SignalType::colour` is gone: the
+/// colours live in the definition alone.
+#[test]
+fn each_signal_type_takes_its_role_colour() {
+    use loom_style::{DARK, SignalRole};
+    let expected = [
+        (SignalType::Audio, SignalRole::Audio, DARK.roles.audio),
+        (SignalType::Modulation, SignalRole::Modulation, DARK.roles.modulation),
+        (SignalType::Pitch, SignalRole::Pitch, DARK.roles.pitch),
+        (SignalType::Gate, SignalRole::Gate, DARK.roles.gate),
+        (SignalType::Phase, SignalRole::Phase, DARK.roles.phase),
+    ];
+    for (signal, role, colour) in expected {
+        assert_eq!(signal_role(signal), role, "{signal:?}");
+        assert_eq!(DARK.signal(signal_role(signal)), colour, "{signal:?}");
+    }
+    let hex = |c: loom_ui_core::Color| {
+        let byte = |v: f32| (v * 255.0).round() as u8;
+        [byte(c.r), byte(c.g), byte(c.b)]
+    };
+    let colours: Vec<[u8; 3]> = expected.iter().map(|(_, _, c)| hex(*c)).collect();
+    assert_eq!(
+        colours,
+        [
+            [0x35, 0xE6, 0xF5],
+            [0x83, 0x99, 0xFF],
+            [0xEC, 0x85, 0x4D],
+            [0xF6, 0xDE, 0x5F],
+            [0x91, 0x54, 0xF2]
+        ],
+        "the role table's values"
+    );
+    for (i, a) in colours.iter().enumerate() {
+        for b in &colours[i + 1..] {
+            assert_ne!(a, b, "each type its own colour");
+        }
+    }
+}
+
+/// Each signal type takes rule 2's jack shape: Audio a circle, Modulation a
+/// diamond, Pitch a pill, Gate a square, and Phase a ring with a hand
+/// (visual-system.md, Signal colours and shapes).
+#[test]
+fn each_signal_type_takes_its_jack_shape() {
+    for (signal, shape) in [
+        (SignalType::Audio, PortShape::Circle),
+        (SignalType::Modulation, PortShape::Diamond),
+        (SignalType::Pitch, PortShape::Pill),
+        (SignalType::Gate, PortShape::Square),
+        (SignalType::Phase, PortShape::PhaseRing),
+    ] {
+        assert_eq!(signal_shape(signal), shape, "{signal:?}");
+    }
+}
+
+/// Every port of an example patch's scene has the shape of its descriptor's
+/// signal type, so a swapped mapping or a port built another way shows; a
+/// port of an unknown module is drawn as a hollow circle in dim text, the
+/// shape and colour of no type (visual-system.md, Jacks).
+#[test]
+fn every_port_draws_its_types_shape() {
+    let mut app = crate::ui_test::open_app("polysynth.ron");
+    let missing = ModuleId(100);
+    app.session
+        .controller
+        .add_unknown_with_id(
+            missing,
+            loom_core::UnknownModule {
+                kind: "future.effect@1".into(),
+                params: BTreeMap::new(),
+                ranges: BTreeMap::new(),
+                inputs: vec!["in".into()],
+                outputs: vec!["out".into()],
+                parameters: Vec::new(),
+            },
+        )
+        .unwrap();
+    app.commit();
+    let scene = &app.session.scene;
+    let graph = app.session.controller.graph();
+    let mut seen = BTreeSet::new();
+    for module in scene.modules() {
+        let Some(node) = graph.node(ModuleId(module.id)).filter(|_| !module.unknown) else {
+            continue;
+        };
+        let sides = [
+            (
+                &module.inputs,
+                node.descriptor.inputs.iter().map(|p| p.signal).collect::<Vec<_>>(),
+            ),
+            (
+                &module.outputs,
+                node.descriptor.outputs.iter().map(|p| p.signal).collect(),
+            ),
+        ];
+        for (ports, signals) in sides {
+            for (port, signal) in ports.iter().zip(signals) {
+                assert_eq!(port.shape, signal_shape(signal), "module {} {}", module.id, port.label);
+                seen.insert(format!("{:?}", port.shape));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 5, "the patch shows every shape: {seen:?}");
+
+    let style = loom_style::DARK;
+    let unknown = scene.module(missing.0).expect("the unknown module's tile");
+    assert!(unknown.unknown);
+    let geometry = loom_canvas::scene_shapes(scene, &style);
+    for output in [false, true] {
+        let centre = scene
+            .port_position(loom_canvas::PortRef {
+                module: missing.0,
+                output,
+                index: 0,
+            })
+            .unwrap();
+        let jack = geometry
+            .iter()
+            .find(|s| {
+                let [x, y, w, h] = s.rect();
+                (x + w * 0.5 - centre.x).abs() < 1e-3 && (y + h * 0.5 - centre.y).abs() < 1e-3
+            })
+            .expect("a jack at the port");
+        assert_eq!(jack.border(), loom_ui::paint::packed(style.surfaces.text_dim));
+        assert_eq!(jack.fill()[3], 0.0, "hollow");
+        assert_eq!(jack.rect()[2], style.canvas.jack.circle, "a circle's size");
+        assert_eq!(jack.radius(), style.canvas.jack.circle * 0.5, "round");
+    }
+}
+
+/// One pointer target on a tile, as the target report lists it.
+struct Target {
+    /// The tile's title.
+    tile: String,
+    /// What it is: a port, a control, a piece of a control, a badge, the
+    /// grip.
+    what: String,
+    /// Where a press takes it, in world units, which are pixels at 100%.
+    hit: loom_ui_core::Rect,
+}
+
+/// Every pointer target on `m`, with the hit area a press finds.
+fn targets_of(scene: &loom_canvas::Scene, m: &loom_canvas::ModuleView) -> Vec<Target> {
+    use loom_canvas::WidgetViewKind as K;
+    let style = &loom_style::DARK;
+    let mut out = Vec::new();
+    let mut add = |what: String, hit| {
+        out.push(Target {
+            tile: m.title.clone(),
+            what,
+            hit,
+        })
+    };
+    for (i, port) in m.inputs.iter().enumerate() {
+        add(format!("input {}", port.label), m.port_row(false, i));
+    }
+    for (i, port) in m.outputs.iter().enumerate() {
+        add(format!("output {}", port.label), m.port_row(true, i));
+        if let Some(badge) = scene.badge_target(m.id, i) {
+            add(format!("badge of {}", port.label), badge);
+        }
+    }
+    if let Some(grip) = loom_canvas::grip_target(m) {
+        add("resize grip".into(), grip);
+    }
+    for (i, w) in m.panel.widgets.iter().enumerate() {
+        let Some(rect) = m.widget_bounds(i).filter(|_| w.is_control()) else {
+            continue;
+        };
+        match &w.kind {
+            K::Range { vertical, .. } => {
+                for (t, name) in [(0.25, "low"), (0.75, "high")] {
+                    add(
+                        format!("{} {name} handle", w.label),
+                        loom_canvas::range_handle_target(rect, *vertical, t, style),
+                    );
+                }
+            }
+            K::Radio { options } => {
+                for (o, option) in options.iter().enumerate() {
+                    let hit = loom_canvas::option_bounds(&w.kind, rect, o, style).expect("an option");
+                    add(format!("{} option {option}", w.label), hit);
+                }
+            }
+            K::Segmented { options, .. } => {
+                for (o, option) in options.iter().enumerate() {
+                    add(
+                        format!("{} segment {option}", w.label),
+                        loom_canvas::segment_target(rect, o, options.len(), style),
+                    );
+                }
+            }
+            _ => add(format!("{} control", w.label), rect),
+        }
+    }
+    out
+}
+
+/// The target report (visual-system.md, Module anatomy, Pointer targets;
+/// #495 Part 2): every pointer target of every built-in module, and of the
+/// `test.` modules for the widgets no built-in uses, is at least 24 × 24 px
+/// at 100% zoom: each port's row, control, piece of a control, badge, and
+/// grip. The list of exceptions is empty. Each tile lays out in the
+/// anatomy's order: header, port rows, panel. Run with `--nocapture` to
+/// print the table.
+#[test]
+fn every_pointer_target_is_at_least_24_px() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut rows = Vec::new();
+    for (patch, test_modules) in [
+        ("examples/dev/all-modules.ron", false),
+        ("examples/dev/test-widgets.ron", true),
+    ] {
+        let mut args = crate::tests::app_args();
+        args.patch = Some(root.join(patch));
+        args.test_modules = test_modules;
+        let app = crate::App::new(args);
+        let scene = &app.session.scene;
+        for m in scene.modules() {
+            rows.extend(targets_of(scene, m));
+            // The anatomy's order, top to bottom: the header, the port
+            // rows, then the panel (visual-system.md, Module anatomy).
+            let top = m.position.y + loom_canvas::HEADER;
+            let rows_end = top + m.rows() as f32 * loom_canvas::ROW;
+            for i in 0..m.panel.widgets.len() {
+                if let Some(rect) = m.widget_bounds(i) {
+                    assert!(rect.y >= rows_end, "{}: widget {i} above the port rows", m.title);
+                }
+            }
+            let ports = (0..m.inputs.len()).map(|i| m.port_row(false, i));
+            for row in ports.chain((0..m.outputs.len()).map(|i| m.port_row(true, i))) {
+                assert!(row.y >= top && row.y + row.height <= rows_end, "{}", m.title);
+            }
+        }
+    }
+    let small: Vec<String> = rows
+        .iter()
+        .filter(|t| t.hit.width < loom_canvas::TARGET || t.hit.height < loom_canvas::TARGET)
+        .map(|t| format!("{}: {} is {} × {}", t.tile, t.what, t.hit.width, t.hit.height))
+        .collect();
+    println!("| Tile | Target | Width | Height |\n|---|---|---|---|");
+    for t in &rows {
+        println!("| {} | {} | {} | {} |", t.tile, t.what, t.hit.width, t.hit.height);
+    }
+    assert!(small.is_empty(), "targets under 24 px:\n{}", small.join("\n"));
+}
+
+/// No tracked patch has two tiles that overlap, at its top level or inside
+/// any sub-patch, after the tiles grew: the example and test patches and
+/// the built-in library (visual-system.md, Module anatomy, the criterion on overlapping tiles).
+/// It covers the patches with saved positions and those the auto layout
+/// places.
+#[test]
+fn no_tracked_patch_has_overlapping_tiles() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["examples/patches", "examples/dev", "crates/loom-app/library"] {
+        for entry in std::fs::read_dir(root.join(dir)).expect("a patch folder") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_some_and(|e| e == "ron") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    assert!(files.len() > 10, "{files:?}");
+    let mut overlaps = Vec::new();
+    for file in &files {
+        let mut args = crate::tests::app_args();
+        args.patch = Some(file.clone());
+        args.test_modules = true;
+        let mut app = crate::App::new(args);
+        let mut levels = vec![loom_patch::ModulePath::root()];
+        while let Some(level) = levels.pop() {
+            if !level.is_root() {
+                let _ = app.send(crate::Message::OpenLevel(level.clone()));
+            }
+            let tiles = app.session.scene.modules();
+            for (i, a) in tiles.iter().enumerate() {
+                for b in &tiles[i + 1..] {
+                    if a.bounds()
+                        .intersection(b.bounds())
+                        .is_some_and(|r| r.width > 0.0 && r.height > 0.0)
+                    {
+                        overlaps.push(format!(
+                            "{}, level {:?}: {} overlaps {}",
+                            file.display(),
+                            level.0,
+                            a.title,
+                            b.title
+                        ));
+                    }
+                }
+                if a.hover.name.as_deref() == Some(loom_patch::SUBPATCH_KIND) {
+                    let lid = *app
+                        .session
+                        .hierarchy
+                        .path_of(ModuleId(a.id))
+                        .0
+                        .last()
+                        .expect("a local id");
+                    levels.push(level.child(lid));
+                }
+            }
+        }
+    }
+    assert!(overlaps.is_empty(), "{}", overlaps.join("\n"));
 }

@@ -10,6 +10,7 @@ use loom_ui_core::UiId;
 use serde::Serialize;
 
 pub(crate) mod access;
+pub(crate) mod chooser;
 pub(crate) mod ids;
 pub(crate) mod panel;
 
@@ -121,6 +122,9 @@ pub struct SubPatchRows {
     pub stereo_spread: bool,
     /// Stack: one spread row per exposed item.
     pub spread: Vec<SpreadRow>,
+    /// The **Add modulation…** button and its chooser, for the surface's
+    /// rows, when one takes a new assignment.
+    pub add: Option<chooser::AddModulation>,
 }
 
 /// A member of a layer or select, in the sub-patch inspector.
@@ -172,6 +176,9 @@ pub struct SlotRows {
     /// key (sub-patches.md, Slots; ui-layer.md, section 4).
     #[serde(skip)]
     pub rows_id: Option<UiId>,
+    /// The **Add modulation…** button and its chooser, for the part's
+    /// rows, when one takes a new assignment.
+    pub add: Option<chooser::AddModulation>,
 }
 
 /// A surface item's row on a sub-patch tile's inspector.
@@ -257,6 +264,10 @@ pub enum UnknownLink {
 pub struct ModuleRows {
     pub id: u32,
     pub name: String,
+    /// The family icon before the name, 16 px, decorative: the name's text
+    /// and the description say the family (visual-system.md, Module
+    /// families; round G, G27).
+    pub icon: &'static str,
     /// The module's kind and ID, under its name.
     pub kind: String,
     pub description: &'static str,
@@ -272,6 +283,14 @@ pub struct ModuleRows {
     /// clip** button: a display takes no keyboard focus (panels.md, Meter
     /// widget).
     pub resets_clip: bool,
+    /// True for a module whose face counts events, Divide's, which shows a
+    /// **Reset counts** button: a Tab stop that Enter and Space press, the
+    /// keyboard's way to the face's double-click (module-faces.md, Divide
+    /// near zero).
+    pub resets_counts: bool,
+    /// The **Add modulation…** button and its chooser, when a parameter
+    /// takes a new assignment.
+    pub add: Option<chooser::AddModulation>,
 }
 
 /// One port shown in the inspector.
@@ -286,6 +305,74 @@ pub struct PortRow {
     /// Signal kind and nominal range, such as "audio, -1 to 1", shown on
     /// the port's line.
     pub details: String,
+    /// Where it connects, in the canvas hover's words: "From Saw Out.",
+    /// "To SVF In and Scope In.", or for an unpatched input what it reads,
+    /// "Not connected, reads 0." (visual-system.md, The inspector).
+    pub connects: String,
+    /// Its jack, drawn first on its line as on the tile: its type's shape
+    /// and colour, filled when patched and hollow when not.
+    pub jack: JackView,
+}
+
+/// A port's jack as the inspector draws it (visual-system.md, The
+/// inspector, Ports).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JackView {
+    /// Its shape's name: `circle`, `diamond`, `pill`, `square`, or
+    /// `phase_ring`.
+    pub shape: &'static str,
+    /// Filled when the port is patched.
+    pub filled: bool,
+    /// Its colour as `#RRGGBB`: its signal's, or Phase's tint on a raised
+    /// fill.
+    pub colour: String,
+    /// The shape, for drawing.
+    #[serde(skip)]
+    pub kind: loom_style::JackShape,
+    /// The colour it is drawn in, the one `colour` names, so what is
+    /// painted and what the snapshot reports cannot differ.
+    #[serde(skip)]
+    pub paint: loom_ui_core::Color,
+}
+
+impl JackView {
+    /// The jack of a port carrying `signal`, `patched` or not, on a panel
+    /// fill, or a raised one when `raised`.
+    pub(crate) fn new(signal: loom_core::SignalType, patched: bool, raised: bool) -> Self {
+        let kind = crate::scene::signal_shape(signal);
+        let paint = jack_colour(crate::scene::signal_role(signal), raised);
+        Self {
+            shape: jack_shape_name(kind),
+            filled: patched,
+            colour: crate::snapshot::colour_text(paint),
+            kind,
+            paint,
+        }
+    }
+}
+
+/// The name of a jack's shape, as the snapshot gives it.
+fn jack_shape_name(shape: loom_style::JackShape) -> &'static str {
+    match shape {
+        loom_style::JackShape::Circle => "circle",
+        loom_style::JackShape::Diamond => "diamond",
+        loom_style::JackShape::Pill => "pill",
+        loom_style::JackShape::Square => "square",
+        loom_style::JackShape::PhaseRing => "phase_ring",
+    }
+}
+
+/// A jack's colour in the inspector: its signal's, and on a raised fill
+/// Phase's own tint, since the Phase colour is under 3:1 there; a role
+/// colour under its floor takes its own tint, never another hue
+/// (visual-system.md, The inspector, On a raised fill).
+pub(crate) fn jack_colour(role: loom_style::SignalRole, raised: bool) -> loom_ui_core::Color {
+    let style = crate::canvas::canvas_style();
+    if raised && role == loom_style::SignalRole::Phase {
+        style.roles.phase_text
+    } else {
+        style.signal(role)
+    }
 }
 
 /// One parameter.
@@ -403,8 +490,6 @@ pub enum ParamMode {
         control: ParamControl,
         /// One per assignment, in engine order.
         assignments: Vec<AssignmentRow>,
-        /// The **Add modulation** list, while it is open.
-        adding: Option<Vec<SourceRow>>,
     },
 }
 
@@ -770,8 +855,6 @@ impl App {
                 step: param::slider_step(spec),
                 control: ParamControl::of(spec, value),
                 assignments: self.assignment_rows(names, id, index),
-                adding: (!spec.options.shapes_graph && self.session.gestures.adding() == Some((id, index)))
-                    .then(|| self.sources(names, id, index)),
             }
         };
         let unused = (!d.is_shown(index, &node.params)).then(|| {
@@ -789,7 +872,8 @@ impl App {
                 None => "Not used in this mode".to_string(),
             }
         });
-        let shown = param::format(spec, value);
+        // The field keeps the value's precision for typing.
+        let shown = param::format_exact(spec, value);
         let field = (matches!(mode, ParamMode::Edit { .. }) && spec.options.choices.is_empty()).then(|| {
             match self
                 .session
@@ -1006,11 +1090,40 @@ impl App {
             .collect(),
             role_params,
             other_params,
+            add: None,
         })
     }
 
-    /// The inspector's content for the current selection.
+    /// The inspector's content for the current selection, with the tile's
+    /// **Add modulation…** button and chooser beside its rows.
     pub(crate) fn inspector_model(&self) -> Inspector {
+        let mut model = self.inspector_rows();
+        let graph = self.session.controller.graph();
+        let names = modulation::Names::new(graph, &self.session.hierarchy);
+        match &mut model {
+            Inspector::Module(m) => {
+                let rows = m.params.iter().map(|p| (m.id, p.label.to_string(), p));
+                m.add = self.add_modulation(&names, m.id, rows);
+            }
+            Inspector::SubPatch(s) => {
+                let rows = s.params.iter().map(|e| (e.module, e.label.clone(), &e.row));
+                s.add = self.add_modulation(&names, s.id, rows);
+            }
+            Inspector::Slot(s) => {
+                let rows = s
+                    .role_params
+                    .iter()
+                    .chain(&s.other_params)
+                    .map(|(label, module, row)| (*module, label.clone(), row));
+                s.add = self.add_modulation(&names, s.id, rows);
+            }
+            _ => {}
+        }
+        model
+    }
+
+    /// The inspector's rows for the current selection, before its chooser.
+    fn inspector_rows(&self) -> Inspector {
         let graph = self.session.controller.graph();
         let mut selected = self.session.selection.iter();
         let id = match (selected.next(), selected.next()) {
@@ -1108,6 +1221,7 @@ impl App {
                     copies: hierarchy.modes_of(ModuleId(id)).map_or(1, |m| m.copy_count()),
                     stereo_spread: hierarchy.modes_of(ModuleId(id)).is_some_and(|m| m.stereo_spread),
                     spread: spread_rows(hierarchy, ModuleId(id)),
+                    add: None,
                 });
             }
             Some(loom_patch::Tile::Slot(_)) => {
@@ -1189,6 +1303,7 @@ impl App {
         Inspector::Module(ModuleRows {
             id,
             name: names.module(ModuleId(id)),
+            icon: d.family.icon(),
             kind: format!("{} #{id}", d.kind()),
             description: d.description,
             resets_clip: d
@@ -1196,6 +1311,14 @@ impl App {
                 .widgets
                 .iter()
                 .any(|w| w.kind == WidgetKind::Meter && d.meter_display(w).is_none()),
+            resets_counts: d.panel.widgets.iter().any(|w| {
+                matches!(
+                    w.face_spec().map(|face| face.draws),
+                    Some(loom_core::FaceDraw::NumberLine {
+                        form: loom_core::LineForm::Quotient { .. }
+                    })
+                )
+            }),
             ports: d
                 .inputs
                 .iter()
@@ -1218,16 +1341,32 @@ impl App {
                         details.push_str(" · ");
                         details.push_str(&width);
                     }
+                    let reference = loom_canvas::PortRef {
+                        module: id,
+                        output,
+                        index: port,
+                    };
+                    let mut connects =
+                        crate::outline::port_neighbours(&self.session.patch_map.structure, reference, true);
+                    let patched = crate::outline::port_patched(&self.session.patch_map.structure, reference);
+                    if !output && !patched {
+                        connects = format!("Not connected, reads {}", p.default.text());
+                    }
+                    connects.push('.');
                     PortRow {
                         direction: if output { "Output" } else { "Input" },
                         label: p.label,
                         description: format!("{} Usually {min} to {max}.", p.description),
                         details,
+                        connects,
+                        // The inspector's port lines sit on the panel fill.
+                        jack: JackView::new(p.signal, patched, false),
                     }
                 })
                 .collect(),
             params,
             drives: self.drives(&names, id),
+            add: None,
         })
     }
 
@@ -1252,13 +1391,22 @@ impl App {
             .collect()
     }
 
-    /// Every output at this patch level, for **Add modulation**. One that
-    /// already drives the parameter cannot be picked.
-    fn sources(&self, names: &modulation::Names<'_>, module: u32, index: usize) -> Vec<SourceRow> {
+    /// Every output at the level of `tile`, for the assignment chooser on
+    /// the parameter `index` of `module`: the tile's own, or the inner
+    /// module a surface or a slot's row edits, which a source on the tile's
+    /// level assigns (sub-patches.md). One that already drives the
+    /// parameter cannot be picked.
+    pub(crate) fn sources(
+        &self,
+        names: &modulation::Names<'_>,
+        tile: u32,
+        module: u32,
+        index: usize,
+    ) -> Vec<SourceRow> {
         let graph = self.session.controller.graph();
         let hierarchy = &self.session.hierarchy;
-        // Only this level's modules: nothing crosses a level (rule 4).
-        let level = hierarchy.level_of(ModuleId(module));
+        // Only the tile's level's modules: nothing crosses a level (rule 4).
+        let level = hierarchy.level_of(ModuleId(tile));
         modulation::sources(graph)
             .into_iter()
             .filter(|source| hierarchy.level_of(source.module) == level)

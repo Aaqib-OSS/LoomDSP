@@ -1311,6 +1311,9 @@ fn a_script_reads_the_typed_field_from_the_snapshot() {
         .app_mut()
         .send(Message::Inspector(crate::inspector::Message::SelectModule(id.0)));
     ui.redraw();
+    // The SVF's tile is tall with its face: its knob may be below the view.
+    ui.centre_on(id.0);
+    ui.redraw();
     let at = ui.control(id.0, "cutoff");
     ui.move_to(at);
     ui.press();
@@ -1381,8 +1384,7 @@ fn a_script_drags_a_range_arc() {
     };
     let resonance = |ui: &crate::ui_test::Ui| ui.app().session.controller.graph().node(ModuleId(4)).unwrap().params[1];
     let (before, value) = (depth(&ui), resonance(&ui));
-    // On the ring beside the knob: its centre is a grid step below the
-    // top of its cell, and the ring is about 12 units out.
+    // On the depth ring beside the knob.
     let index = ui
         .app()
         .session
@@ -1408,7 +1410,8 @@ fn a_script_drags_a_range_arc() {
         .unwrap();
     assert_eq!(index, 1);
     let rect = ui.app().session.scene.module(4).unwrap().widget_bounds(widget).unwrap();
-    let ring = Point::new(rect.center_x() + 12.0, rect.y + loom_canvas::GRID - 1.0);
+    let (centre, radius) = loom_canvas::knob_range_ring(rect, &loom_style::DARK);
+    let ring = Point::new(centre.x + radius, centre.y);
     let from = ui.canvas().to_window(ring);
     let line = format!(
         r#"{{"cmd": "drag", "from": [{}, {}], "to": [{}, {}], "steps": 6, "modifiers": ["shift"]}}"#,
@@ -1571,8 +1574,10 @@ fn a_search_answers_locate_and_refuses_a_missing_screenshot_target() {
     };
     let answer = ask(&mut ui, "4:cutoff", AfterSearch::Locate).unwrap().unwrap();
     assert!(answer["width"].as_f64().unwrap() > 0.0);
+    // A folder of its own, so no test writes into the crate.
+    let dir = TempDir::new("control-locate-shot");
     let then = AfterSearch::Screenshot {
-        path: PathBuf::from("unused.png"),
+        path: dir.join("unused.png"),
         margin: 4.0,
     };
     let error = ask(&mut ui, "4:nope", then.clone()).unwrap().unwrap_err();
@@ -3571,7 +3576,7 @@ fn save_commits_a_draft_or_says_why_not() {
     let refused = dir.0.join("refused.ron");
     let line = serde_json::json!({ "cmd": "save", "path": refused }).to_string();
     let error = run(&mut app, &line).unwrap_err();
-    assert!(error.starts_with("Not saved: "), "{error}");
+    assert!(error.starts_with("Patch not saved: "), "{error}");
     assert!(!refused.exists(), "nothing written");
     assert!(app.session.value_draft.is_some(), "the draft is kept");
 }

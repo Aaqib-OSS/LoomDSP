@@ -34,12 +34,19 @@ impl CanvasModel<'_> {
         if state.focus_first && focused.is_some() {
             return focused;
         }
+        // The resize grip, where a press would take it: the same test as
+        // the press and the cursor, so a control in the grip's corner keeps
+        // its own hover text.
+        if let Some(tile) = state.cursor.and_then(|world| self.resize_at(state, world)) {
+            return Some(HoverTarget::Grip(tile.id));
+        }
         match state.hover {
             // A port in hit range wins over a label under the pointer, even
             // another port's label. That port has the hover ring, and a
             // press starts a cable from it, so the hover text must name it
             // too.
             Some(Hit::Port(port)) => Some(HoverTarget::Port(port)),
+            Some(Hit::Handle { module, widget, handle }) => Some(HoverTarget::Handle(module, widget, handle)),
             Some(Hit::Widget { module, widget }) if self.is_control(module, widget) => {
                 // Each edge of an XY pad has its parameter's hover text.
                 let second = state
@@ -58,11 +65,15 @@ impl CanvasModel<'_> {
             Some(Hit::Module(id)) => state
                 .cursor
                 .and_then(|world| {
+                    // A light or meter is not drawn at the header-and-jacks
+                    // step, but on the focused tile, so it shows no hover
+                    // text there, as it takes no press (handle.rs).
                     let display = self
                         .scene
                         .module(id)
+                        .filter(|_| self.steps(state).of(id) != Detail::HeaderAndJacks)
                         .and_then(|m| m.display_at(world))
-                        .filter(|&widget| self.has_hover_text(id, widget))
+                        .filter(|&widget| self.has_hover_text(state, id, widget))
                         .map(|widget| HoverTarget::Control(id, widget));
                     // The header names the module's family (ADR-0029).
                     let title = self
@@ -72,7 +83,7 @@ impl CanvasModel<'_> {
                         .map(|_| HoverTarget::Title(id));
                     // Text is drawn above every tile, so a port label that
                     // shows over this tile's header hovers before the title.
-                    tile_text::port_label_at(self.scene, world)
+                    tile_text::port_label_at(self.scene, self.style, world)
                         .map(HoverTarget::Port)
                         .or(display)
                         .or(title)
@@ -84,11 +95,16 @@ impl CanvasModel<'_> {
 
     /// True for controls, and for lights and meters with a description
     /// (port-and-parameter-text.md, Display values).
-    pub(super) fn has_hover_text(&self, module: u32, widget: usize) -> bool {
+    pub(super) fn has_hover_text(&self, state: &CanvasInput, module: u32, widget: usize) -> bool {
         self.scene
             .module(module)
             .and_then(|m| m.panel.widgets.get(widget))
-            .is_some_and(|w| w.is_control() || !w.hover.description.is_empty())
+            .is_some_and(|w| {
+                w.is_control()
+                    || !w.hover.description.is_empty()
+                    || (self.reduced_motion && w.is_snapshot())
+                    || state.is_simplified(module, widget)
+            })
     }
 
     /// The pinned output, while its badge shows. A pin on an output that
@@ -105,20 +121,20 @@ impl CanvasModel<'_> {
     /// so it is checked first, as `press` does: there a press drags depth,
     /// and the cursor says so (modulation.md, Arc drag).
     pub(super) fn hover_interaction(&self, state: &CanvasInput) -> Cursor {
-        if state.cursor.is_some_and(|point| self.resize_at(point).is_some()) {
+        if state.cursor.is_some_and(|point| self.resize_at(state, point).is_some()) {
             return Cursor::ResizeDiagonal;
         }
         let on_range = state
             .hover
             .zip(state.cursor)
-            .and_then(|(hit, world)| self.depth_drag_at(&hit, world));
+            .and_then(|(hit, world)| self.depth_drag_at(state, &hit, world));
         if let Some((module, widget, part)) = on_range {
             if matches!(self.widget_kind(module, widget), Some(WidgetViewKind::XyPad { .. })) {
                 return drag_cursor(&ValueDrag::xy_axis(
                     self.scene
                         .module(module)
                         .and_then(|m| m.widget_bounds(widget))
-                        .map_or(Rect::default(), xy_area),
+                        .map_or(Rect::default(), |rect| xy_area(rect, self.style)),
                     part,
                     state.camera.zoom,
                 ));
@@ -127,6 +143,7 @@ impl CanvasModel<'_> {
         }
         match state.hover {
             Some(Hit::Port(_) | Hit::Badge(_)) => Cursor::Pointer,
+            Some(Hit::Handle { .. }) => Cursor::Crosshair,
             Some(Hit::Widget { module, widget }) => match self.widget_kind(module, widget) {
                 Some(WidgetViewKind::XyPad { .. }) => Cursor::Crosshair,
                 Some(WidgetViewKind::Range { .. }) => drag_cursor(&self.value_drag(module, widget, state.camera.zoom)),
@@ -172,14 +189,20 @@ impl CanvasModel<'_> {
     /// lights and meters have a value line: their current value, which the
     /// app writes as the widget's text (port-and-parameter-text.md, Display
     /// values). A control's value shows on the control itself.
-    pub(crate) fn hover_content(&self, target: HoverTarget) -> Option<(&str, &HoverText, Option<&str>, Rect)> {
+    pub(crate) fn hover_content(
+        &self,
+        state: &CanvasInput,
+        target: HoverTarget,
+    ) -> Option<(&str, &HoverText, Option<&str>, Rect)> {
         match target {
             HoverTarget::Port(port) => {
                 let view = self.scene.port(port)?;
                 let at = self.scene.port_position(port)?;
+                // The jack's size is layout, from the one definition.
+                let (width, height) = loom_style::DARK.jack_size(view.shape);
                 let marker = Rect::new(
-                    Point::new(at.x - PORT_RADIUS, at.y - PORT_RADIUS),
-                    Size::new(2.0 * PORT_RADIUS, 2.0 * PORT_RADIUS),
+                    Point::new(at.x - width * 0.5, at.y - height * 0.5),
+                    Size::new(width, height),
                 );
                 // An output's hover text goes above its badge too, so it
                 // does not cover the count (#249).
@@ -219,6 +242,25 @@ impl CanvasModel<'_> {
                         module.widget_bounds(widget)?,
                     ));
                 }
+                // A still snapshot says why it is still (module-faces.md,
+                // Reduced motion, The age label says why).
+                if self.reduced_motion && view.is_snapshot() {
+                    return Some((
+                        &view.label,
+                        &view.hover,
+                        Some(crate::Trace::REDUCED_MOTION),
+                        module.widget_bounds(widget)?,
+                    ));
+                }
+                // A face the frame budget stepped down says so (rule 5).
+                if state.is_simplified(id, widget) {
+                    return Some((
+                        &view.label,
+                        &view.hover,
+                        Some(crate::SIMPLIFIED_WHY),
+                        module.widget_bounds(widget)?,
+                    ));
+                }
                 let value = (!view.is_control())
                     .then(|| self.values.and_then(|v| v.get(id, widget)))
                     .flatten()
@@ -226,11 +268,30 @@ impl CanvasModel<'_> {
                     .filter(|text| !text.is_empty());
                 Some((&view.label, &view.hover, value, module.widget_bounds(widget)?))
             }
+            HoverTarget::Handle(id, widget, handle) => {
+                let module = self.scene.module(id)?;
+                let face = module.panel.widgets.get(widget)?.face()?;
+                let twin = face.handles.get(handle)?.axes.first()?.twin;
+                let view = module.panel.widgets.get(twin)?;
+                let value = self
+                    .values
+                    .and_then(|v| v.get(id, twin))
+                    .map(|v| v.text.as_str())
+                    .filter(|text| !text.is_empty());
+                let (_, layout, place) = self
+                    .face_parts(id, widget)
+                    .and_then(|(f, layout, value)| value.handles.get(handle).map(|p| (f, layout, *p)))?;
+                Some((&view.label, &view.hover, value, layout.handle_rect(place)))
+            }
             HoverTarget::Title(id) => {
                 let module = self.scene.module(id)?;
                 let tile = module.bounds();
                 let header = Rect::new(tile.position(), Size::new(tile.width, HEADER));
                 Some((&module.title, &module.hover, None, header))
+            }
+            HoverTarget::Grip(id) => {
+                let grip = crate::scene::grip_target(self.scene.module(id)?)?;
+                Some((crate::hover::GRIP_TEXT, &crate::hover::GRIP_HOVER, None, grip))
             }
         }
     }

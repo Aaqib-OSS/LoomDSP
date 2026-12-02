@@ -30,14 +30,18 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
     app.session.unknown_positions.insert(99, (None, (0.0, 0.0)));
     app.session.sizes.insert(added.0, (4, 4));
     app.session.mode_key.push((99, 0, 1));
-    app.session.gestures.toggle_adding((added.0, 0));
+    app.session.gestures.set_chooser(crate::gestures::Chooser {
+        tile: added.0,
+        param: 0,
+        source: 0,
+    });
     app.session.value_draft = Some(controls::ValueDraft {
         module: added.0,
         index: 0,
         draft: loom_canvas::TypedDraft::new("1".to_string(), |_| Ok(())),
     });
     app.focus = Some(crate::patch_info::tags_part());
-    app.session.lights.insert((added.0, 0), 1.0);
+    app.session.lights.insert((added.0, 0, 0), 1.0);
     app.session.run_driven = true;
     app.session.meter_levels.insert(ProbeId(99), live::Level::default());
     app.session.clip_holds.reset((added.0, 0));
@@ -94,6 +98,9 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
         updates: _,
         unfocused: _,
         pressed_elsewhere: _,
+        // How the last input moved focus: the window's, not the patch's.
+        focus_by_key: _,
+        focus_left_by_key: _,
         canvas_keys: _,
         // The `Ui` harness's.
         message_log: _,
@@ -127,6 +134,10 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
         dev_tools,
         // Set only on the screenshot path, which never replaces the patch.
         still: _,
+        // The run's, not the patch's: a measured run opens there once.
+        opening: _,
+        // The window's: the setting outlives every patch.
+        motion_seen: _,
         // Set and taken within one `update`.
         pending_shortcut: _,
         // The window's, so it stays, but the tiles' node IDs are dropped.
@@ -156,6 +167,8 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
         control_frame_asked: _,
         // The window's: a new patch's scopes are drawn at the same scale.
         window_scale: _,
+        // The window's: its fonts are the same for every patch.
+        toolbar_width: _,
         // The window's: a dialog's answer may itself replace the patch, and
         // what waited is taken before it does (`dialogs.rs`).
         waiting: _,
@@ -196,9 +209,20 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
         // Rebuilt from the new patch, as the scene is.
         values: _,
         lights,
+        face_ranges,
+        band_rings,
+        // A step boundary: whichever patch, the next dot steps on time.
+        live_step: _,
         meter_levels,
         clip_holds,
+        count_resets,
+        line_lasts,
+        // A step boundary, as for the live dots.
+        line_step: _,
+        // The rings' held steps, rebuilt from the readings.
+        ring_steps: _,
         traces,
+        face_traces,
         carrying,
         full_traces,
         visible_displays,
@@ -232,14 +256,17 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
     assert!(unknown_positions.is_empty());
     assert!(sizes.is_empty());
     assert!(!mode_key.contains(&(99, 0, 1)));
-    assert_eq!(gestures.adding(), None);
+    assert_eq!(gestures.chooser(), None);
     assert!(linked_before.is_none());
     assert!(value_draft.is_none());
     assert!(lights.is_empty());
+    assert!(face_ranges.is_empty() && band_rings.is_empty());
     assert!(!run_driven);
     assert!(meter_levels.is_empty());
     assert_eq!(clip_holds.resets((added.0, 0)), 0);
+    assert!(count_resets.is_empty() && line_lasts.is_empty());
     assert!(traces.get(added.0, 0).is_none());
+    assert!(face_traces.get(added.0, 0).is_none());
     assert!(carrying.is_empty());
     assert!(*full_traces);
     assert!(visible_displays.is_empty());

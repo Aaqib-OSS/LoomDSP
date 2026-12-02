@@ -104,15 +104,17 @@ mod window;
 pub use app::{App, Context, Deadline, InputState, TabStep, WindowSpec};
 pub use custom::{
     AccessRequest, AccessValue, Custom, CustomEvent, CustomKind, CustomNode, CustomNodes, FramePlan, FrameStep,
-    LIVE_INTERVAL, Moment, Out, Used,
+    FrameTime, LIVE_INTERVAL, Moment, Out, Used,
 };
 #[cfg(feature = "gpu")]
 pub use custom::{CustomGpu, Gpu, GpuFrame, Pass};
 pub use draw::Panels;
 pub use driver::{Driver, Paste, Written};
 pub use effect::{ClipboardText, ClipboardWritten, Effect, Effects};
-pub use element::{Align, Element, Inline, Length, Looks, Padding, Placement, ScrollStyle, ShadowStyle, StateLook};
-pub use event::{AccessEvent, DriverEvent, Graphics, Ime, WindowEvent, WindowState};
+pub use element::{
+    Align, Element, IconLook, Inline, Length, Looks, MarkSize, Padding, Placement, ScrollStyle, ShadowStyle, StateLook,
+};
+pub use event::{AccessEvent, DriverEvent, Graphics, Ime, Motion, WindowEvent, WindowState};
 pub use field::FieldEvent;
 pub use focus::{AccessNodes, FocusStep, RingStyle};
 pub use hint::HintStyle;
@@ -121,7 +123,7 @@ pub use layout::Layout;
 pub use pointer::Heard;
 pub use runtime::{Counts, Next, Runtime};
 pub use select::{Select, SelectStyle};
-pub use slider::{Drag, Fill, SlidePhase, Slider};
+pub use slider::{Drag, Fill, SlidePhase, Slider, SliderLook};
 pub use still::Still;
 pub use view::{Layer, View};
 pub use waker::{Wake, Waker};

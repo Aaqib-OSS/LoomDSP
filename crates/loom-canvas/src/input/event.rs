@@ -157,6 +157,15 @@ pub enum CanvasEvent {
         /// Index in the module's panel widgets.
         widget: usize,
     },
+    /// A double-click on a face away from its handles: the face's own
+    /// action, where its archetype gives one, such as Divide's reset of its
+    /// counts (module-faces.md, Divide near zero).
+    FaceDoubleClicked {
+        /// Module ID.
+        module: u32,
+        /// Index in the module's panel widgets.
+        widget: usize,
+    },
     /// A double-click on a meter: clear its clip light and its peak hold.
     ResetMeter {
         /// Module ID.
@@ -183,6 +192,15 @@ pub enum CanvasEvent {
         widget: usize,
         /// Up or right. Down or left is false.
         high: bool,
+    },
+    /// S on a focused face: the app posts the face's whole line, with every
+    /// live value as it is now, as a status message (module-faces.md,
+    /// Reading a face's whole state). Sent once per press, never on repeat.
+    ReadFace {
+        /// Module ID.
+        module: u32,
+        /// The face's index in the module's panel widgets.
+        widget: usize,
     },
     /// Reset a control to its parameter's default (double-click).
     ResetControl {
@@ -280,6 +298,15 @@ pub enum CanvasEvent {
     /// key, a click, a request, or the control going away. It is not an
     /// edit.
     FocusChanged(Option<(u32, usize)>),
+    /// The handle picked inside the focused face changed, or none is
+    /// picked; sent after `FocusChanged` when both change. The tree
+    /// reports the handle's slider as the focused part (module-faces.md,
+    /// Its accessibility nodes).
+    HandleFocused(Option<usize>),
+    /// The frame budget stepped the first moving face down, or the last
+    /// one back up: true while any face is simplified, so the app's status
+    /// line says so (module-faces.md, rule 5).
+    FacesSimplified(bool),
     /// The typed value field opened, closed, or changed without changing controls.
     TypedFieldChanged,
     /// The gesture ended. It is always sent after a start, also when the

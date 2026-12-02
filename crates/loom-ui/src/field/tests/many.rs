@@ -386,6 +386,10 @@ impl Notes {
 }
 
 impl App for Notes {
+    fn hint_style(&self) -> crate::HintStyle {
+        crate::app::tests::hint_style()
+    }
+
     type Message = Note;
 
     fn update(&mut self, message: Note, cx: &Context<'_, Note>) -> Effects<Note> {
@@ -415,7 +419,7 @@ impl App for Notes {
                     ..crate::access::States::default()
                 };
                 let mut parts = vec![
-                    Element::text_area(text.clone(), STYLE)
+                    Element::text_area(text.clone(), STYLE, 0.0)
                         .key("area")
                         .width(Length::Fixed(160.0))
                         .access(Access::new(Role::TextInput, "Authors, one per line").states(states)),
@@ -428,7 +432,7 @@ impl App for Notes {
                             .access(Access::new(Role::Button, "Next").action(crate::access::Action::Click)),
                     ),
                     Some(After::Field) => parts.push(
-                        Element::field("", STYLE)
+                        Element::field("", STYLE, 0.0)
                             .key("next")
                             .width(Length::Fixed(160.0))
                             .access(Access::new(Role::TextInput, "Next")),

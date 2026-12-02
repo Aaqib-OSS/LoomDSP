@@ -11,8 +11,7 @@
 
 use crate::offscreen::Offscreen;
 use loom_canvas::{
-    Camera, CanvasInput, CanvasModel, FrameCache, MAX_ZOOM, MIN_ZOOM, Palette, PanelValues, PortRef, Scene, Still,
-    StillDrag,
+    Camera, CanvasInput, CanvasModel, FrameCache, MAX_ZOOM, MIN_ZOOM, PanelValues, PortRef, Scene, Still, StillDrag,
 };
 use loom_core::{AssignmentId, Controller, ModuleId, OutputRef};
 use loom_ui_core::{Point, Size};
@@ -41,13 +40,13 @@ pub(crate) struct Physical {
 pub struct Options {
     /// Draw one frame of the canvas to this PNG file and exit, without a
     /// window, audio, or MIDI.
-    #[arg(long, value_name = "PNG", groups = ["image", "focusable_output"])]
+    #[arg(long, value_name = "PNG", groups = ["image", "focusable_output", "camera"])]
     pub screenshot: Option<std::path::PathBuf>,
     /// Draw one frame of the whole window to this PNG file and exit,
     /// without a window, audio, or MIDI. With --select, the inspector shows
     /// the selected modules. The canvas options below apply to the canvas
     /// inside it.
-    #[arg(long, value_name = "PNG", groups = ["image", "inspect", "focusable_output"])]
+    #[arg(long, value_name = "PNG", groups = ["image", "inspect", "focusable_output", "camera"])]
     pub screenshot_window: Option<std::path::PathBuf>,
     /// Image size in logical pixels, as WIDTHxHEIGHT. The default is
     /// 1280x800 for the canvas and the app's window size, 1440x900, for the
@@ -59,13 +58,15 @@ pub struct Options {
     #[arg(long, value_name = "FACTOR", default_value_t = 1.0, value_parser = positive, requires = "image")]
     pub scale: f32,
     /// Zoom, in screen pixels per world unit. Without it, the whole patch
-    /// fits in the image.
-    #[arg(long, value_name = "ZOOM", value_parser = positive, requires = "image")]
+    /// fits in the image. With --measure, the zoom the run opens at, the
+    /// default zoom without it.
+    #[arg(long, value_name = "ZOOM", value_parser = positive, requires = "camera")]
     pub zoom: Option<f32>,
     /// Point at the centre of the image, as X,Y in world units, or as
     /// MODULE:NAME like --pointer. Without it, the pointer, or else the
-    /// centre of the focused module, or else of the patch.
-    #[arg(long, value_name = "X,Y|MODULE:NAME", requires = "image")]
+    /// centre of the focused module, or else of the patch. With --measure,
+    /// where the run opens.
+    #[arg(long, value_name = "X,Y|MODULE:NAME", requires = "camera")]
     pub center: Option<Pointer>,
     /// Give one control keyboard focus, as MODULE:PARAM (for example
     /// 4:cutoff). It draws as after a Tab press: the module selected, the
@@ -343,6 +344,8 @@ pub fn run(args: &crate::Args, path: &Path) -> Result<(), String> {
         &BTreeMap::new(),
         &crate::clip::ClipHolds::default(),
         shown.dragging,
+        None,
+        &crate::faces::FaceReadings::default(),
     );
     let physical = physical_size(logical, options.scale)?;
     let selection = shown.selected.into_iter().collect();
@@ -403,7 +406,7 @@ pub(crate) fn window_pixels(app: crate::App, offscreen: &mut Offscreen, logical:
     let text = std::cell::RefCell::new(loom_ui::paint::Typesetter::new());
     let mut runtime = window_runtime(app, logical, scale, &text);
     let (_, mut panels) = runtime.parts();
-    offscreen.window(&mut panels, &text, logical, scale)
+    offscreen.window(&mut panels, &text, logical, scale, None)
 }
 
 /// `app` in a headless runtime with a window `logical` pixels at `scale`,
@@ -574,6 +577,20 @@ fn pick_up(controller: &mut Controller, target: &Named) -> Result<(PortRef, bool
 
 /// The world point of a named control, port, light, or meter's centre,
 /// looked up in the order of rule 10 (`crate::targets`).
+/// The world point `pointer` names: itself, or the centre of what a
+/// MODULE:NAME finds. For `--center` on a measured run as on an image.
+pub(crate) fn world_point(
+    controller: &Controller,
+    hierarchy: &loom_patch::Hierarchy,
+    scene: &Scene,
+    pointer: &Pointer,
+) -> Result<Point, String> {
+    match pointer {
+        Pointer::World(point) => Ok(*point),
+        Pointer::Named(target) => find_point(controller, hierarchy, scene, target),
+    }
+}
+
 fn find_point(
     controller: &Controller,
     hierarchy: &loom_patch::Hierarchy,
@@ -647,10 +664,10 @@ pub fn render(
     scale: f32,
 ) -> Result<Vec<u8>, String> {
     let mut offscreen = Offscreen::new().ok_or(NO_GPU)?;
-    let palette = Palette::default();
+    let style = crate::canvas::canvas_style();
     let model = CanvasModel::new(scene, selection)
         .values(values)
-        .palette(palette)
+        .style(style)
         .still(still);
     // The canvas's own state, started from the still frame, as the element
     // starts it; no panel is built, since the image is the canvas alone.
@@ -660,7 +677,7 @@ pub fn render(
     let bounds = loom_ui_core::Rect::new(Point::ORIGIN, logical);
     let drawing = input.drawing(&model, bounds, &cache);
     offscreen
-        .canvas((size.width, size.height), scale, palette.background, &drawing)
+        .canvas((size.width, size.height), scale, style.surfaces.canvas, &drawing)
         .ok_or_else(|| NO_READ_BACK.to_string())
 }
 

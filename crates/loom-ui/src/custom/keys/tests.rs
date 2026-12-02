@@ -120,6 +120,10 @@ struct Rolls {
 }
 
 impl App for Rolls {
+    fn hint_style(&self) -> crate::HintStyle {
+        crate::app::tests::hint_style()
+    }
+
     type Message = Message;
 
     fn update(&mut self, message: Message, _cx: &Context<'_, Message>) -> Effects<Message> {
@@ -159,7 +163,7 @@ impl App for Rolls {
                 stop("before"),
                 if target { roll.focus_target() } else { roll.focusable() },
                 stop("after"),
-                Element::field("", STYLE)
+                Element::field("", STYLE, 0.0)
                     .key("name")
                     .width(Length::Fixed(200.0))
                     .access(Access::new(Role::TextInput, "Name")),

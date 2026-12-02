@@ -323,6 +323,7 @@ impl<A: App> Runtime<A> {
                 bounds: self.customs.bounds(id)?,
                 now: self.pointer.now?,
                 modifiers: self.pointer.modifiers,
+                frame: self.customs.frame(id),
             };
             Some(self.customs.cursor(&self.app, id, &moment).unwrap_or_default())
         };
@@ -454,6 +455,15 @@ impl<A: App> Runtime<A> {
     /// whose panel closed, or that a layout took away, no longer counts.
     pub fn focused_field(&self) -> Option<&UiId> {
         self.focus.id().filter(|id| self.panels.fields.has(id))
+    }
+
+    /// Edits the window's text fields with the interface family set in the
+    /// system's monospace one, from the next layout on. Call it before the
+    /// first layout. A test that records the window with the fixed text
+    /// measure twice, once like this and once with the system's own fonts,
+    /// and gets the same picture, shows no field box reads a font.
+    pub fn edit_fields_in_monospace(&mut self) {
+        self.panels.fields.edit_in_monospace();
     }
 
     /// Every focus stop of the runtime's elements, in focus order, as last
@@ -2599,6 +2609,7 @@ impl<A: App> Runtime<A> {
                 self.panels().cancel_capture();
                 redraw = self.end_pointer_holds();
             }
+            WindowEvent::Motion(motion) => self.window.motion = *motion,
             WindowEvent::Hidden(false)
             | WindowEvent::CloseRequested
             | WindowEvent::FileDropped(_)
@@ -2660,6 +2671,7 @@ impl<A: App> Runtime<A> {
             customs: Some(&self.customs),
             ids: Some(&self.access.ids),
             focus_waits: self.focus.wanted.is_some(),
+            by_key: self.focus.by_key,
         };
         let effects = self.app.update(message, &cx);
         let mut redraw = false;

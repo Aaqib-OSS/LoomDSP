@@ -338,8 +338,10 @@ fn help_text_lists_every_canvas_shortcut() {
         "Space or Enter",
         "Escape clears control focus",
         "Space toggles Run",
-        "Cmd/Ctrl+0",
-        "F or Home",
+        "Cmd+0 (Ctrl+0)",
+        "Cmd+= or Cmd++",
+        "Cmd+- (Ctrl+-)",
+        "Home or F",
         "press Escape",
         "Cmd/Ctrl+C",
         "V pastes",
@@ -359,15 +361,14 @@ fn window_text_meets_wcag_minimum_contrast() {
     let pairs = [
         ("theme text on background", crate::style::TEXT),
         ("quiet text on background", crate::style::QUIET),
-        ("warning text on background", crate::style::WARNING_TEXT),
-        ("alarm text on background", crate::style::ERROR_TEXT),
+        ("warning and alarm text on background", crate::style::ERROR_TEXT),
     ];
     for (name, text) in pairs {
-        let ratio = loom_canvas::contrast_ratio(text, crate::style::PANEL_FILL);
+        let ratio = loom_style::measure::contrast_ratio(text, crate::style::PANEL_FILL);
         assert!(
-            ratio >= loom_canvas::MIN_TEXT_CONTRAST,
+            ratio >= loom_style::floors::TEXT_CONTRAST,
             "{name}: {ratio:.2}:1 is below {}:1",
-            loom_canvas::MIN_TEXT_CONTRAST
+            loom_style::floors::TEXT_CONTRAST
         );
     }
 }
@@ -521,7 +522,11 @@ fn adding_from_the_browser_is_one_undo_step_at_the_snapped_point() {
     assert_eq!(app.session.controller.graph().nodes().count(), before + 1);
     let id = *app.session.selection.iter().next().expect("the new module is selected");
     assert_eq!(app.session.selection.len(), 1);
-    assert_eq!(app.session.positions[&id], (252.0, 132.0));
+    // The pointer, snapped to the nearest grid corner.
+    assert_eq!(
+        app.session.positions[&id],
+        (17.0 * loom_canvas::GRID, 9.0 * loom_canvas::GRID)
+    );
 
     app.undo();
     assert_eq!(app.session.controller.graph().nodes().count(), before);
@@ -688,6 +693,19 @@ fn a_drop_on_a_toggle_or_radio_moves_one_step() {
     }
 }
 
+/// Opens the inspector's chooser of `tile` with the parameter `index` of
+/// that module chosen, as the button and a click on its option do.
+fn open_chooser_on(app: &mut App, tile: u32, index: usize) {
+    use crate::inspector::chooser::Message as Chooser;
+    let chooser = |message| Message::Modulation(crate::modulation::Message::Chooser(message));
+    let _ = app.send(chooser(Chooser::Toggle { tile }));
+    let param = app
+        .shown_add_modulation()
+        .and_then(|add| add.params.iter().position(|p| p.module == tile && p.index == index))
+        .expect("the parameter takes an assignment");
+    let _ = app.send(chooser(Chooser::Param { tile, param }));
+}
+
 /// **Add modulation** makes the same assignment as a drop, from a list
 /// of every output in module order, where outputs that already drive
 /// the parameter cannot be picked.
@@ -705,17 +723,15 @@ fn add_modulation_matches_a_drop() {
     sorted.sort();
     assert_eq!(sources, sorted, "module order, then port order");
 
-    let _ = app.send(Message::Modulation(crate::modulation::Message::AddModulation {
-        module: filter.0,
-        index: cutoff,
-    }));
-    assert_eq!(app.session.gestures.adding(), Some((filter.0, cutoff)));
+    let _ = app.send(Message::Inspector(crate::inspector::Message::SelectModule(filter.0)));
+    open_chooser_on(&mut app, filter.0, cutoff);
+    assert!(app.session.gestures.chooser().is_some());
     let _ = app.send(Message::Modulation(crate::modulation::Message::Assign {
         source,
         module: filter.0,
         index: cutoff,
     }));
-    assert_eq!(app.session.gestures.adding(), None);
+    assert_eq!(app.session.gestures.chooser(), None);
     let picked = assignments(&app);
     assert!(modulation::exists(
         app.session.controller.graph(),
@@ -1197,7 +1213,10 @@ fn duplicate_from_the_keyboard_is_one_step_offset_by_two_grid_units() {
     assert_eq!(step_name(&app).as_deref(), Some("duplicate 2 modules"));
     let first = *app.session.selection.iter().next().unwrap();
     assert_ne!(first, sine.0);
-    assert_eq!(app.session.positions[&first], (24.0, 24.0));
+    assert_eq!(
+        app.session.positions[&first],
+        (2.0 * loom_canvas::GRID, 2.0 * loom_canvas::GRID)
+    );
     app.undo();
     assert_eq!(app.session.controller.graph().nodes().count(), before);
 }
@@ -1546,7 +1565,7 @@ fn the_watcher_sends_a_moving_reduction_meter() {
     let entry = watch
         .lights
         .iter()
-        .position(|entry| entry.light == (dynamics.0, meter))
+        .position(|entry| entry.light == (dynamics.0, meter, 0))
         .unwrap();
     let readings = |watch: &lights::OnScreen| watch.read().iter().map(|&(_, r)| r).collect::<Vec<f32>>();
     let ranges: Vec<_> = watch.lights.iter().map(|entry| entry.range).collect();
@@ -1575,7 +1594,7 @@ fn a_meter_says_its_value_past_its_range() {
     app.commit();
     let d = app.session.controller.graph().node(dynamics).unwrap().descriptor;
     let meter = d.panel.widgets.iter().position(|w| w.binds("reduction")).unwrap();
-    let _ = app.send(Message::Lights(vec![((dynamics.0, meter), -60.0)]));
+    let _ = app.send(Message::Lights(vec![((dynamics.0, meter, 0), -60.0)].into()));
     let widget = tile_widget(&app, dynamics, meter);
     assert_eq!(widget.position, 0.0);
     assert_eq!(widget.text, "Reduction: -60.0 dB");
@@ -2328,6 +2347,7 @@ fn removed_probes_lose_their_levels() {
             rms: 0.5,
             peak: 0.6,
             right: None,
+            last: 0.0,
         };
         let _ = app.send(Message::Meters(vec![(probe, level)]));
         assert_eq!(app.session.meter_levels.len(), 1);
@@ -2361,10 +2381,7 @@ fn the_snapshot_shows_the_inspector_rows() {
         enabled: false,
     }));
     let _ = app.send(Message::Inspector(crate::inspector::Message::SelectModule(filter.0)));
-    let _ = app.send(Message::Modulation(crate::modulation::Message::AddModulation {
-        module: filter.0,
-        index: cutoff,
-    }));
+    open_chooser_on(&mut app, filter.0, cutoff);
 
     let snapshot = app.ui_snapshot();
     assert_eq!(snapshot.undo.as_deref(), Some("change modulation"));
@@ -2374,10 +2391,7 @@ fn the_snapshot_shows_the_inspector_rows() {
     assert_eq!(rows.name, "SVF");
     let row = &rows.params[cutoff];
     assert_eq!(row.label, "Cutoff");
-    let inspector::ParamMode::Edit {
-        assignments, adding, ..
-    } = &row.mode
-    else {
+    let inspector::ParamMode::Edit { assignments, .. } = &row.mode else {
         panic!("not in learn mode");
     };
     let (env_out, sine_out) = ("Envelope: Out".to_string(), "Sine: Out".to_string());
@@ -2386,9 +2400,12 @@ fn the_snapshot_shows_the_inspector_rows() {
         .map(|a| (a.source.as_str(), a.depth_text.as_str(), a.enabled))
         .collect();
     assert_eq!(shown, vec![(&*env_out, "+25%", true), (&*sine_out, "+25%", false)]);
-    let pickable: Vec<_> = adding
+    let pickable: Vec<_> = rows
+        .add
         .as_ref()
-        .expect("Add modulation is open")
+        .and_then(|add| add.open.as_ref())
+        .expect("the chooser is open")
+        .sources
         .iter()
         .map(|s| (s.name.as_str(), s.enabled))
         .collect();

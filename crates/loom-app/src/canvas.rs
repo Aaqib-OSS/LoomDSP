@@ -124,6 +124,9 @@ pub(crate) struct CanvasElement {
     keys_seen: u64,
     /// The moment of the last call, from which a sync is due at once.
     last_now: Option<Instant>,
+    /// The number of the canvas's last frame handed to the frame budget,
+    /// so each frame's time is handed once.
+    measured: Option<u64>,
     /// The modifier keys the canvas was last told of: the host gives the
     /// held keys with each moment, and the canvas hears a change as an
     /// event of its own.
@@ -149,6 +152,8 @@ struct FocusKey {
     level: u64,
     selection: Vec<u32>,
     control: Option<(u32, usize)>,
+    /// The handle picked inside a focused face: its slider is the part.
+    handle: Option<usize>,
     port: Option<loom_canvas::PortRef>,
     typed: Option<(u32, usize)>,
     covered: bool,
@@ -173,6 +178,7 @@ impl CanvasElement {
             pressed_elsewhere: app.pressed_elsewhere,
             keys_seen: app.canvas_keys.last,
             last_now: None,
+            measured: None,
             modifiers: loom_ui_core::Modifiers::NONE,
             ticked: None,
             focused: std::cell::RefCell::new(None),
@@ -190,6 +196,7 @@ impl CanvasElement {
             level: app.session.level_key,
             selection: app.session.selection.iter().copied().collect(),
             control: app.a11y.focus(),
+            handle: app.a11y.handle,
             port: app.session.outline.focus_port,
             typed,
             covered: !app.pointer_reaches_window(),
@@ -232,6 +239,12 @@ impl CanvasElement {
     #[cfg(any(test, feature = "test-ui"))]
     pub(crate) fn input(&self) -> &CanvasInput {
         &self.input
+    }
+
+    /// The canvas's frame cache, for a test that reads what a frame built.
+    #[cfg(any(test, feature = "test-ui"))]
+    pub(crate) fn cache(&self) -> &FrameCache {
+        &self.cache
     }
 
     /// Syncs the canvas with the app: tells it the window lost the keys,
@@ -312,6 +325,13 @@ impl Custom<App> for CanvasElement {
         let model = app.canvas_model();
         let at = canvas_moment(moment);
         self.last_now = Some(moment.now);
+        // The shell timed the canvas's last frame: with the units that
+        // frame built, the frame budget learns what a unit costs
+        // (ui-layer.md, section 3, rule 9).
+        if let Some(frame) = moment.frame.filter(|frame| Some(frame.number) != self.measured) {
+            self.measured = Some(frame.number);
+            self.input.frame_measured(frame.took, self.cache.built());
+        }
         // The held modifiers first, so a Shift drag is fine from its first
         // move.
         let mut reaction = Reaction::default();
@@ -355,6 +375,17 @@ impl Custom<App> for CanvasElement {
         merge(&mut reaction, heard);
         for event in reaction.events {
             out.send(Message::Canvas(event));
+        }
+        // A key the canvas takes moves its focus or its selection by the
+        // keyboard: a selected tile shows the focus ring (`:focus-visible`).
+        // A command shortcut it takes, such as paste, moves no focus, so the
+        // latest press still decides (visual-system.md, When each shows). A
+        // pointer press clears it wherever it lands (`press_messages`).
+        if reaction.taken
+            && let CustomEvent::Key(loom_ui_core::KeyEvent::Pressed { modifiers, .. }) = event
+            && !modifiers.shortcut()
+        {
+            out.send(Message::InputKind { key: true });
         }
         if reaction.redraw {
             out.redraw();
@@ -547,8 +578,10 @@ impl CustomGpu<App> for CanvasElement {
             .drag
             .get_or_insert_with(|| CanvasRenderer::new(gpu.device, gpu.format));
         let relative = |point: Point| Point::new(point.x / line.zoom, point.y / line.zoom);
+        let style = app.canvas_model().drawn_style();
+        let colour = style.signal(line.signal);
         let cable =
-            loom_canvas::Cable::new(relative(line.start), relative(line.at), line.colour, line.colour, false).focused();
+            loom_canvas::Cable::new(relative(line.start), relative(line.at), colour, colour, false, style).focused();
         renderer.prepare_cable(gpu.device, gpu.queue, cable, line.zoom, gpu.target);
     }
 
@@ -564,13 +597,23 @@ impl CustomGpu<App> for CanvasElement {
     }
 }
 
+/// The style the canvas draws with, which the app's own reads of the
+/// canvas's geometry (where a part of a control is, for a screen reader or
+/// a script) take too, so they land where the canvas draws. While there is
+/// one theme it is the compiled dark one, the canvas model's default.
+pub(crate) fn canvas_style() -> &'static loom_style::Style {
+    &loom_style::DARK
+}
+
 /// The cable an output drag shows across the window: from its port to the
 /// pointer, in window logical pixels, with the canvas's zoom.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DragLine {
     pub(crate) start: Point,
     pub(crate) at: Point,
-    pub(crate) colour: loom_ui_core::Color,
+    /// The signal the dragged output carries, drawn in its colour from
+    /// the style the canvas draws with.
+    pub(crate) signal: loom_style::SignalRole,
     pub(crate) zoom: f32,
 }
 
@@ -647,9 +690,31 @@ impl App {
         Some(DragLine {
             start: drag.start,
             at,
-            colour: port.colour,
+            signal: port.signal,
             zoom: drag.zoom,
         })
+    }
+
+    /// The tile the keyboard focus is on: the one selected tile, while the
+    /// last input that moved the focus or the selection was a key or a
+    /// screen reader, the canvas holds the runtime's focus, and no port of
+    /// it is followed. A control on it that has the focus takes the ring
+    /// itself (one ring at a time), which the canvas sees.
+    pub(crate) fn focused_tile(&self) -> Option<u32> {
+        let mut selected = self.session.selection.iter();
+        let (Some(&tile), None) = (selected.next(), selected.next()) else {
+            return None;
+        };
+        let shows = self.focus_by_key && self.canvas_has_focus() && self.session.outline.focus_port.is_none();
+        shows.then_some(tile)
+    }
+
+    /// The port the keys follow, whose row draws the focus ring: on the
+    /// same terms as [`App::focused_tile`], the last move was by key and
+    /// the canvas holds the runtime's focus (visual-system.md, Jacks).
+    pub(crate) fn focused_port(&self) -> Option<loom_canvas::PortRef> {
+        let port = self.session.outline.focus_port?;
+        (self.focus_by_key && self.canvas_has_focus()).then_some(port)
     }
 
     /// The canvas's model: what it shows now, built from the app's state.
@@ -657,10 +722,15 @@ impl App {
         use crate::edits::ArrowGroup;
         use loom_canvas::EditGroupView;
         let mut model = CanvasModel::new(&self.session.scene, &self.session.selection)
+            .style(canvas_style())
+            .focused_tile(self.focused_tile())
+            .focused_port(self.focused_port())
             .display_scale(self.window_scale)
+            .reduced_motion(self.motion_reduced())
             .values(&self.session.values)
             .window_drag_line(self.session.gestures.assign_drag().is_some())
             .traces(&self.session.traces)
+            .newest(&self.session.face_traces)
             .activity(
                 self.session
                     .carrying
@@ -675,6 +745,7 @@ impl App {
             .browser_key(self.browser_key)
             .focus_policy(self.canvas_focus_policy())
             .focus_request(self.a11y.focus_request().0, self.a11y.focus_request().1)
+            .focus_handle(self.a11y.focus_handle)
             .edit_group(match self.session.edits.arrow_group() {
                 // A screen reader's group waits as a released arrow group
                 // does, so the canvas is shown both as an open group: it
@@ -698,6 +769,9 @@ impl App {
             .learn(self.session.learn.shown());
         if let Some(still) = self.still {
             model = model.still(still);
+        }
+        if let Some((zoom, centre)) = self.opening {
+            model = model.opening(zoom, centre);
         }
         model
     }

@@ -466,6 +466,11 @@ impl App {
         {
             self.session.outline.last_inspector = Some(part.clone());
             self.session.outline.inspector_action = None;
+            // The row the chooser opens on: a press on a row's control
+            // edits it, and a key's focus marks it (visual-system.md, The
+            // inspector, the assignment chooser).
+            let by_key = self.window_now.by_key;
+            self.note_row_part(&part.clone(), by_key);
         }
         // The question's highlight is the runtime's focus on an answer
         // (row 3b), so a Tab the runtime moved takes it along.
@@ -563,7 +568,7 @@ impl App {
             return Some(row.value);
         }
         let node = self.session.controller.graph().node(ModuleId(module))?;
-        Some(crate::param::format(&node.spec(index)?, *node.params.get(index)?))
+        Some(crate::param::format_exact(&node.spec(index)?, *node.params.get(index)?))
     }
 
     /// The part of this parameter's value field, as the inspector shows it,
@@ -708,6 +713,8 @@ impl App {
             return;
         }
         self.session.edits.touch(module, index);
+        // An edited row is the one the chooser opens on.
+        self.note_param_edit(module, index);
         self.sync_audio_input();
         self.refresh_values();
     }

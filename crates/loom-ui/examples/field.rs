@@ -21,6 +21,7 @@ const STYLE: TextStyle = TextStyle {
     size: 13.0,
     line_height: 1.25,
     weight: Weight::Regular,
+    tabular: false,
 };
 
 /// What the example app does.
@@ -50,13 +51,35 @@ fn field_id() -> UiId {
     reason = "`View::panel_with` hands the builder its model, a `String`, by reference"
 )]
 fn form(name: &String) -> Element {
-    Element::column([Element::field(name.clone(), STYLE)
+    Element::column([Element::field(name.clone(), STYLE, 0.0)
         .key("name")
         .width(Length::Fixed(200.0))
         .access(Access::new(Role::TextInput, "Name"))])
 }
 
 impl App for Example {
+    /// This example is a host of its own, not LoomDSP, so it writes its own
+    /// hover text look: dark text on a light box.
+    fn hint_style(&self) -> loom_ui::HintStyle {
+        loom_ui::HintStyle {
+            text: loom_ui_core::TextStyle {
+                size: 12.0,
+                line_height: 1.3,
+                weight: loom_ui_core::Weight::Regular,
+                tabular: false,
+            },
+            colour: loom_ui_core::Color::rgb(0.1, 0.1, 0.1),
+            background: loom_ui_core::Color::rgb(0.95, 0.95, 0.95),
+            border: loom_ui_core::Color::rgb(0.6, 0.6, 0.6),
+            border_width: 1.0,
+            radius: 4.0,
+            padding: 6.0,
+            max_width: 480.0,
+            gap: 2.0,
+            margin: 4.0,
+        }
+    }
+
     type Message = Message;
 
     fn update(&mut self, message: Message, _cx: &Context<'_, Message>) -> Effects<Message> {

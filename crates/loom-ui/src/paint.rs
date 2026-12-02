@@ -34,6 +34,7 @@ use loom_ui_core::{Color, Point, Rect, Size};
 mod atlas;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod icon;
 mod list;
 #[cfg(feature = "gpu")]
 mod plan;
@@ -43,13 +44,15 @@ mod typesetter;
 
 #[cfg(feature = "gpu")]
 pub use gpu::{INSTANCE_ATTRIBUTES, InstanceBuffer, PaintCounts, PaintRenderer, SHAPE_ATTRIBUTES};
+pub use icon::{MAX_ICON_SIDE, icon_coverage};
 pub use list::{ListPainter, PaintList};
 #[cfg(feature = "gpu")]
 pub(crate) use plan::scissor;
 #[cfg(feature = "gpu")]
 pub use plan::{Shape, Target, packed};
+
 pub use typesetter::Typesetter;
-pub(crate) use typesetter::{editing_contexts, properties, span_of};
+pub(crate) use typesetter::{editing_contexts, monospace_fonts, properties, span_of};
 
 // The style and the measuring trait live in `loom-ui-core`, so the layout
 // measures text with the same types (docs/design/ui-layer.md, section 1).
@@ -91,6 +94,18 @@ pub struct PanelStyle {
     pub track: Color,
     /// How a check box looks (section 5, rule 17).
     pub check: CheckLook,
+    /// A radio mark's sizes; its colour is [`PanelStyle::mark`].
+    pub radio: RadioLook,
+}
+
+/// A radio mark's sizes, in logical pixels: its ring's width, and the dot
+/// inside a chosen one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadioLook {
+    /// The ring's width.
+    pub ring: f32,
+    /// The dot's size.
+    pub dot: f32,
 }
 
 /// How a check box looks: an off box is its edge, and an on box is filled,
@@ -105,6 +120,14 @@ pub struct CheckLook {
     pub fill: Color,
     /// The check mark on an on box's fill.
     pub mark: Color,
+    /// The width of an off box's edge, and of an on box's border. It is a
+    /// mark, so the host gives at least its mark width.
+    pub border: f32,
+    /// The box's corner radius.
+    pub radius: f32,
+    /// The check mark's stroke width; a select's drawn marks are three
+    /// quarters of it.
+    pub stroke: f32,
 }
 
 /// How text sits on its anchor, left to right.
@@ -166,6 +189,10 @@ pub struct Quad {
     pub border_width: f32,
     /// The radius of the corners.
     pub radius: f32,
+    /// How far the box is turned about its centre, in radians, clockwise
+    /// on screen. 0 for an upright box; a diamond is a square turned by a
+    /// quarter of a half turn.
+    pub angle: f32,
 }
 
 impl Quad {
@@ -177,8 +204,46 @@ impl Quad {
             border: Color::TRANSPARENT,
             border_width: 0.0,
             radius,
+            angle: 0.0,
         }
     }
+
+    /// The same box turned by `angle` radians about its centre.
+    #[must_use]
+    pub fn turned(mut self, angle: f32) -> Self {
+        self.angle = angle;
+        self
+    }
+}
+
+/// A vector icon: path data on a square grid, a stroke path and a fill
+/// path, drawn in one colour (ui-layer.md, section 8, rule 11). The fill
+/// path is filled by the even-odd rule, so a closed shape inside another
+/// is a hole. The host gives the drawings; `loom-ui` holds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VectorIcon {
+    /// SVG path data stroked with round caps and joins. Empty for none.
+    pub stroke: &'static str,
+    /// SVG path data filled by the even-odd rule. Empty for none.
+    pub fill: &'static str,
+}
+
+/// One icon to paint: where, how large, in what colour, and how wide its
+/// stroke is, in the host's logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IconRun {
+    /// The drawing.
+    pub icon: VectorIcon,
+    /// The units across its path data's square grid.
+    pub grid: f32,
+    /// The square it fills: its top left corner and its side.
+    pub rect: Rect,
+    /// The width of its stroke, the same at every size.
+    pub stroke: f32,
+    /// Its one colour.
+    pub colour: Color,
+    /// Nothing is painted outside this rectangle.
+    pub clip: Rect,
 }
 
 /// A straight mark between two points in logical pixels.
@@ -242,6 +307,9 @@ pub trait Painter {
     fn segment(&mut self, segment: Segment);
     /// Paints one soft shadow.
     fn shadow(&mut self, shadow: Shadow);
+    /// Paints one icon. Every painter says what it does with one, so a
+    /// new painter cannot drop icons without saying so.
+    fn icon(&mut self, icon: &IconRun);
     /// Starts a layer: everything until [`end_layer`](Self::end_layer) is
     /// over everything painted before, text included, and is cut to
     /// `clip`. A floating part uses it, so its box covers the text under
@@ -254,6 +322,50 @@ pub trait Painter {
     fn mark(&mut self, mark: Mark) {
         let _ = mark;
     }
+    /// Where a single-line text field's parts go, for a painter that sets
+    /// text by a measure of its own rather than a font's, so they sit on
+    /// the text it sets. `None`, the default, keeps the field editor's own
+    /// geometry, which sets text with the same fonts as the window's
+    /// painter (ui-layer.md, section 8, rule 9).
+    fn field_geometry(&mut self, field: &FieldText<'_>) -> Option<FieldGeometry> {
+        let _ = field;
+        None
+    }
+}
+
+/// A single-line text field as [`Painter::field_geometry`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldText<'a> {
+    /// The text it shows, with any text being composed.
+    pub text: &'a str,
+    /// How its text is set.
+    pub style: TextStyle,
+    /// Where its selection started, as a byte offset into the text.
+    pub anchor: usize,
+    /// Where its caret is, the selection's moving end, as a byte offset.
+    pub focus: usize,
+    /// The text being composed, as byte offsets, if any.
+    pub preedit: Option<(usize, usize)>,
+    /// The width its text shows in.
+    pub width: f32,
+    /// The room it keeps between its caret and either edge as it scrolls.
+    pub caret_margin: f32,
+}
+
+/// Where a text field's parts go, each from the start of its text.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FieldGeometry {
+    /// How far its text is slid left, to keep the caret in view.
+    pub scroll: f32,
+    /// The width of its text on one line.
+    pub text_width: f32,
+    /// The selected part's boxes: none when the selection is a caret.
+    pub selection: Vec<Rect>,
+    /// The caret: its left edge and its line's top and height. None while
+    /// something is selected.
+    pub caret: Option<Rect>,
+    /// The boxes of the text being composed, for its underline.
+    pub preedit: Vec<Rect>,
 }
 
 /// Paints and measures with one object, so the size an element lays a box

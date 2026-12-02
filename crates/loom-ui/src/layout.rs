@@ -247,6 +247,10 @@ pub(crate) struct Record {
     pub(crate) select: Option<Box<crate::select::Select>>,
     /// For a drawn mark: which.
     pub(crate) glyph: Option<crate::select::Glyph>,
+    /// For an icon: how it is drawn.
+    pub(crate) icon: Option<crate::element::IconLook>,
+    /// For a drawing: its boxes, from its top left corner.
+    pub(crate) drawing: Option<Vec<crate::paint::Quad>>,
     /// For a custom element: its kind ([`Element::custom`]).
     pub(crate) custom: Option<crate::CustomKind>,
     /// For a link inside a rich text: its bytes in its parent's text. It
@@ -344,6 +348,8 @@ pub(crate) struct TextPaint<'a> {
     /// Its words are the live value table's, and `text` is its sample
     /// ([`crate::Element::live_text`]).
     pub(crate) live: bool,
+    /// How far inside a field's box its caret stays when it scrolls.
+    pub(crate) caret_margin: f32,
 }
 
 /// What a leaf's node holds: a text, or a slot.
@@ -424,6 +430,8 @@ pub(crate) struct TextLeaf {
     field: bool,
     /// A field's placeholder and its colour.
     placeholder: Option<(String, Color)>,
+    /// How far inside a field's box its caret stays when it scrolls.
+    caret_margin: f32,
     /// The size on one line, for text that does not wrap.
     line: Option<Size>,
     /// The last sizes of wrapping text, by the width it was given (`None`
@@ -974,6 +982,7 @@ impl Layout {
                 quiet: leaf.quiet,
                 placeholder: leaf.placeholder.as_ref().map(|(text, colour)| (text.as_str(), *colour)),
                 live: leaf.live,
+                caret_margin: leaf.caret_margin,
             }),
             Leaf::Slot { .. } => None,
         }
@@ -1048,6 +1057,14 @@ impl Layout {
             Kind::Glyph(glyph) => Some(glyph),
             _ => None,
         };
+        let icon = match element.kind {
+            Kind::Icon(look) => Some(look),
+            _ => None,
+        };
+        let drawing = match &element.kind {
+            Kind::Drawing(quads) => Some(quads.clone()),
+            _ => None,
+        };
         let custom = match element.kind {
             Kind::Custom(kind) => Some(kind),
             _ => None,
@@ -1104,6 +1121,7 @@ impl Layout {
                     live,
                     field: false,
                     placeholder: None,
+                    caret_margin: 0.0,
                     line: None,
                     wrapped: [None; WRAPPED_SIZES],
                     inset,
@@ -1115,6 +1133,7 @@ impl Layout {
                 style: text_style,
                 many,
                 placeholder,
+                caret_margin,
             } => {
                 // A text area wraps to its width, as a wrapping text does, so
                 // it grows with its lines.
@@ -1129,6 +1148,7 @@ impl Layout {
                     live: false,
                     field: true,
                     placeholder,
+                    caret_margin,
                     line: None,
                     wrapped: [None; WRAPPED_SIZES],
                     inset,
@@ -1247,6 +1267,8 @@ impl Layout {
             check,
             select,
             glyph,
+            icon,
+            drawing,
             custom,
             inline: None,
             words: Vec::new(),
@@ -1358,6 +1380,8 @@ impl Layout {
             check: None,
             select: None,
             glyph: None,
+            icon: None,
+            drawing: None,
             custom: None,
             inline: Some(link.range),
             words: Vec::new(),
@@ -1445,7 +1469,9 @@ fn style(element: &Element, around: Parent) -> Style {
         | Kind::RadioMark { .. }
         | Kind::Slider(_)
         | Kind::CheckMark { .. }
-        | Kind::Glyph(_) => {}
+        | Kind::Glyph(_)
+        | Kind::Icon(_)
+        | Kind::Drawing(_) => {}
     }
     if element.wrap {
         style.flex_wrap = FlexWrap::Wrap;

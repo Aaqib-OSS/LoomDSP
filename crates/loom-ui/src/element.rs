@@ -208,6 +208,12 @@ pub struct ScrollStyle {
     /// One line of the panel's body text, in logical pixels: the up and
     /// down arrows move this far, and a wheel's line three times this.
     pub line: f32,
+    /// The shortest the thumb gets, so a long content still has a thumb a
+    /// pointer can grab.
+    pub min_thumb: f32,
+    /// The room past the focus ring that a focus move leaves in view
+    /// (section 5, rule 12).
+    pub spare: f32,
 }
 
 impl ScrollStyle {
@@ -271,15 +277,16 @@ impl Looks {
     }
 }
 
-/// The size of a radio's round mark, in logical pixels.
-const RADIO_MARK: f32 = 14.0;
-
-/// The room between a radio's mark and its label.
-const RADIO_GAP: f32 = 6.0;
-
-/// The size of a check box's box, in logical pixels (ui-layer.md, section
-/// 5, rule 17).
-const CHECK_BOX: f32 = 14.0;
+/// The size of a radio's round mark or a check box's box, and the room
+/// between it and its label, in logical pixels, which the host gives from
+/// its style tokens (ui-layer.md, section 5, rule 17).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkSize {
+    /// The mark's or the box's size.
+    pub size: f32,
+    /// The room between it and its label.
+    pub gap: f32,
+}
 
 /// What kind of element it is.
 #[derive(Debug, Clone, PartialEq)]
@@ -324,6 +331,9 @@ pub(crate) enum Kind {
         many: bool,
         /// What it shows while it is empty, and in which colour.
         placeholder: Option<(String, Color)>,
+        /// How far inside its box the caret stays when it scrolls
+        /// ([`Element::caret_margin`]).
+        caret_margin: f32,
     },
     /// A window onto its one child, which scrolls up and down inside it
     /// ([`Element::scroll`]).
@@ -351,6 +361,10 @@ pub(crate) enum Kind {
     Select(Box<crate::select::Select>),
     /// A drawn mark: a select's, or a chosen option's tick.
     Glyph(crate::select::Glyph),
+    /// A vector icon ([`Element::icon`]).
+    Icon(IconLook),
+    /// Boxes the host draws ([`Element::drawing`]).
+    Drawing(Vec<crate::paint::Quad>),
     /// Empty space.
     Space,
     /// The place of another panel, named by its key.
@@ -648,13 +662,20 @@ impl Element {
     /// app's: whenever a layout shows a text other than the field's, the
     /// field takes it, so an edit the app does not take goes back
     /// (ui-layer.md, section 8, rule 2).
-    pub fn field(text: impl Into<String>, style: TextStyle) -> Self {
+    ///
+    /// `caret_margin` is how far inside its box, in logical pixels, its
+    /// caret stays when its text slides, so the caret never sits on the
+    /// field's edge (section 8, rule 7). The host gives it from its tokens,
+    /// as it gives a check box its [`MarkSize`](crate::MarkSize), so no
+    /// field is built without one.
+    pub fn field(text: impl Into<String>, style: TextStyle, caret_margin: f32) -> Self {
         let mut field = Self::new(
             Kind::Field {
                 text: text.into(),
                 style,
                 many: false,
                 placeholder: None,
+                caret_margin,
             },
             Vec::new(),
         );
@@ -675,13 +696,15 @@ impl Element {
     /// and leave its height to shrink. Enter inserts a line break, Tab
     /// leaves it, and the arrow keys move by line. A pasted text keeps its
     /// line breaks. It never commits: only focus leaving it ends editing.
-    pub fn text_area(text: impl Into<String>, style: TextStyle) -> Self {
+    /// `caret_margin` is as for [`Element::field`].
+    pub fn text_area(text: impl Into<String>, style: TextStyle, caret_margin: f32) -> Self {
         let mut area = Self::new(
             Kind::Field {
                 text: text.into(),
                 style,
                 many: true,
                 placeholder: None,
+                caret_margin,
             },
             Vec::new(),
         );
@@ -762,24 +785,27 @@ impl Element {
         group
     }
 
-    /// A radio named `label`, set in `style`, chosen when `selected`, for
-    /// [`Element::radio_group`]. A press on it, or a key that chooses it,
-    /// reaches the app as [`App::clicked`](crate::App::clicked) on the next
-    /// turn; the app keeps which one is chosen. It needs a key.
-    pub fn radio(label: impl Into<String>, style: TextStyle, selected: bool) -> Self {
+    /// A radio named `label`, set in `style`, chosen when `selected`, its
+    /// mark sized by `mark`, for [`Element::radio_group`]. A press on it, or
+    /// a key that chooses it, reaches the app as
+    /// [`App::clicked`](crate::App::clicked) on the next turn; the app keeps
+    /// which one is chosen. It needs a key.
+    pub fn radio(label: impl Into<String>, style: TextStyle, selected: bool, mark: MarkSize) -> Self {
         let label = label.into();
+        let size = mark.size;
         // The mark sits on the middle of the label's first line.
-        let lift = ((style.size * style.line_height - RADIO_MARK) / 2.0).max(0.0);
-        let mark = Self::new(Kind::RadioMark { selected }, Vec::new())
-            .width(Length::Fixed(RADIO_MARK))
-            .height(Length::Fixed(RADIO_MARK));
-        let mark = Self::column([mark]).padding(Padding {
+        let lift = ((style.size * style.line_height - size) / 2.0).max(0.0);
+        let mark_element = Self::new(Kind::RadioMark { selected }, Vec::new())
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size));
+        let gap = mark.gap;
+        let mark = Self::column([mark_element]).padding(Padding {
             top: lift,
             ..Padding::default()
         });
         let words = Self::column([Self::text(label.clone(), style)]);
         let mut radio = Self::new(Kind::Radio, vec![mark, words]);
-        radio.spacing = RADIO_GAP;
+        radio.spacing = gap;
         radio.focusable = true;
         radio.access = Some(
             Access::new(crate::access::Role::RadioButton, label)
@@ -806,34 +832,36 @@ impl Element {
     pub fn slider(slider: crate::slider::Slider) -> Self {
         let mut element = Self::new(Kind::Slider(slider), Vec::new())
             .width(Length::FILL)
-            .height(Length::Fixed(crate::slider::TARGET));
+            .height(Length::Fixed(slider.look().target));
         element.focusable = true;
         element
     }
 
     /// A check box named `label`, set in `style`, checked when `on`
-    /// (ui-layer.md, section 5, rule 17): a 14 px box beside its label,
-    /// with a 1 px edge when off and filled with its check mark when on,
-    /// in the panel style's check box look (`PanelStyle::check`). A press on the box or the label toggles it and takes no
+    /// (ui-layer.md, section 5, rule 17): a box `mark.size` across beside
+    /// its label, `mark.gap` from it, with its edge when off and filled
+    /// with its check mark when on, in the panel style's check box look
+    /// (`PanelStyle::check`). A press on the box or the label toggles it and takes no
     /// focus; Space toggles it when it has focus (section 6, rule 11). Each
     /// toggle reaches the app as [`App::clicked`](crate::App::clicked) on
     /// the next turn, and a screen reader's Click through
     /// [`App::accessibility_event`](crate::App::accessibility_event), as a
     /// button's does. The app keeps whether it is on. It needs a key.
-    pub fn checkbox(label: impl Into<String>, style: TextStyle, on: bool) -> Self {
+    pub fn checkbox(label: impl Into<String>, style: TextStyle, on: bool, mark: MarkSize) -> Self {
         let label = label.into();
+        let (size, gap) = (mark.size, mark.gap);
         // The box sits on the middle of the label's first line.
-        let lift = ((style.size * style.line_height - CHECK_BOX) / 2.0).max(0.0);
+        let lift = ((style.size * style.line_height - size) / 2.0).max(0.0);
         let mark = Self::new(Kind::CheckMark { on }, Vec::new())
-            .width(Length::Fixed(CHECK_BOX))
-            .height(Length::Fixed(CHECK_BOX));
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size));
         let mark = Self::column([mark]).padding(Padding {
             top: lift,
             ..Padding::default()
         });
         let words = Self::column([Self::text(label.clone(), style)]);
         let mut checkbox = Self::new(Kind::CheckBox, vec![mark, words]);
-        checkbox.spacing = RADIO_GAP;
+        checkbox.spacing = gap;
         checkbox.focusable = true;
         checkbox.access = Some(
             Access::new(crate::access::Role::CheckBox, label)
@@ -858,7 +886,7 @@ impl Element {
         let children = crate::select::select_children(&select);
         let mut element = Self::new(Kind::Select(Box::new(select)), children)
             .width(Length::FILL)
-            .spacing(6.0)
+            .spacing(style.mark_gap)
             .padding(Padding {
                 top: style.padding_y,
                 bottom: style.padding_y,
@@ -873,11 +901,41 @@ impl Element {
         element
     }
 
-    /// A drawn mark, [`crate::select::MARK`] square.
-    pub(crate) fn glyph(glyph: crate::select::Glyph) -> Self {
+    /// A vector icon, `size` logical pixels square, in `look` (ui-layer.md,
+    /// section 8, rule 11). It has no node of its own: an icon always sits
+    /// beside the word it stands for, which a screen reader reads, so the
+    /// icon is decorative, as WAI-ARIA's `presentation` role makes an image
+    /// whose meaning the text beside it already gives.
+    ///
+    /// A tight row cannot shrink it: the icon is rasterised from its width,
+    /// so it keeps its size as its least.
+    pub fn icon(look: IconLook, size: f32) -> Self {
+        Self::new(Kind::Icon(look), Vec::new())
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .min_width(size)
+            .min_height(size)
+    }
+
+    /// A fixed box `width` by `height` logical pixels in which `quads` are
+    /// painted, each placed from the box's top left corner, turned as it
+    /// says: a mark the host draws from its own shapes, such as a jack
+    /// (ui-layer.md, section 8, rule 11). It has no node: the words beside
+    /// it say what it shows.
+    /// Like an icon, a tight row cannot shrink it.
+    pub fn drawing(quads: Vec<crate::paint::Quad>, width: f32, height: f32) -> Self {
+        Self::new(Kind::Drawing(quads), Vec::new())
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .min_width(width)
+            .min_height(height)
+    }
+
+    /// A drawn mark, `size` square.
+    pub(crate) fn glyph(glyph: crate::select::Glyph, size: f32) -> Self {
         Self::new(Kind::Glyph(glyph), Vec::new())
-            .width(Length::Fixed(crate::select::MARK))
-            .height(Length::Fixed(crate::select::MARK))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
     }
 
     /// For a scroll container: never a focus stop, even with no stop
@@ -1029,6 +1087,19 @@ impl Element {
             *wrap = true;
         } else {
             self.wrap = true;
+        }
+        self
+    }
+
+    /// For a text made from pieces ([`Element::rich`]): keeps it on one
+    /// line, as [`Element::text`] is, so a box narrower than it cuts it
+    /// rather than breaking its lines, while each piece keeps its own look,
+    /// such as a bold word at its start (ui-layer.md, section 8, rule 10).
+    /// On any other element it does nothing.
+    #[must_use]
+    pub fn rich_line(mut self) -> Self {
+        if let Kind::Text { wrap, .. } = &mut self.kind {
+            *wrap = false;
         }
         self
     }
@@ -1226,3 +1297,17 @@ impl Element {
 
 #[cfg(test)]
 mod tests;
+
+/// How an icon element draws its icon: the drawing, the grid its path data
+/// is on, its stroke's width, and its colour, all the host's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IconLook {
+    /// The drawing.
+    pub icon: crate::paint::VectorIcon,
+    /// The units across its path data's square grid.
+    pub grid: f32,
+    /// The width of its stroke, in logical pixels.
+    pub stroke: f32,
+    /// Its one colour.
+    pub colour: Color,
+}

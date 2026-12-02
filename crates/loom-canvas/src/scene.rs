@@ -4,44 +4,42 @@
 //! the canvas. The canvas never edits the scene. It reports gestures as
 //! messages, and the application changes its model and the scene.
 
-use loom_ui_core::{Color, Point, Rect, Size, Vector};
+use loom_style::{DARK, SignalRole};
+use loom_ui_core::{Point, Rect, Size, Vector};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Size of the snap grid, in world units.
-pub const GRID: f32 = 12.0;
-/// Width of a module tile with a small or empty panel: 11 grid units.
-pub const TILE_WIDTH: f32 = 132.0;
-/// Width of each port label column beside a panel, in grid units.
+/// Size of the snap grid and the panel's unit, in world units. Tile
+/// geometry is layout, not look, so it is read from the one definition when
+/// the canvas builds, never from a borrowed style: a style changes no
+/// tile's size, and no saved patch moves (visual-system.md, How the
+/// definition is built).
+pub const GRID: f32 = DARK.canvas.tile.grid;
+/// The fewest grid units a tile is wide.
+pub const MIN_COLUMNS: u8 = 11;
+/// Width of a module tile with a small or empty panel: [`MIN_COLUMNS`]
+/// grid units.
+pub const TILE_WIDTH: f32 = MIN_COLUMNS as f32 * GRID;
+/// Width of each port label column, in grid units: a tile is at least two
+/// of them wide.
 pub const LABEL_COLUMNS: u8 = 4;
-/// Space between the header and the panel.
-const PANEL_TOP: f32 = 4.0;
+/// Space between the last port row and the panel.
+const PANEL_TOP: f32 = DARK.canvas.tile.panel_top;
 /// Height of the title row at the top of a tile.
-pub const HEADER: f32 = 22.0;
-/// Height of one port row.
-pub const ROW: f32 = 16.0;
-/// Space below the last port row.
-pub const PADDING: f32 = 6.0;
-/// Radius of a port marker.
-pub const PORT_RADIUS: f32 = 4.5;
-/// How far from a port's centre a click still hits it.
-pub const PORT_HIT_RADIUS: f32 = 9.0;
-/// Height of an output's assignment count badge.
-pub const BADGE_HEIGHT: f32 = 9.0;
-/// Size of the number on a badge, in world units.
-pub const BADGE_TEXT_SIZE: f32 = 7.0;
+pub const HEADER: f32 = DARK.canvas.tile.header;
+/// Height of one port row: the port's pointer target.
+pub const ROW: f32 = DARK.canvas.tile.row;
+/// Space under the panel, or under the last port row.
+pub const PADDING: f32 = DARK.canvas.tile.padding;
+/// How far from a jack's centre a press still takes the port, outside its
+/// row: half a row, so the part of the target outside the tile is as tall
+/// as the row inside it.
+pub const PORT_HIT_RADIUS: f32 = ROW * 0.5;
 /// How close another tile may come to a badge's usual place before the
 /// badge moves inside its own tile (`docs/design/modulation.md`, Seeing
 /// assignments). One grid unit: more than a port sticks out, plus the end
 /// of the cable that runs into it.
 const BADGE_CLEARANCE: f32 = GRID;
-/// Radius of the clock mark on an input that follows the transport.
-pub const CLOCK_MARK_RADIUS: f32 = 3.5;
-/// How far right of the tile edge the clock mark's centre is. The port
-/// marker ends at [`PORT_RADIUS`], so the mark sits between it and the label.
-const CLOCK_MARK_X: f32 = 11.0;
-/// How far an input label moves right to make room for its clock mark.
-pub const CLOCK_MARK_SPACE: f32 = 8.0;
 
 /// The transport signal an unconnected input follows (`docs/design/clock.md`,
 /// Default inputs). Mirrors `loom_core::PortDefault`, so the canvas does not
@@ -77,15 +75,10 @@ impl TransportSignal {
     }
 }
 
-/// How a port marker is drawn. Shape is a second cue next to colour, so
-/// signal types do not rely on colour alone (NFR-UX-03).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PortShape {
-    /// A circle.
-    Round,
-    /// A square with slightly rounded corners.
-    Square,
-}
+/// How a port's jack is drawn: the second cue of its signal type, after its
+/// colour, so signal types do not rely on colour alone (NFR-UX-03,
+/// ADR-0052, rule 2). The style gives each shape its sizes.
+pub use loom_style::JackShape as PortShape;
 
 /// The extra text that shows when the pointer rests on a port or control
 /// (panels.md, Labels and hover text). Its first line is the label.
@@ -101,6 +94,11 @@ pub struct HoverText {
     /// or what a surface control moves inside ("Controls Filter › Cutoff")
     /// (sub-patches.md, Exposing).
     pub note: Option<String>,
+    /// On a port: what it carries and whether it is connected, and for an
+    /// unconnected input what it reads ("Audio input. Not connected, reads
+    /// 0."), so the words match the jack's shape and fill
+    /// (visual-system.md, Jacks).
+    pub connection: Option<String>,
 }
 
 impl HoverText {
@@ -112,6 +110,7 @@ impl HoverText {
             description: description.to_string(),
             name: (!name.eq_ignore_ascii_case(label)).then(|| name.to_string()),
             note: None,
+            connection: None,
         }
     }
 }
@@ -123,8 +122,9 @@ pub struct PortView {
     pub label: String,
     /// Shown below the label when the pointer rests on the port.
     pub hover: HoverText,
-    /// Port and cable colour.
-    pub colour: Color,
+    /// The signal it carries: the canvas draws its jack and its cables in
+    /// this role's colour, read from the style (ADR-0054).
+    pub signal: SignalRole,
     /// Marker shape.
     pub shape: PortShape,
     /// On an output: how many modulation assignments it drives, counting
@@ -238,9 +238,16 @@ pub enum WidgetViewKind {
     Shape {
         /// Width in panel grid units.
         width: u8,
+        /// The signal of the output it describes, whose colour its line
+        /// takes; `None` when no output is bound, and the line is dim text
+        /// (panel-widgets.md, Read-only shape preview).
+        signal: Option<SignalRole>,
     },
     /// A large button. Its gesture depends on the mode stored with its value.
     Button,
+    /// A module face (module-faces.md): not a control, but a focus stop,
+    /// and its handles are hit targets.
+    Face(Box<crate::face::FaceView>),
     /// A line of text with no control under it, as an empty slot's note:
     /// its label is the text. Not a control, never focused or hit
     /// (sub-patches.md, Empty slots).
@@ -284,6 +291,7 @@ impl WidgetViewKind {
     /// buffer.
     pub fn draws_a_trace(&self) -> bool {
         matches!(self, Self::Scope | Self::LevelHistory | Self::Spectrum | Self::XyScope)
+            || matches!(self, Self::Face(face) if face.measured)
     }
 }
 
@@ -331,13 +339,14 @@ impl WidgetView {
             WidgetViewKind::LevelHistory => (9, 6),
             WidgetViewKind::Spectrum => (9, 5),
             WidgetViewKind::XyScope => (6, 6),
-            WidgetViewKind::Shape { width } => (*width, 5),
+            WidgetViewKind::Shape { width, .. } => (*width, 5),
             WidgetViewKind::Toggle | WidgetViewKind::Light => (3, 2),
             WidgetViewKind::Button => (6, 3),
-            WidgetViewKind::Radio { options } => (6, options.len() as u8 + 1),
+            WidgetViewKind::Radio { options } => (6, 2 * options.len() as u8 + 1),
             WidgetViewKind::Select { .. } => (6, 2),
             WidgetViewKind::Segmented { width, .. } => (*width, 2),
             WidgetViewKind::Note { width } => (*width, 1),
+            WidgetViewKind::Face(face) => (face.width, face.height),
         }
     }
 
@@ -373,7 +382,34 @@ impl WidgetView {
                     | WidgetViewKind::XyScope
                     | WidgetViewKind::Shape { .. }
                     | WidgetViewKind::Note { .. }
+                    | WidgetViewKind::Face(_)
             )
+    }
+
+    /// True for a display that shows a still snapshot while motion is
+    /// reduced: the scope, the level history, the XY Scope, the Spectrum
+    /// widget, and a face that measures (module-faces.md, Reduced motion,
+    /// The four displays).
+    pub fn is_snapshot(&self) -> bool {
+        matches!(
+            self.kind,
+            WidgetViewKind::Scope | WidgetViewKind::LevelHistory | WidgetViewKind::Spectrum | WidgetViewKind::XyScope
+        ) || self.face().is_some_and(|face| face.measured)
+    }
+
+    /// The face's view, if this widget is one.
+    pub fn face(&self) -> Option<&crate::face::FaceView> {
+        match &self.kind {
+            WidgetViewKind::Face(face) => Some(face),
+            _ => None,
+        }
+    }
+
+    /// True for a widget the keyboard can land on: a control, or a face,
+    /// which is a focus stop though it is no control (module-faces.md, A
+    /// face as a focus stop).
+    pub fn is_focus_stop(&self) -> bool {
+        !self.hidden && (self.is_control() || self.face().is_some())
     }
 
     /// The whole-number steps of a one-number control (panel-widgets.md, One
@@ -418,17 +454,20 @@ pub struct PanelView {
 }
 
 /// Size of a tile in world units, for layout code that places tiles before
-/// building a scene.
+/// building a scene (visual-system.md, Module anatomy, The layout): the
+/// header, a row for each port of the side with more, the panel at the
+/// tile's full width, and the padding, rounded up to whole grid units. The
+/// width is the larger of the panel and the two label columns, and at least
+/// [`MIN_COLUMNS`].
 pub fn tile_size(inputs: usize, outputs: usize, panel_width: u8, panel_height: u8) -> Size {
-    let units = (2 * LABEL_COLUMNS + panel_width).max((TILE_WIDTH / GRID) as u8);
-    let rows = inputs.max(outputs).max(1) as f32;
-    let ports = rows * ROW + PADDING;
+    let units = panel_width.max(2 * LABEL_COLUMNS).max(MIN_COLUMNS);
+    let ports = inputs.max(outputs) as f32 * ROW;
     let panel = if panel_height > 0 {
-        PANEL_TOP + f32::from(panel_height) * GRID + PADDING
+        PANEL_TOP + f32::from(panel_height) * GRID
     } else {
         0.0
     };
-    let height = ((HEADER + ports.max(panel)) / GRID).ceil() * GRID;
+    let height = ((HEADER + ports + panel + PADDING) / GRID).ceil() * GRID;
     Size::new(f32::from(units) * GRID, height)
 }
 
@@ -442,14 +481,19 @@ pub struct ModuleView {
     /// Shown when the pointer rests on the header: the module's family
     /// and description, and its type ID as the name (ADR-0029).
     pub hover: HoverText,
-    /// Header colour, usually by module category.
-    pub accent: Color,
+    /// The name of the icon on its header (`loom_style::Style::icon`): its
+    /// family's, or `sub_patch`. `None` for a tile with no family, such as
+    /// an empty slot or an unknown module (visual-system.md, Family icons).
+    pub icon: Option<&'static str>,
     /// Top-left corner in world coordinates.
     pub position: Point,
     /// Optional tile dimensions in grid units for growable panels.
     pub size: Option<(u8, u8)>,
     /// Whether this tile represents a module missing from this build.
     pub unknown: bool,
+    /// How many voices the module runs as, as compiled: more than one
+    /// shows POLY in its header (visual-system.md, Module anatomy).
+    pub voices: u32,
     /// Inputs, drawn on the left edge from the top.
     pub inputs: Vec<PortView>,
     /// Outputs, drawn on the right edge from the top.
@@ -512,14 +556,42 @@ impl ModuleView {
         Rect::new(self.position, self.size())
     }
 
-    /// Top-left corner of the panel. A narrow panel is centred between the
-    /// port columns.
+    /// Top-left corner of the panel: under the port rows, centred in the
+    /// tile's least width when narrower.
     pub fn panel_origin(&self) -> Point {
-        let room = self.minimum_size().width - f32::from(2 * LABEL_COLUMNS) * GRID;
-        let spare = (room - f32::from(self.panel.width) * GRID).max(0.0);
+        let spare = (self.minimum_size().width - f32::from(self.panel.width) * GRID).max(0.0);
         Point::new(
-            self.position.x + f32::from(LABEL_COLUMNS) * GRID + spare * 0.5,
-            self.position.y + HEADER + PANEL_TOP,
+            self.position.x + spare * 0.5,
+            self.position.y + HEADER + self.rows() as f32 * ROW + PANEL_TOP,
+        )
+    }
+
+    /// How many port rows the tile has: as many as the side with more
+    /// ports.
+    pub fn rows(&self) -> usize {
+        self.inputs.len().max(self.outputs.len())
+    }
+
+    /// Whether the header shows POLY: the module runs as more than one
+    /// voice.
+    pub fn is_poly(&self) -> bool {
+        self.voices > 1
+    }
+
+    /// The row of a port, in world units: its side's half of the tile's
+    /// row, from the tile's edge, where its jack sits, to the tile's middle
+    /// (visual-system.md, Jacks, The port row's marks). It is the port's
+    /// pointer target at every zoom.
+    pub fn port_row(&self, output: bool, index: usize) -> Rect {
+        let half = self.width() * 0.5;
+        let x = if output {
+            self.position.x + half
+        } else {
+            self.position.x
+        };
+        Rect::new(
+            Point::new(x, self.position.y + HEADER + ROW * index as f32),
+            Size::new(half, ROW),
         )
     }
 
@@ -536,6 +608,14 @@ impl ModuleView {
     pub fn clip_meter_at(&self, point: Point) -> Option<usize> {
         self.display_at(point)
             .filter(|&i| matches!(self.panel.widgets[i].kind, WidgetViewKind::Meter { clips: true, .. }))
+    }
+
+    /// The face under a world point, by widget index: a double-click there
+    /// is the face's own where its archetype gives one, as Divide's reset
+    /// of its counts is (module-faces.md, A face as a focus stop).
+    pub fn face_at(&self, point: Point) -> Option<usize> {
+        self.display_at(point)
+            .filter(|&i| matches!(self.panel.widgets[i].kind, WidgetViewKind::Face(_)))
     }
 
     /// The meter whose clip light is under a world point, by widget index. The
@@ -661,38 +741,59 @@ impl ModuleView {
         )
     }
 
-    /// Width available for a port label, in world units: half the tile
-    /// without a panel, the label column with one.
-    pub fn label_width(&self) -> f32 {
-        if self.panel.widgets.is_empty() {
-            self.width() * 0.5 - 10.0
+    /// Where a port's label starts, from its jack's centre along its row:
+    /// inside the row's focus ring (G5). An input's label moves on by the
+    /// clock mark's room when it shows one.
+    pub fn label_start(&self, output: bool, index: usize) -> f32 {
+        let port = if output {
+            self.outputs.get(index)
         } else {
-            f32::from(LABEL_COLUMNS) * GRID - 11.0
-        }
+            self.inputs.get(index)
+        };
+        let Some(port) = port else {
+            return 0.0;
+        };
+        let mark = if !output && port.follows_transport.is_some() {
+            DARK.canvas.clock_mark.space
+        } else {
+            0.0
+        };
+        DARK.label_start(port.shape) + mark
+    }
+
+    /// Room for a port's label, in world units: from its start to the
+    /// focus ring's inner edge, short of the tile's middle by the ring's
+    /// gap and width, where it is cut (visual-system.md, Jacks).
+    pub fn label_width(&self, output: bool, index: usize) -> f32 {
+        let focus = &DARK.chrome.focus;
+        (self.width() * 0.5 - focus.gap - focus.width - self.label_start(output, index)).max(0.0)
     }
 
     /// Centre of an input port.
     pub fn input_position(&self, index: usize) -> Point {
-        Point::new(self.position.x, self.port_y(index, self.inputs.len()))
+        Point::new(self.position.x, self.port_y(index))
     }
 
-    /// Spreads ports over the extra height while preserving the default layout.
-    fn port_y(&self, index: usize, count: usize) -> f32 {
-        let extra = self.height() - self.minimum_size().height;
-        self.position.y + HEADER + ROW * (index as f32 + 0.5) + extra * (index as f32 + 0.5) / count.max(1) as f32
+    /// The middle of port row `index`: ports sit in their rows, and a
+    /// resized tile's extra height goes to its displays.
+    fn port_y(&self, index: usize) -> f32 {
+        self.position.y + HEADER + ROW * (index as f32 + 0.5)
     }
 
-    /// Centre of the clock mark of input `index`, if it shows one: between
-    /// the port marker and the label.
+    /// Centre of the clock mark of input `index`, if it shows one: at the
+    /// label's start, which moves on to make room for it (panels.md, Clock
+    /// mark).
     pub fn clock_mark_centre(&self, index: usize) -> Option<Point> {
-        self.inputs.get(index)?.follows_transport?;
-        let port = self.input_position(index);
-        Some(Point::new(port.x + CLOCK_MARK_X, port.y))
+        let port = self.inputs.get(index)?;
+        port.follows_transport?;
+        let at = self.input_position(index);
+        let start = DARK.label_start(port.shape) + DARK.canvas.clock_mark.space * 0.5;
+        Some(Point::new(at.x + start, at.y))
     }
 
     /// Centre of an output port.
     pub fn output_position(&self, index: usize) -> Point {
-        Point::new(self.position.x + self.width(), self.port_y(index, self.outputs.len()))
+        Point::new(self.position.x + self.width(), self.port_y(index))
     }
 
     /// Where the assignment count badge of an output goes, if it shows
@@ -702,20 +803,51 @@ impl ModuleView {
     /// cable, which leaves the port to the right. [`Scene::badge_bounds`]
     /// picks the side.
     fn badge_place(&self, index: usize, inside: bool) -> Option<Rect> {
-        let count = self.outputs.get(index).map(|p| p.badge).filter(|&n| n > 0)?;
-        let digits = count.to_string().len() as f32;
-        let width = (digits * BADGE_TEXT_SIZE * 0.6 + 5.0).max(BADGE_HEIGHT);
-        let port = self.output_position(index);
+        let port = self.outputs.get(index).filter(|p| p.badge > 0)?;
+        let badge = &DARK.canvas.badge;
+        let digits = port.badge.to_string().len() as f32;
+        let width = (digits * DARK.canvas.text.badge * 0.6 + 2.0 * badge.pad).max(badge.height);
+        let at = self.output_position(index);
+        let reach = DARK.jack_reach(port.shape);
         let x = if inside {
-            port.x - PORT_RADIUS - 1.0 - width
+            at.x - reach - badge.gap - width
         } else {
-            port.x + PORT_RADIUS + 1.0
+            at.x + reach + badge.gap
         };
         Some(Rect::new(
-            Point::new(x, port.y - 5.0 - BADGE_HEIGHT),
-            Size::new(width, BADGE_HEIGHT),
+            Point::new(x, at.y - reach - badge.gap - badge.height),
+            Size::new(width, badge.height),
         ))
     }
+}
+
+/// The least pointer target at 100% zoom, each way (WCAG 2.2, SC 2.5.8).
+pub const TARGET: f32 = loom_style::floors::HANDLE_TARGET;
+
+/// Where a press takes a growable tile's resize grip: a [`TARGET`] square
+/// in its bottom-right corner, larger than the grip's mark (visual-system.md,
+/// Module anatomy, Pointer targets). `None` for a tile that does not grow.
+/// A port row or a control in that corner keeps its press: the canvas asks
+/// the hit test first, and the grip takes only a press the tile itself
+/// would take.
+pub fn grip_target(module: &ModuleView) -> Option<Rect> {
+    let b = module.bounds();
+    module.is_growable().then(|| {
+        Rect::new(
+            Point::new(b.x + b.width - TARGET, b.y + b.height - TARGET),
+            Size::new(TARGET, TARGET),
+        )
+    })
+}
+
+/// `rect` grown about its centre to at least [`TARGET`] each way.
+pub fn at_least_target(rect: Rect) -> Rect {
+    let grow = |size: f32| (TARGET - size).max(0.0) * 0.5;
+    let (dx, dy) = (grow(rect.width), grow(rect.height));
+    Rect::new(
+        Point::new(rect.x - dx, rect.y - dy),
+        Size::new(rect.width + 2.0 * dx, rect.height + 2.0 * dy),
+    )
 }
 
 /// A port address: module ID, direction, and index.
@@ -736,10 +868,10 @@ pub struct CableView {
     pub from: (u32, usize),
     /// Destination module and input index.
     pub to: (u32, usize),
-    /// Colour at the source end.
-    pub colour_from: Color,
-    /// Colour at the destination end.
-    pub colour_to: Color,
+    /// The signal at the source end, drawn in its role's colour.
+    pub signal_from: SignalRole,
+    /// The signal at the destination end, drawn in its role's colour.
+    pub signal_to: SignalRole,
     /// The drawing weight for the signal leaving the source.
     pub width: CableWidth,
     /// True if the engine runs this cable through a one-sample delay to
@@ -809,6 +941,9 @@ pub struct Scene {
     generation: u64,
     overlay_generation: u64,
     non_live_controls: HashSet<(u32, usize)>,
+    /// True when a tile holds a face, whose picture differs at the Full
+    /// and Reduced steps, so the control cache keys on the step.
+    faces: bool,
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -857,6 +992,9 @@ impl Scene {
     /// Cables that refer to unknown modules or ports are skipped when drawn.
     pub fn new(modules: Vec<ModuleView>, cables: Vec<CableView>) -> Self {
         let index = modules.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+        let faces = modules
+            .iter()
+            .any(|m| m.panel.widgets.iter().any(|w| w.face().is_some()));
         let mut scene = Self {
             modules,
             index,
@@ -866,9 +1004,15 @@ impl Scene {
             generation: next_generation(),
             overlay_generation: next_generation(),
             non_live_controls: HashSet::new(),
+            faces,
         };
         scene.place_badges();
         scene
+    }
+
+    /// True when a tile holds a face.
+    pub fn has_faces(&self) -> bool {
+        self.faces
     }
 
     /// Marks structural controls that take edits but never MIDI learn or modulation.
@@ -912,6 +1056,13 @@ impl Scene {
     pub fn badge_bounds(&self, module: u32, index: usize) -> Option<Rect> {
         let inside = self.badges_inside.contains(&(module, index));
         self.module(module)?.badge_place(index, inside)
+    }
+
+    /// Where a press takes the badge of output `index` on `module`: its
+    /// pill, grown about its centre to at least [`TARGET`] each way
+    /// (visual-system.md, Module anatomy, Pointer targets).
+    pub fn badge_target(&self, module: u32, index: usize) -> Option<Rect> {
+        self.badge_bounds(module, index).map(at_least_target)
     }
 
     /// Changes whenever the scene changes. Unique across all scenes.
@@ -958,13 +1109,14 @@ impl Scene {
     }
 
     /// Where a modulation line ends: on its control, or at the target's
-    /// title when the parameter has no control on the panel.
-    pub fn modulation_end(&self, modulation: &ModulationView) -> Option<Point> {
+    /// title when the parameter has no control on the panel. A knob's
+    /// centre is `style`'s.
+    pub fn modulation_end(&self, modulation: &ModulationView, style: &loom_style::Style) -> Option<Point> {
         let module = self.module(modulation.to)?;
         let control = modulation.widget.and_then(|w| {
             let rect = module.widget_bounds(w)?;
             Some(match module.panel.widgets[w].kind {
-                WidgetViewKind::Knob { .. } => crate::controls::knob_centre(rect),
+                WidgetViewKind::Knob { .. } => crate::controls::knob_centre(rect, style),
                 _ => rect.center(),
             })
         });
@@ -979,6 +1131,15 @@ impl Scene {
     /// One module by ID.
     pub fn module(&self, id: u32) -> Option<&ModuleView> {
         self.index.get(&id).map(|&i| &self.modules[i])
+    }
+
+    /// Every port a cable touches, as (module, output, index): the patched
+    /// ports, which draw their jacks filled (ADR-0052, rule 3).
+    pub fn patched_ports(&self) -> std::collections::HashSet<(u32, bool, usize)> {
+        self.cables
+            .iter()
+            .flat_map(|cable| [(cable.from.0, true, cable.from.1), (cable.to.0, false, cable.to.1)])
+            .collect()
     }
 
     /// Moves modules by a world offset.
@@ -1017,20 +1178,35 @@ impl Scene {
         self.modules.iter().map(ModuleView::bounds).reduce(|a, b| a.union(b))
     }
 
-    /// What is under a world point. Ports win over tiles, because they sit
-    /// on the tile edges. Tiles drawn later win over earlier ones.
+    /// What is under a world point, with every tile at Full. Ports win
+    /// over tiles, because they sit on the tile edges. Tiles drawn later win
+    /// over earlier ones.
     pub fn hit(&self, point: Point, port_radius: f32) -> Hit {
-        self.hit_at_scale(point, port_radius, 1.0)
+        self.hit_at_scale(point, port_radius, 1.0, crate::Steps::default(), &DARK.canvas.cable)
     }
 
-    /// Hit-tests at the current number of physical pixels per world unit.
-    pub(crate) fn hit_at_scale(&self, point: Point, port_radius: f32, px_per_world: f32) -> Hit {
-        // Badges sit beside their own port. They win over that tile's ports,
-        // so a click on one never starts a cable. A tile moved on top of a
-        // badge keeps its ports: those win over the badge (#249).
+    /// Hit-tests at the current number of physical pixels per world unit,
+    /// with each tile at its step in `steps`: a tile at the header-and-jacks
+    /// step draws no control, so its panel takes no control's press and
+    /// moves the tile; its port rows stay targets at every step
+    /// (visual-system.md, Jacks; panels.md, Level of detail).
+    pub(crate) fn hit_at_scale(
+        &self,
+        point: Point,
+        port_radius: f32,
+        px_per_world: f32,
+        steps: crate::Steps,
+        widths: &loom_style::Cable,
+    ) -> Hit {
+        // Badges sit beside their own port. The pill as drawn wins over its
+        // own tile's ports, so a click on it never starts a cable, though
+        // an inside badge lies over the row of the output above. Its grown
+        // target, round the pill, wins only over its own output: there the
+        // other ports keep their presses. A port of another tile, moved on
+        // top of a badge, wins over it (#249).
         let badge = self.modules.iter().rev().find_map(|module| {
             (0..module.outputs.len()).find_map(|index| {
-                self.badge_bounds(module.id, index)
+                self.badge_target(module.id, index)
                     .is_some_and(|b| b.contains(point))
                     .then_some(PortRef {
                         module: module.id,
@@ -1039,13 +1215,16 @@ impl Scene {
                     })
             })
         });
+        let on_pill = badge
+            .and_then(|b| self.badge_bounds(b.module, b.index))
+            .is_some_and(|pill| pill.contains(point));
         let r2 = port_radius * port_radius;
         let near = |p: Point| {
             let d = point - p;
             d.x * d.x + d.y * d.y <= r2
         };
         let mut best: Option<(f32, PortRef)> = None;
-        for module in self.modules.iter().rev() {
+        for (at, module) in self.modules.iter().enumerate().rev() {
             let b = module.bounds();
             // Quick reject: ports stick out of the tile by at most the radius.
             if point.x < b.x - port_radius
@@ -1055,6 +1234,13 @@ impl Scene {
             {
                 continue;
             }
+            // A tile drawn later covers this one's rows there. Jacks are
+            // drawn above every tile, so a press on a drawn jack keeps its
+            // port, and so does the part of its disc outside its own tile.
+            let covered = self.modules[at + 1..]
+                .iter()
+                .any(|later| later.bounds().contains(point));
+            let inside = b.contains(point);
             let ports = (0..module.inputs.len())
                 .map(|i| {
                     (
@@ -1076,18 +1262,25 @@ impl Scene {
                         },
                     )
                 }));
+            // A port takes a press on its row, or near its jack outside the
+            // tile, at every zoom (visual-system.md, Jacks).
             for (p, port) in ports {
-                if near(p) {
-                    let d = point - p;
-                    let dist = d.x * d.x + d.y * d.y;
-                    if best.is_none_or(|(bd, _)| dist < bd) {
-                        best = Some((dist, port));
-                    }
+                let on_row = !covered && module.port_row(port.output, port.index).contains(point);
+                let d = point - p;
+                let dist = d.x * d.x + d.y * d.y;
+                let views = if port.output { &module.outputs } else { &module.inputs };
+                let reach = views.get(port.index).map_or(0.0, |view| DARK.jack_reach(view.shape));
+                let on_jack = dist <= reach * reach;
+                let on_disc = near(p) && (!covered || !inside || on_jack);
+                if (on_disc || on_row) && best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, port));
                 }
             }
         }
         match (badge, best) {
-            (Some(badge), Some((_, port))) if port.module != badge.module => return Hit::Port(port),
+            (Some(badge), Some((_, port))) if port.module != badge.module || (!on_pill && port != badge) => {
+                return Hit::Port(port);
+            }
             (Some(badge), _) => return Hit::Badge(badge),
             (None, Some((_, port))) => return Hit::Port(port),
             (None, None) => {}
@@ -1095,8 +1288,11 @@ impl Scene {
         for module in self.modules.iter().rev() {
             if module.bounds().contains(point) {
                 // Controls take the press; lights and empty panel space
-                // belong to the tile, so dragging them moves it.
-                let control = (0..module.panel.widgets.len()).find(|&i| {
+                // belong to the tile, so dragging them moves it. A tile at
+                // the header-and-jacks step draws no control, so its panel
+                // is the tile's.
+                let drawn = steps.of(module.id) != crate::Detail::HeaderAndJacks;
+                let control = (0..module.panel.widgets.len()).filter(|_| drawn).find(|&i| {
                     module.panel.widgets[i].is_control() && module.widget_bounds(i).is_some_and(|b| b.contains(point))
                 });
                 return match control {
@@ -1110,16 +1306,17 @@ impl Scene {
         }
         // Cables last, with a tighter tolerance than ports: they are thin,
         // and empty canvas near a cable should still start a selection box.
-        if let Some(index) = self.cable_at(point, port_radius * 0.5, px_per_world) {
+        if let Some(index) = self.cable_at(point, port_radius * 0.5, px_per_world, widths) {
             return Hit::Cable(index);
         }
         Hit::Nothing
     }
 
-    /// The topmost cable within `tolerance` of a world point.
-    fn cable_at(&self, point: Point, tolerance: f32, px_per_world: f32) -> Option<usize> {
+    /// The topmost cable within `tolerance` of a world point, or of its
+    /// stroke at `widths`, as drawn.
+    fn cable_at(&self, point: Point, tolerance: f32, px_per_world: f32, widths: &loom_style::Cable) -> Option<usize> {
         self.cables.iter().enumerate().rev().find_map(|(index, cable)| {
-            let width = crate::gpu::CABLE_WIDTH.max(crate::gpu::CABLE_MIN_PX / px_per_world);
+            let width = widths.width.max(widths.min / px_per_world);
             let tolerance = tolerance.max(width * cable.width.scale() * 0.5);
             let t2 = tolerance * tolerance;
             let from = self.port_position(PortRef {
@@ -1176,6 +1373,16 @@ pub enum Hit {
     Port(PortRef),
     /// A module tile (not on a port or control).
     Module(u32),
+    /// A handle on a face: within its target, ahead of the tile under it
+    /// (module-faces.md, A face as a focus stop).
+    Handle {
+        /// Module ID.
+        module: u32,
+        /// The face's index in the module's panel widgets.
+        widget: usize,
+        /// The handle's index in the face's handles.
+        handle: usize,
+    },
     /// A control on a module's panel.
     Widget {
         /// Module ID.

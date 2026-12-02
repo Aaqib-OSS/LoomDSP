@@ -58,6 +58,10 @@ struct Keys {
 }
 
 impl App for Keys {
+    fn hint_style(&self) -> crate::HintStyle {
+        crate::app::tests::hint_style()
+    }
+
     type Message = Msg;
 
     fn update(&mut self, message: Msg, _cx: &Context<'_, Msg>) -> Effects<Msg> {
@@ -80,7 +84,7 @@ impl App for Keys {
                     .key("home")
                     .width(Length::Fixed(200.0))
                     .height(Length::Fixed(100.0)),
-                Element::field("", STYLE)
+                Element::field("", STYLE, 0.0)
                     .key("name")
                     .width(Length::Fixed(200.0))
                     .access(Access::new(Role::TextInput, "Name")),

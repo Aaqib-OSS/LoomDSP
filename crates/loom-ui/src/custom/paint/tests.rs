@@ -31,6 +31,7 @@ struct MeterState;
 impl Custom<Meters> for MeterState {
     fn paint(&self, app: &Meters, bounds: Rect, painter: &mut dyn TextPainter) {
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(bounds.position(), Size::new(bounds.width * app.level, bounds.height)),
             fill: BAR,
             border: Color::TRANSPARENT,
@@ -48,6 +49,10 @@ struct Meters {
 }
 
 impl App for Meters {
+    fn hint_style(&self) -> crate::HintStyle {
+        crate::app::tests::hint_style()
+    }
+
     type Message = ();
 
     fn update(&mut self, _message: (), _cx: &Context<'_, ()>) -> Effects<()> {

@@ -78,6 +78,11 @@ pub struct UiSnapshot {
     pub(crate) outline: Vec<crate::outline::Row>,
     /// The stats bar's audio numbers.
     pub stats: Stats,
+    /// The stats bar's fixed items as it draws them: each one's look and
+    /// the words a screen reader hears.
+    pub stats_items: Vec<StatsItem>,
+    /// How the status line is drawn: its colour, and the word in bold.
+    pub status_look: StatusLook,
     /// The pointer and what it is on, as the canvas last drew it. `None`
     /// with no window (`--dump-ui`) or without the control channel.
     pub pointer: Option<crate::pointer::PointerState>,
@@ -85,6 +90,46 @@ pub struct UiSnapshot {
     /// `None` while none is open, with no window (`--dump-ui`), or without the
     /// control channel.
     pub typed_field: Option<crate::pointer::TypedFieldState>,
+}
+
+/// One fixed item of the stats bar as it draws it (visual-system.md,
+/// Status bar, a fixed item's severity).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatsItem {
+    /// Its fixed name, the last key of its UI ID, such as `load`.
+    pub name: &'static str,
+    /// The text it shows.
+    pub text: String,
+    /// Its tone, or none for the window's plain text.
+    pub severity: Option<crate::alerts::Severity>,
+    /// Its text's colour as `#RRGGBB`, when it has a tone.
+    pub colour: Option<String>,
+    /// It shows in bold: at Alarm.
+    pub bold: bool,
+    /// The word that ends what a screen reader hears, at Warning or Alarm.
+    pub word: Option<&'static str>,
+    /// The triangle before it (`icons.warning` or `icons.error`), drawn in
+    /// its colour, at Warning or Alarm.
+    pub icon: Option<&'static str>,
+}
+
+/// How the status line draws its words (visual-system.md, Status
+/// messages).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatusLook {
+    /// Its colour as `#RRGGBB`.
+    pub colour: String,
+    /// The word it shows in bold, if any: `Error:` on an error.
+    pub bold: Option<&'static str>,
+    /// The triangle before its words, in its colour: `warning` before
+    /// `Warning:`, `error` before `Error:`, none for plain text.
+    pub icon: Option<&'static str>,
+}
+
+/// A colour as `#RRGGBB`, for the snapshot.
+pub(crate) fn colour_text(colour: loom_ui_core::Color) -> String {
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", byte(colour.r), byte(colour.g), byte(colour.b))
 }
 
 /// The stats bar's audio numbers, as the bar shows them (#234). Values
@@ -186,12 +231,24 @@ impl From<loom_ui_core::Rect> for Rect {
 pub struct Tile {
     pub id: u32,
     pub title: String,
+    /// The icon on its header (`icons.<name>`), and the family word it
+    /// stands for, which the tile's accessible name ends with. Left out
+    /// for a tile with no family (visual-system.md, Family icons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<&'static str>,
     /// What a screen reader says of the tile beyond its title: a slot's
     /// hover description, such as `Slot for Filter. No part. …`, so an
     /// empty slot's note is not only in pointer hover text (sub-patches.md,
     /// Empty slots). Left out for other tiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// How many voices the module runs as, when more than one: its header
+    /// shows POLY, and a screen reader hears "N voices" (visual-system.md,
+    /// Module anatomy). Left out for one voice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voices: Option<u32>,
     pub bounds: Rect,
     /// One per input, from the top.
     pub inputs: Vec<Input>,
@@ -303,6 +360,17 @@ pub struct Widget {
     /// out for other widgets, and for a scope with no trace yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceShown>,
+    /// While motion is reduced, the label on a display's still snapshot,
+    /// `1 s ago`: on the scope, the level history, the XY Scope, the
+    /// Spectrum widget, and Spectrum's face. Left out otherwise
+    /// (module-faces.md, Reduced motion).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age: Option<String>,
+    /// A face's handles: each one's target, the square that takes a press,
+    /// in world units, in the face's handle order. A screen reader's slider
+    /// for a handle's axis is there. Empty for other widgets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<Rect>,
     /// For a control with nothing behind it, such as one bound to an empty
     /// slot, why it does nothing: `Filter has no part.`. Left out for every
     /// other widget (sub-patches.md, Empty slots).
@@ -335,7 +403,7 @@ pub struct TraceShown {
     pub high: f32,
     /// The signal's level, from 0 to 1 (-60 dB to 0 dB). While the full
     /// trace is drawn only its points are compared, so this is the level
-    /// last sent; it is exact at the middle zoom, where the level is all
+    /// last sent; it is exact at the Reduced step, where the level is all
     /// that is drawn (`docs/design/panels.md`, Drawing the scope trace).
     pub level: f32,
 }
@@ -391,8 +459,9 @@ impl Cut {
 /// the tile.
 fn cut_labels(module: &ModuleView, active: Option<(usize, &str)>, learn: Option<&loom_canvas::LearnView>) -> Cut {
     let mut cut = Cut(Vec::new());
-    loom_canvas::for_each_tile_text(module, |item| {
-        if let Some(shown) = item.caption_replacement(module, active, learn) {
+    let style = crate::canvas::canvas_style();
+    loom_canvas::for_each_tile_text(module, style, |item| {
+        if let Some(shown) = item.caption_replacement(module, style, active, learn) {
             cut.0.push((item.kind, shown.into_owned()));
             return;
         }
@@ -400,7 +469,8 @@ fn cut_labels(module: &ModuleView, active: Option<(usize, &str)>, learn: Option<
             TextKind::Port(port) if port.output => module.outputs.get(port.index).map(|p| &p.label),
             TextKind::Port(port) => module.inputs.get(port.index).map(|p| &p.label),
             TextKind::Caption(index) => module.panel.widgets.get(index).map(|w| &w.label),
-            TextKind::Title | TextKind::Unknown | TextKind::Option(..) | TextKind::Value(..) => None,
+            TextKind::Title => Some(&module.title),
+            TextKind::Badge | TextKind::Unknown | TextKind::Option(..) | TextKind::Value(..) => None,
         };
         if label.is_some_and(|label| *label != item.content) {
             cut.0.push((item.kind, item.content.into_owned()));
@@ -430,6 +500,7 @@ fn kind_name(kind: &WidgetViewKind) -> &'static str {
         WidgetViewKind::XyScope => "xy_scope",
         WidgetViewKind::Shape { .. } => "shape",
         WidgetViewKind::Button => "button",
+        WidgetViewKind::Face(_) => "face",
     }
 }
 
@@ -619,6 +690,7 @@ impl App {
 
     /// Reads the visible models, with outline rows on request.
     fn snapshot_models(&self, include_outline: bool) -> UiSnapshot {
+        let reduced = self.motion_reduced();
         let tiles = self
             .session
             .scene
@@ -635,11 +707,14 @@ impl App {
                 Tile {
                     id: m.id,
                     title: m.title.clone(),
+                    icon: m.icon,
+                    family: m.icon.and_then(crate::scene::family_word),
                     description: self
                         .session
                         .hierarchy
                         .slot(loom_core::ModuleId(m.id))
                         .map(|_| m.hover.description.clone()),
+                    voices: m.is_poly().then_some(m.voices),
                     bounds: m.bounds().into(),
                     inputs: m
                         .inputs
@@ -700,7 +775,11 @@ impl App {
                                 right: value.right,
                                 clip: value.clip,
                                 hold: value.hold,
-                                text: value.text,
+                                // A face's words are a live value of their own.
+                                text: match self.session.values.face_text(m.id, index) {
+                                    Some(text) => text.to_string(),
+                                    None => value.text,
+                                },
                                 modulation: value.modulation.into(),
                                 live: value.live,
                                 second: value.second.map(|second| SecondShown {
@@ -709,7 +788,20 @@ impl App {
                                     modulation: second.modulation.into(),
                                     live: second.live,
                                 }),
-                                trace: self.session.traces.get(m.id, index).map(TraceShown::from),
+                                trace: self.face_trace(m.id, index).map(TraceShown::from),
+                                age: (reduced && w.is_snapshot() && !w.hidden)
+                                    .then(|| loom_canvas::Trace::SNAPSHOT_AGE.to_string()),
+                                handles: match (w.face(), m.widget_bounds(index), value.face.as_ref()) {
+                                    (Some(face), Some(bounds), Some(shown)) => {
+                                        let layout = loom_canvas::FaceLayout::new(bounds, face);
+                                        shown
+                                            .handles
+                                            .iter()
+                                            .map(|place| Rect::from(layout.handle_target(*place)))
+                                            .collect()
+                                    }
+                                    _ => Vec::new(),
+                                },
                                 inert: w.inert.then(|| w.hover.description.clone()),
                             }
                         })
@@ -777,6 +869,35 @@ impl App {
                 Vec::new()
             },
             stats: self.stats_model(),
+            stats_items: self
+                .bars_model()
+                .items
+                .iter()
+                .map(|item| StatsItem {
+                    name: item.name,
+                    text: item.text.clone(),
+                    severity: item.tone,
+                    colour: item.tone.map(|tone| colour_text(crate::stats_bar::tone_colour(tone))),
+                    bold: item.bold(),
+                    word: item.severity_word(),
+                    icon: item.icon(),
+                })
+                .collect(),
+            status_look: {
+                let severity = self.alerts.severity();
+                StatusLook {
+                    colour: colour_text(crate::stats_bar::tone_colour(severity)),
+                    bold: crate::stats_bar::bold_word(
+                        severity,
+                        &crate::alerts::labelled(severity, self.alerts.status()),
+                    ),
+                    icon: if self.alerts.status().is_empty() {
+                        None
+                    } else {
+                        crate::bars::severity_icon(severity)
+                    },
+                }
+            },
             pointer: self.pointer_state(),
             typed_field: self.typed_field_state(),
         }

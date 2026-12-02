@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 /// A running engine's meter reaches the subscription without an app
 /// timer, and the update names only the watched probe.
@@ -38,16 +39,17 @@ fn only_visible_changes_are_sent() {
     let mut shown = HashMap::new();
     let silent = [(probe, Level::default())];
     // A new probe at level 0 looks the same as no meter: nothing to send.
-    assert!(changed(&shown, &silent).is_empty());
+    assert!(changed(&shown, &silent, &HashSet::new()).is_empty());
     let loud = [(
         probe,
         Level {
             rms: 0.5,
             peak: 0.8,
             right: None,
+            last: 0.0,
         },
     )];
-    assert_eq!(changed(&shown, &loud).len(), 1);
+    assert_eq!(changed(&shown, &loud, &HashSet::new()).len(), 1);
     shown.insert(probe, steps(loud[0].1));
     // Less than one step of 256: not drawn, not sent.
     let close = [(
@@ -56,9 +58,10 @@ fn only_visible_changes_are_sent() {
             rms: 0.501,
             peak: 0.799,
             right: None,
+            last: 0.0,
         },
     )];
-    assert!(changed(&shown, &close).is_empty());
+    assert!(changed(&shown, &close, &HashSet::new()).is_empty());
 }
 
 /// A change on the right side wakes the UI even when the left is still.
@@ -74,12 +77,13 @@ fn right_meter_changes_are_visible() {
         peak: 0.0,
         rms: 0.0,
         right: Some((0.5, 0.5)),
+        last: 0.0,
     };
     levels.update(&[reading], now);
     let level = levels.get(probe).unwrap();
     assert_eq!(level.peak, 0.0);
     assert!(level.right.unwrap().1 > 0.0);
-    assert_eq!(changed(&HashMap::new(), &[(probe, level)]).len(), 1);
+    assert_eq!(changed(&HashMap::new(), &[(probe, level)], &HashSet::new()).len(), 1);
 }
 
 fn chunk(probe: ProbeId, frame: u64, value: impl Fn(u64) -> f32) -> ScopeChunk {
@@ -349,7 +353,7 @@ fn where_the_line_crosses_an_edge_is_tested() {
     assert!(!scope_moved(Some(&starting(0.0)), &starting(0.01), size(100, 100)));
 }
 
-/// At the middle zoom a trace is its level: any change of its 256 steps is
+/// At the Reduced step a trace is its level: any change of its 256 steps is
 /// sent. With full traces the points alone count, so a level change sends
 /// nothing. A trace that gains or loses its points, or the first trace, is a
 /// change.
@@ -429,6 +433,7 @@ fn activity_turns_on_at_once_and_off_after_two_quiet_reads() {
             peak,
             rms: peak / 11.3,
             right: None,
+            last: 0.0,
         };
         let now = start + Duration::from_millis(u64::from(ms));
         let update = watcher.take(&watch, &[reading], [], 48_000.0, now);
@@ -454,6 +459,7 @@ fn activity_turns_on_at_once_and_off_after_two_quiet_reads() {
         peak: 0.000_05,
         rms: 0.0,
         right: None,
+        last: 0.0,
     };
     assert!(watcher.take(&watch, &[quiet], [], 48_000.0, start).is_empty());
 }
@@ -470,6 +476,7 @@ fn only_drawn_meters_are_sent() {
         peak: 0.5,
         rms: 0.3,
         right: None,
+        last: 0.0,
     };
     let watch = WatchList {
         meters: HashSet::from([ProbeId(1)]),
@@ -492,6 +499,7 @@ fn reading(probe: ProbeId, frame: u64, rms: f32) -> MeterReading {
         peak: rms,
         rms,
         right: None,
+        last: 0.0,
     }
 }
 
@@ -868,4 +876,104 @@ fn steady_column_displays_send_visible_level_changes() {
         let update = watcher.take(&watch, &[], [], 48_000.0, Instant::now());
         assert_eq!(!update.spectra.is_empty(), visible);
     }
+}
+
+/// With reduced motion on, a moving scope sends a still snapshot at most
+/// once a second, and its first at once; a meter's level still goes out
+/// on every change, as its bar keeps its ballistics (module-faces.md,
+/// Reduced motion, The four displays).
+#[test]
+fn with_reduced_motion_a_trace_goes_out_at_most_once_a_second() {
+    let probe = ProbeId(3);
+    let watch = WatchList {
+        reduced_motion: true,
+        meters: HashSet::from([probe]),
+        ..scope_watch(probe, true)
+    };
+    let wave = |frame: u64| (std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0).sin();
+    let mut watcher = Watcher::default();
+    let start = Instant::now();
+    let (mut traces, mut levels) = (Vec::new(), 0);
+    let per_call = 12;
+    let chunk_frames = loom_core::SCOPE_CHUNK as u64;
+    for call in 0..150_u64 {
+        let chunks: Vec<ScopeChunk> = (0..per_call)
+            .map(|i| chunk(probe, (call * per_call + i) * chunk_frames, wave))
+            .collect();
+        let rms = 0.1 + 0.8 * (call % 7) as f32 / 7.0;
+        let now = start + SCOPE_INTERVAL * call as u32;
+        let mut update = watcher.take(&watch, &[reading(probe, call * 768, rms)], chunks, 48_000.0, now);
+        watcher.hold_snapshots(&watch, &mut update, now);
+        if !update.traces.is_empty() {
+            traces.push(now.duration_since(start));
+        }
+        levels += usize::from(!update.levels.is_empty());
+        watcher.sent(&update);
+    }
+    assert_eq!(traces.first(), Some(&Duration::ZERO), "the first snapshot at once");
+    assert!(
+        (2..=3).contains(&traces.len()),
+        "about once a second over 2.4 s: {traces:?}"
+    );
+    for pair in traces.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= Duration::from_secs(1),
+            "a second apart: {traces:?}"
+        );
+    }
+    assert!(levels > 100, "the meter still moves on every change: {levels}");
+}
+
+/// A level whose peak and RMS hold still is sent when its last sample
+/// moves, as a Constant turned from +0.3 to -0.3 or a square LFO does: a
+/// face's dot follows the last sample (module-faces.md, The probe's
+/// reading; #947 fixes, item 1).
+#[test]
+fn a_level_whose_last_sample_changes_sign_is_sent() {
+    let probe = ProbeId(1);
+    let level = |last: f32| Level {
+        rms: 0.3,
+        peak: 0.3,
+        right: None,
+        last,
+    };
+    let mut shown = HashMap::new();
+    shown.insert(probe, steps(level(0.3)));
+    let faces = HashSet::from([probe]);
+    assert!(
+        changed(&shown, &[(probe, level(0.3))], &faces).is_empty(),
+        "nothing moved"
+    );
+    assert_eq!(
+        changed(&shown, &[(probe, level(-0.3))], &faces).len(),
+        1,
+        "the sign changed"
+    );
+}
+
+/// A plain meter's last sample is not compared: on a steady tone, whose
+/// last sample moves every block while its level holds, a meter that no
+/// face reads sends nothing (#947 Checkpoint B review, item 9).
+#[test]
+fn a_meter_only_probe_whose_last_moves_sends_nothing() {
+    let probe = ProbeId(1);
+    let level = |last: f32| Level {
+        rms: 0.3,
+        peak: 0.4,
+        right: None,
+        last,
+    };
+    let mut shown = HashMap::new();
+    shown.insert(probe, steps(level(0.3)));
+    let none = HashSet::new();
+    assert!(
+        changed(&shown, &[(probe, level(-0.2))], &none).is_empty(),
+        "the meter holds"
+    );
+    let louder = Level { rms: 0.5, ..level(0.3) };
+    assert_eq!(
+        changed(&shown, &[(probe, louder)], &none).len(),
+        1,
+        "a level step still sends"
+    );
 }

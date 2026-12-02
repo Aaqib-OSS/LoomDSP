@@ -70,7 +70,14 @@ pub(crate) fn properties<B: Brush>(style: TextStyle) -> impl Iterator<Item = Sty
         Some(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
             style.line_height,
         ))),
-        (style.weight == Weight::Bold).then_some(StyleProperty::FontWeight(parley::FontWeight::BOLD)),
+        (style.weight != Weight::Regular)
+            .then_some(StyleProperty::FontWeight(parley::FontWeight::new(style.weight.value()))),
+        // Tabular figures: every digit one width (OpenType `tnum`).
+        style
+            .tabular
+            .then_some(StyleProperty::FontFeatures(parley::FontFeatures::Source(
+                std::borrow::Cow::Borrowed("\"tnum\" 1"),
+            ))),
     ]
     .into_iter()
     .flatten()
@@ -100,6 +107,31 @@ pub(crate) fn span_of(spans: &[Span], brush: u16) -> Option<&Span> {
     usize::from(brush).checked_sub(1).and_then(|index| spans.get(index))
 }
 
+/// The system's fonts, with the interface family (`system-ui`) set in the
+/// system's monospace family. A test that sets text with these and with the
+/// system's own, and gets the same picture, shows the picture reads no
+/// font's measure. The collection is its own, scanned once for the
+/// process, so it never changes the shared one's families.
+pub(crate) fn monospace_fonts() -> FontContext {
+    static BASE: OnceLock<Mutex<FontContext>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: true,
+        });
+        let monospace: Vec<_> = collection.generic_families(GenericFamily::Monospace).collect();
+        collection.set_generic_families(GenericFamily::SystemUi, monospace.into_iter());
+        Mutex::new(FontContext {
+            collection,
+            source_cache: SourceCache::default(),
+        })
+    })
+    .lock()
+    // A panic while cloning leaves the context as it was.
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .clone()
+}
+
 /// The system's fonts and a layout context of their own, for a text field's
 /// editor ([`crate::field`]). A key reaches a field in a turn, where no
 /// typesetter is at hand, and moving by word walks the shaped layout, so
@@ -115,7 +147,8 @@ pub(crate) fn editing_contexts() -> (FontContext, LayoutContext<()>) {
 struct StyleKey {
     size: u32,
     line_height: u32,
-    bold: bool,
+    weight: Weight,
+    tabular: bool,
     wrap: Option<u32>,
 }
 
@@ -125,7 +158,7 @@ struct StyleKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SpanKey {
     len: usize,
-    bold: bool,
+    weight: Weight,
     mono: bool,
 }
 
@@ -146,7 +179,7 @@ impl LayoutKey {
                 .iter()
                 .map(|span| SpanKey {
                     len: span.len,
-                    bold: span.weight == Weight::Bold,
+                    weight: span.weight,
                     mono: span.face == Face::Mono,
                 })
                 .collect(),
@@ -160,7 +193,8 @@ impl StyleKey {
         Self {
             size: style.size.to_bits(),
             line_height: style.line_height.to_bits(),
-            bold: style.weight == Weight::Bold,
+            weight: style.weight,
+            tabular: style.tabular,
             wrap: wrap.map(f32::to_bits),
         }
     }
@@ -235,6 +269,16 @@ impl Typesetter {
             previous: Layouts::new(),
             built: 0,
             held: Vec::new(),
+        }
+    }
+
+    /// A typesetter whose interface family is the system's monospace one,
+    /// in a font collection of its own, scanned once: for a test that
+    /// proves a recording, laid out with a fixed measure, reads no font.
+    pub fn in_monospace() -> Self {
+        Self {
+            fonts: monospace_fonts(),
+            ..Self::new()
         }
     }
 
@@ -347,8 +391,11 @@ impl Typesetter {
                 continue;
             }
             builder.push(StyleProperty::Brush(brush(index)), range.clone());
-            if span.weight == Weight::Bold {
-                builder.push(StyleProperty::FontWeight(parley::FontWeight::BOLD), range.clone());
+            if span.weight != Weight::Regular {
+                builder.push(
+                    StyleProperty::FontWeight(parley::FontWeight::new(span.weight.value())),
+                    range.clone(),
+                );
             }
             if span.face == Face::Mono {
                 builder.push(

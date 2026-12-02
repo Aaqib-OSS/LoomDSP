@@ -38,8 +38,11 @@ mod editing;
 mod edits;
 #[cfg(test)]
 mod example_tests;
+mod faces;
 mod file_commands;
 mod files;
+#[cfg(test)]
+mod gallery_tests;
 mod gestures;
 mod help;
 mod history;
@@ -63,6 +66,7 @@ mod menus;
 mod modes;
 mod modulation;
 mod monitor;
+mod motion;
 mod offscreen;
 mod outline;
 mod overlays;
@@ -230,7 +234,10 @@ impl Args {
     /// Where the patch comes from.
     fn source(&self) -> Source<'_> {
         match (&self.patch, self.generate) {
-            (_, Some(n)) => Source::Generated(n),
+            (_, Some(modules)) => Source::Generated(layout::Generate {
+                modules,
+                moving: self.bench.moving,
+            }),
             (Some(path), None) => Source::File(path),
             (None, None) => Source::Empty,
         }
@@ -323,6 +330,11 @@ enum Message {
     Canvas(CanvasEvent),
     /// The runtime has updated the window's scale.
     WindowRescaled,
+    /// The system's motion setting changed, as the window's driver read it.
+    SystemMotion,
+    /// The toolbar's widest set was measured with the window's typesetter:
+    /// the least width it needs (`App::widest_toolbar`).
+    ToolbarMeasured(f32),
     /// The toolbar asks for the module browser at the centre of the canvas.
     OpenBrowser,
     /// Picks a port in the cable menu, or disconnects its chosen input.
@@ -338,6 +350,9 @@ enum Message {
     ShowModuleHelp(u32),
     /// Reset every clip light and peak hold on a module, from the inspector.
     ResetClip(u32),
+    /// Reset a Divide's two counts, from the inspector's Reset counts or a
+    /// double-click on its face (module-faces.md, Divide near zero).
+    ResetCounts(u32),
     /// Close module help.
     CloseHelp,
     /// Open the current help example as a patch.
@@ -451,8 +466,9 @@ enum Message {
     Audio(audio_watch::Event),
     /// A frame while live modulated values are on screen.
     LiveFrame,
-    /// New brightness for lights on screen.
-    Lights(Vec<(lights::Light, f32)>),
+    /// New brightness for lights on screen, and, while motion is reduced,
+    /// each face's range over the last second.
+    Lights(lights::Sent),
     /// New levels for meter probes.
     Meters(Vec<(ProbeId, live::Level)>),
     /// What the telemetry thread found that changed on screen: meter levels
@@ -515,6 +531,12 @@ enum Message {
     /// node focuses it (`canvas::CanvasElement::focus_inner`; ui-layer.md,
     /// section 9, rule 6).
     FocusCanvasPart(loom_ui_core::UiId),
+    /// What kind of input just moved the focus or the selection: a key
+    /// (or a screen reader), or the pointer. See `App::focus_by_key`.
+    InputKind {
+        /// True for a key or a screen reader, false for a pointer press.
+        key: bool,
+    },
     /// Up, Down, Home, or End in the cable picker's list, which takes
     /// them before its scroll: the highlight and the focus move to item
     /// `to` (row 3d).
@@ -577,6 +599,8 @@ enum Message {
     FileDropped(PathBuf),
     /// The moment for collecting a drop is over.
     DropsDone,
+    /// A face's reading in the status line is due to go.
+    ReadingDone,
     /// The clipboard was read for a paste at a world point, not yet snapped
     /// (`docs/design/clipboard.md`).
     /// `generation` is the engine's when the read began: a result that
@@ -646,6 +670,8 @@ impl Message {
                 | Self::StartWatching
                 | Self::RetryCommit(_)
                 | Self::WindowRescaled
+                | Self::SystemMotion
+                | Self::ToolbarMeasured(_)
                 // Only says a refused paste in the status line.
                 | Self::FieldPasteRefused
                 | Self::FieldCopyRefused
@@ -721,6 +747,7 @@ impl Message {
                     | M::Safety(_)
                     | M::Activity(_)
                     | M::Map(_)
+                    | M::ReducedMotion(_)
                     | M::Audio(_)
                     | M::Input(_)
                     | M::Midi(..)
@@ -794,6 +821,8 @@ impl Message {
             | Self::StartWatching
             | Self::RetryCommit(_)
             | Self::WindowRescaled
+            | Self::SystemMotion
+            | Self::ToolbarMeasured(_)
             // It only says a refused paste in the status line.
             | Self::FieldPasteRefused
             | Self::FieldCopyRefused
@@ -823,7 +852,8 @@ impl Message {
             | Self::AskRecovery
             // These say they were ignored, so they must arrive.
             | Self::FileDropped(_)
-            | Self::DropsDone => true,
+            | Self::DropsDone
+            | Self::ReadingDone => true,
             // The canvas ends what it was doing when it loses input. Those
             // must land, or a button stays held behind the question.
             Self::Canvas(event) => matches!(
@@ -844,6 +874,7 @@ impl Message {
             | Self::ShowShortcuts
             | Self::ShowModuleHelp(_)
             | Self::ResetClip(_)
+            | Self::ResetCounts(_)
             | Self::CloseHelp
             | Self::HelpExample
             | Self::HelpLink(_)
@@ -879,6 +910,7 @@ impl Message {
             | Self::MenuMove { .. }
             | Self::FocusStep { .. }
             | Self::FocusCanvasPart(_)
+            | Self::InputKind { .. }
             | Self::SliderReleased
             | Self::Matrix(_)
             | Self::Preferences(_)
@@ -943,6 +975,17 @@ struct App {
     /// How many presses landed outside the canvas: it lets go of the keys
     /// on its next sync (`canvas.rs`).
     pub(crate) pressed_elsewhere: u64,
+    /// The kind of input that last moved the focus or the selection: true
+    /// for a key the canvas took, Tab onto a tile, or a screen reader's
+    /// Focus or Click, and false after any pointer press in the window. A
+    /// selected tile shows the focus ring only while it is true, as
+    /// `:focus-visible` works (visual-system.md, Selection and focus, When
+    /// each shows).
+    pub(crate) focus_by_key: bool,
+    /// A key took the focus off a stop outside the canvas, leaving nothing
+    /// focused: Escape out of the outline or an inspector field. The canvas
+    /// takes the keys a turn later, and that focus came by the keys too.
+    pub(crate) focus_left_by_key: bool,
     /// The shortcut keys the canvas hears on its next sync (`canvas.rs`).
     pub(crate) canvas_keys: crate::canvas::CanvasKeys,
     /// Every message `update` got, for the `Ui` harness, whose tests read
@@ -1005,6 +1048,13 @@ struct App {
     /// How the canvas starts, for a still image of the window
     /// (`--screenshot-window`). `None` in the app.
     still: Option<loom_canvas::Still>,
+    /// Whether motion was reduced at the last update, so a change of the
+    /// resolved setting refreshes what follows it once.
+    motion_seen: Option<bool>,
+    /// The zoom and centre a measured run opens at, in place of fitting
+    /// the patch (`--measure`, with `--zoom` and `--center`). `None` in the
+    /// app.
+    opening: Option<(Option<f32>, Option<loom_ui_core::Point>)>,
     /// A shortcut on the patch waiting for the check that no text field
     /// has focus (`shortcut.rs`).
     pending_shortcut: Option<shortcut::Shortcut>,
@@ -1037,6 +1087,10 @@ struct App {
     /// The window's scale factor as last read from an update's context, for
     /// drawn display sizes and accessibility bounds in physical pixels.
     window_scale: f32,
+    /// The least width the toolbar's widest set needs, measured once with
+    /// the window's typesetter on the first layout (`ToolbarMeasured`).
+    /// The window's minimum width is the larger of it and the token floor.
+    toolbar_width: Option<f32>,
     /// The watcher threads that outlive a patch (`watching.rs`).
     watchers: watching::AppWatchers,
     /// What waits for a native dialog's answer (`dialogs.rs`). It belongs
@@ -1049,7 +1103,7 @@ struct App {
 /// Where a patch comes from.
 enum Source<'a> {
     Empty,
-    Generated(usize),
+    Generated(layout::Generate),
     File(&'a Path),
     /// A recovery copy (`docs/design/autosave.md`).
     Recovered(Box<Patch>),
@@ -1154,6 +1208,38 @@ impl App {
         self.session.controller.collect_garbage();
     }
 
+    /// Follows a change of the resolved motion, from the system or from
+    /// Preferences, or the first update with a system already set to
+    /// reduce: it reaches the faces, the beat phase's probe, and both
+    /// watcher threads at once. Each update calls it first, and a choice in
+    /// Preferences calls it at once, so the beat probe needs no other
+    /// message to arrive.
+    pub(crate) fn follow_motion(&mut self) {
+        let reduced = self.motion_reduced();
+        if self.motion_seen != Some(reduced) {
+            self.motion_seen = Some(reduced);
+            // Reduced motion draws snapshots through the traces, so the
+            // faces' newest pictures go.
+            if reduced {
+                self.session.face_traces = loom_canvas::ScopeTraces::new();
+            }
+            // The beat phase's probe exists only while motion is reduced and
+            // a ring the transport drives is shown: sync it only when that
+            // changes, so a commit comes only with a new probe.
+            let wanted = reduced && self.a_driven_ring_is_shown();
+            let has = self
+                .session
+                .engine
+                .live
+                .transport_probe(loom_core::ProbeTarget::BeatPhase)
+                .is_some();
+            if wanted != has {
+                self.sync_probes();
+            }
+            self.refresh_values();
+        }
+    }
+
     /// Runs the engine for `frames` frames on silent buffers, as an audio
     /// device would. For tests and `--frames`: the window never runs the
     /// idle engine. Runs in chunks, so a long run needs no long buffers;
@@ -1188,7 +1274,12 @@ impl App {
         // A module added straight to the controller is a top-level module
         // the hierarchy must know (ADR-0039, invariant 1).
         self.session.hierarchy.adopt(self.session.controller.graph());
-        layout::auto_layout(&self.session.controller, &mut self.session.positions);
+        layout::auto_layout_levels(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.session.sizes,
+            &mut self.session.positions,
+        );
         self.session.scene = scene::build_with_clock(
             &self.session.controller,
             &self.session.hierarchy,
@@ -1205,7 +1296,7 @@ impl App {
 
     /// Rebuilds the control, light, and meter values. Only changed values
     /// change what the canvas uploads.
-    fn refresh_values(&mut self) {
+    pub(crate) fn refresh_values(&mut self) {
         // A mode change shows or hides controls, which changes the panel
         // (ADR-0030). Rare: a mode click, never a knob turn.
         let mode_key = scene::mode_key(&self.session.controller);
@@ -1224,7 +1315,8 @@ impl App {
             .session
             .lights
             .iter()
-            .map(|(&light, &level)| (light, (level, 0.0, None)))
+            .filter(|((_, _, read), _)| *read == 0)
+            .map(|(&(module, widget, _), &level)| ((module, widget), (level, 0.0, None)))
             .collect();
         let modules: Vec<u32> = self.session.controller.graph().nodes().map(|(id, _)| id.0).collect();
         for (widget, output) in scene::meter_outputs(&self.session.controller, &modules) {
@@ -1239,6 +1331,28 @@ impl App {
             shown.insert(widget, (level.rms, level.peak, level.right));
         }
         let dragging = self.session.gestures.depth_target();
+        // The faces' ranges show only while motion is reduced; full motion
+        // forgets them, so turning it on again starts a fresh second.
+        let reduced = self.motion_reduced();
+        if !reduced {
+            self.session.face_ranges.clear();
+            self.session.band_rings.clear();
+        }
+        self.drop_stale_count_resets();
+        let mut readings = self.face_readings();
+        // With reduced motion a number line's dots step every 250 ms: the
+        // samples are taken at the boundaries and held between. The counts
+        // stay current, so a reset shows at once.
+        if reduced {
+            let now = self.clock.now();
+            let boundary = self.session.line_step.open(now, crate::motion::STEP);
+            // The rings step from the readings as they are now.
+            readings.held_rings = self.step_rings(&readings, boundary, now);
+            if boundary {
+                self.session.line_lasts = readings.lasts.clone();
+            }
+            readings.lasts = self.session.line_lasts.clone();
+        }
         scene::update_panel_values_dragging(
             &mut self.session.values,
             &self.session.controller,
@@ -1246,6 +1360,8 @@ impl App {
             &shown,
             &self.session.clip_holds,
             dragging,
+            reduced.then_some(&self.session.face_ranges),
+            &readings,
         );
         scene::set_ghosts(
             &mut self.session.values,
@@ -1253,6 +1369,7 @@ impl App {
             &self.session.hierarchy,
             self.session.learn.ghosts().shown(),
         );
+        self.refresh_measured_texts();
         // A scope's window or trigger may have changed.
         self.publish_watch();
     }
@@ -1290,6 +1407,10 @@ impl App {
                     .into_iter()
                     .map(|history| history.output),
             )
+            .chain(scene::line_outputs(
+                &self.session.controller,
+                &self.session.visible_displays,
+            ))
             .collect()
     }
 
@@ -1303,6 +1424,19 @@ impl App {
             .retain(|module, _| graph.node(ModuleId(module)).is_some());
         let wanted = self.metered_outputs();
         self.session.engine.live.sync(&mut self.session.controller, &wanted);
+        let mut phases = BTreeSet::new();
+        if scene::rings_read_the_bar(&self.session.controller, &self.session.visible_displays) {
+            phases.insert(loom_core::ProbeTarget::BarPhase);
+        }
+        // The beat phase steps the rings the transport drives, only while
+        // motion is reduced (module-faces.md, Reduced motion).
+        if self.motion_reduced() && self.a_driven_ring_is_shown() {
+            phases.insert(loom_core::ProbeTarget::BeatPhase);
+        }
+        self.session
+            .engine
+            .live
+            .sync_transport(&mut self.session.controller, &phases);
         let scopes: BTreeSet<OutputRef> =
             scene::scope_outputs(&self.session.controller, &self.session.visible_displays)
                 .into_iter()
@@ -1338,6 +1472,7 @@ impl App {
             .metered_outputs()
             .into_iter()
             .filter_map(|output| self.session.engine.live.probe(output))
+            .chain(self.session.engine.live.transport_probes())
             .collect();
         let rate = self.session.engine.monitor.sample_rate();
         let mut scopes = std::collections::HashMap::<ProbeId, monitor::ScopeWant>::new();
@@ -1404,8 +1539,14 @@ impl App {
         self.session
             .carrying
             .retain(|output| self.session.engine.live.probe(*output).is_some());
+        let lasts = scene::line_outputs(&self.session.controller, &self.session.visible_displays)
+            .into_iter()
+            .filter_map(|output| self.session.engine.live.probe(output))
+            .chain(self.session.engine.live.transport_probes())
+            .collect();
         let list = monitor::WatchList {
             meters,
+            lasts,
             activity,
             scopes,
             histories,
@@ -1413,6 +1554,7 @@ impl App {
             xy,
             peak_resets: self.peak_resets(),
             full_traces: self.session.full_traces,
+            reduced_motion: self.motion_reduced(),
         };
         // An equal list changes nothing, so the thread is not woken.
         self.session.engine.monitor.watch(list);
@@ -1484,13 +1626,40 @@ impl App {
 
     /// Gives each new trace from the telemetry thread to the widgets that show
     /// its probe. `shown` is each widget with its probe, if it has one.
+    /// A moving face's picture goes to the faces' own store, which the
+    /// canvas takes from on the frame budget's tick, unless motion is
+    /// reduced, when it is a snapshot drawn as it comes.
     fn give_traces(&mut self, traces: Vec<(ProbeId, loom_canvas::Trace)>, shown: &[((u32, usize), Option<ProbeId>)]) {
+        let budgeted = !self.motion_reduced();
         for (probe, trace) in traces {
             for &((module, widget), showing) in shown {
-                if showing == Some(probe) {
+                if showing != Some(probe) {
+                    continue;
+                }
+                if budgeted && self.is_moving_face((module, widget)) {
+                    self.session.face_traces.set(module, widget, trace.clone());
+                } else {
                     self.session.traces.set(module, widget, trace.clone());
                 }
             }
+        }
+        // A measured face's words follow its spectrum, as a live value.
+        let graph = self.session.controller.graph();
+        let mut texts = Vec::new();
+        for &((module, widget), _) in shown {
+            if let Some(node) = graph.node(loom_core::ModuleId(module))
+                && node
+                    .descriptor
+                    .panel
+                    .widgets
+                    .get(widget)
+                    .is_some_and(|w| w.face_spec().is_some_and(|face| face.measured_output().is_some()))
+            {
+                texts.push((module, widget, self.measured_text(module, widget, node)));
+            }
+        }
+        for (module, widget, text) in texts {
+            self.session.values.set_face_text(module, widget, text);
         }
     }
 
@@ -1653,9 +1822,13 @@ impl App {
     pub(crate) fn update(&mut self, message: Message, cx: &loom_ui::Context<'_, Message>) -> loom_ui::Effects<Message> {
         // The copy of focus follows the runtime's; `FocusMoved` is how it
         // catches up, so it may arrive with the two apart. So may
-        // `PressedElsewhere`, sent beside a press whose focus report comes
-        // a turn later; it only counts, and reads no focus.
-        if !matches!(message, Message::FocusMoved(_) | Message::PressedElsewhere) {
+        // `PressedElsewhere` and `InputKind`, sent beside a press whose
+        // focus report comes a turn later; they only count or set a flag,
+        // and read no focus.
+        if !matches!(
+            message,
+            Message::FocusMoved(_) | Message::PressedElsewhere | Message::InputKind { .. }
+        ) {
             debug_assert_eq!(
                 self.focus,
                 cx.focused().map(crate::canvas::focus_stop),
@@ -1663,6 +1836,7 @@ impl App {
             );
         }
         self.read_window(cx);
+        self.follow_motion();
         // Where the canvas is and its open value field, for a screen
         // reader's action that places something, as a tile's menu, and for
         // where the tree says the canvas's focus is (`a11y.rs`).
@@ -1731,6 +1905,7 @@ impl App {
             _ => None,
         };
         self.apply_at(message, now);
+        self.follow_selection();
         if let Some(row) = drag_row {
             let allowed = !self.session.learn.is_on();
             self.session.gestures.hover_row(row, allowed);
@@ -1880,6 +2055,14 @@ impl App {
             }
             Message::FocusStep { back } => self.effect(loom_ui::Effects::focus_step(back)),
             Message::FocusCanvasPart(id) => self.focus_canvas_part(&id),
+            Message::InputKind { key } => {
+                self.focus_by_key = key;
+                // A pointer press decides from now on, so a stop a key left
+                // earlier no longer counts.
+                if !key {
+                    self.focus_left_by_key = false;
+                }
+            }
             Message::MenuMove { to } => self.menu_move(to),
             Message::ToolbarFocus(stop) => self.toolbar_focus(stop),
             Message::Canvas(CanvasEvent::Paste { world }) => {
@@ -1917,6 +2100,23 @@ impl App {
             Message::PressedElsewhere => self.pressed_elsewhere += 1,
             Message::CanvasKey(key) => self.canvas_keys.push(key),
             Message::FocusMoved(focus) => {
+                // Focus the keys bring to the canvas from another stop shows
+                // the tile's ring: Escape out of the outline or an inspector
+                // field, Enter on an outline row (visual-system.md, When each
+                // shows). Such a key often drops the focus first, and the
+                // canvas takes it a turn later, so a stop left by a key
+                // counts. Focus the canvas takes from nothing otherwise
+                // follows a shortcut's selection, such as paste or undo
+                // after a press, which moves no focus: the press decides.
+                let canvas = crate::canvas::canvas_id();
+                let from_a_stop = self.focus.as_ref().is_some_and(|old| *old != canvas);
+                if focus.as_ref() == Some(&canvas)
+                    && self.window_now.by_key
+                    && (from_a_stop || (self.focus.is_none() && self.focus_left_by_key))
+                {
+                    self.focus_by_key = true;
+                }
+                self.focus_left_by_key = focus.is_none() && from_a_stop && self.window_now.by_key;
                 self.focus_moved(focus);
                 // Focus leaving a field commits its draft (a value, the
                 // MIDI range, a tag, the authors), and `FocusMoved` keeps
@@ -2238,6 +2438,7 @@ impl App {
             | Message::ToolbarFocus(_)
             | Message::MenuTab { .. }
             | Message::FocusCanvasPart(_)
+            | Message::InputKind { .. }
             | Message::MenuMove { .. }
             | Message::FocusStep { .. }
             | Message::FocusMoved(_)
@@ -2270,6 +2471,7 @@ impl App {
                     self.reset_clip(meter, true);
                 }
             }
+            Message::ResetCounts(id) => self.reset_counts(id),
             Message::OpenLevel(level) => self.show_level(&level),
             Message::OpenTile(id) => {
                 self.overlays.close_tile_menu();
@@ -2352,6 +2554,10 @@ impl App {
             Message::Recent(message) => self.recent_message(message),
             Message::FileDropped(path) => self.file_dropped(path),
             Message::DropsDone => self.drops_done(),
+            Message::ReadingDone => {
+                let now = self.clock.now();
+                self.alerts.expire_reading(now);
+            }
             Message::ProbeMenu(message) => {
                 if let (Some(menu), probe_menu::Message::Pick(probe)) = (self.overlays.take_probe_menu(), message) {
                     self.add_probe(probe, menu.output, menu.world);
@@ -2365,6 +2571,10 @@ impl App {
             Message::OpenBrowser => self.browser_key += 1,
             Message::Panic => self.panic(),
             Message::WindowRescaled => {}
+            // The faces' bands and the watchers follow the new setting at
+            // once (preferences.md, Reduced motion).
+            Message::SystemMotion => self.refresh_values(),
+            Message::ToolbarMeasured(width) => self.toolbar_width = Some(width),
             Message::DismissError(cause) => self.alerts.dismiss(cause),
             Message::MidiPoll => self.poll_midi(),
             Message::HoldNote => {
@@ -2398,12 +2608,12 @@ impl App {
             Message::BenchDone => self.quit = true,
             Message::Frame(now) => {
                 self.meter.record(now);
-                self.update_live_values();
+                self.update_live_values(now);
                 self.session.controller.collect_garbage();
                 self.update_dropouts(now);
             }
             Message::LiveFrame => {
-                self.update_live_values();
+                self.update_live_values(self.clock.now());
                 if !self.rig.input.feedback_warned() && self.rig.input.port().is_some() {
                     self.sync_audio_input();
                 }
@@ -2622,8 +2832,7 @@ Drag a knob up or down; Shift for fine steps; double-click resets it.\n\
 Tab and Shift-Tab select modules in reading order. Enter focuses the selected module's first control.\n\
 With a control focused, Tab moves between controls and arrow keys change values. Enter or a digit starts typing a value on a knob, fader, or number. Space or Enter acts on a toggle, radio, or button.\n\
 Escape clears control focus, then the selection. With a module selected and no control focused, arrow keys move it.\n\
-Right-drag or two-finger scroll to pan. Wheel or Cmd/Ctrl-scroll to zoom. Cmd/Ctrl+0 zooms to 100%.\n\
-F or Home frames the patch.\n\
+Right-drag or two-finger scroll to pan. Wheel or Cmd/Ctrl-scroll to zoom.\n\
 F1, or Cmd/Ctrl+/, opens help for the selected module, or this page.\n\
 Shift+F10, the menu key, or Alt+Enter (Option+Return) opens the selected module's menu.\n\
 Ctrl+Tab and Ctrl+Shift+Tab, or F6 and Shift+F6, move between the canvas, the right column, and the toolbar.\n\

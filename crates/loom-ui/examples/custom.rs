@@ -15,7 +15,7 @@
 
 use loom_ui::access::{Access, Role, Value};
 use loom_ui::headless::Harness;
-use loom_ui::paint::{CheckLook, Painter, PanelStyle, Quad, Segment, Shadow, TextRun};
+use loom_ui::paint::{CheckLook, IconRun, Painter, PanelStyle, Quad, Segment, Shadow, TextRun};
 use loom_ui::{
     App, Context, Custom, CustomEvent, CustomKind, DriverEvent, Effects, Element, Layer, Length, Moment, Out,
     RingStyle, Used, View, WindowSpec, WindowState,
@@ -79,6 +79,7 @@ impl Custom<Meters> for MeterState {
     fn paint(&self, _app: &Meters, bounds: Rect, painter: &mut dyn loom_ui::paint::TextPainter) {
         let full = (self.shown - FLOOR) / -FLOOR;
         painter.quad(Quad {
+            angle: 0.0,
             rect: Rect::new(bounds.position(), Size::new(bounds.width * full, bounds.height)),
             fill: BAR,
             border: Color::TRANSPARENT,
@@ -101,6 +102,28 @@ struct Meters {
 }
 
 impl App for Meters {
+    /// This example is a host of its own, not LoomDSP, so it writes its own
+    /// hover text look: dark text on a light box.
+    fn hint_style(&self) -> loom_ui::HintStyle {
+        loom_ui::HintStyle {
+            text: loom_ui_core::TextStyle {
+                size: 12.0,
+                line_height: 1.3,
+                weight: loom_ui_core::Weight::Regular,
+                tabular: false,
+            },
+            colour: loom_ui_core::Color::rgb(0.1, 0.1, 0.1),
+            background: loom_ui_core::Color::rgb(0.95, 0.95, 0.95),
+            border: loom_ui_core::Color::rgb(0.6, 0.6, 0.6),
+            border_width: 1.0,
+            radius: 4.0,
+            padding: 6.0,
+            max_width: 480.0,
+            gap: 2.0,
+            margin: 4.0,
+        }
+    }
+
     type Message = Message;
 
     fn update(&mut self, message: Message, _cx: &Context<'_, Message>) -> Effects<Message> {
@@ -168,6 +191,7 @@ impl Painter for Printer {
     }
     fn segment(&mut self, _segment: Segment) {}
     fn shadow(&mut self, _shadow: Shadow) {}
+    fn icon(&mut self, _icon: &IconRun) {}
     fn begin_layer(&mut self, _clip: Rect) {}
     fn end_layer(&mut self) {}
 }
@@ -192,7 +216,11 @@ fn style() -> PanelStyle {
             edge: grey,
             fill: BAR,
             mark: Color::BLACK,
+            border: 1.0,
+            radius: 2.0,
+            stroke: 2.0,
         },
+        radio: loom_ui::paint::RadioLook { ring: 1.5, dot: 6.0 },
     }
 }
 

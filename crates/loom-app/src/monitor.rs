@@ -5,6 +5,12 @@
 //!
 //! Every message to the app redraws the window, so draining telemetry on a
 //! UI timer would draw frames even when every meter is silent.
+//!
+//! While motion is reduced, the scopes, level histories, spectra, and XY
+//! traces go out as still snapshots, at most once a second and only when
+//! what they draw changed (module-faces.md, Reduced motion, The four
+//! displays). The thread drains at the same rate, so no queue fills, and
+//! meters, peaks, and activity go out as before.
 
 mod xy_distance;
 
@@ -42,6 +48,10 @@ const SILENT_READS: u8 = 2;
 pub struct WatchList {
     /// Meter probes whose levels are drawn.
     pub meters: HashSet<ProbeId>,
+    /// Meter probes a face reads, a number line's dot or a ring's hand,
+    /// whose last sample counts as a change. A plain meter's does not, so a
+    /// steady tone sends nothing (module-faces.md, The probe's reading).
+    pub lasts: HashSet<ProbeId>,
     /// Meter probes whose activity (carrying or silent) is shown.
     pub activity: HashSet<ProbeId>,
     /// Scope probes on screen, with the trace each asks for.
@@ -57,9 +67,12 @@ pub struct WatchList {
     /// peak hold, so the thread reports that meter's peaks again from there.
     /// Two meters on one output share the probe and keep their own counts.
     pub peak_resets: HashMap<MeterWidget, (ProbeId, u64)>,
-    /// True when scopes draw full traces (close zoom), false for a flat
-    /// line at their level (middle zoom).
+    /// True when scopes draw full traces (the Full step), false for a flat
+    /// line at their level (the Reduced step).
     pub full_traces: bool,
+    /// True while motion is reduced: traces go out as snapshots, at most
+    /// once a second.
+    pub reduced_motion: bool,
 }
 
 /// What one scope on screen shows.
@@ -145,7 +158,7 @@ pub struct Update {
     /// Meter levels that changed by at least one of 256 steps.
     pub levels: Vec<(ProbeId, Level)>,
     /// Scope traces whose line moved by more than half a pixel as drawn, or
-    /// whose level changed at the middle zoom ([`scope_moved`]): a still or
+    /// whose level changed at the Reduced step ([`scope_moved`]): a still or
     /// silent signal, or a steady smooth wave, sends none.
     pub traces: Vec<(ProbeId, loom_canvas::Trace)>,
     /// Level histories that moved: a still or silent one sends none.
@@ -204,6 +217,12 @@ pub struct Watcher {
     activity: HashMap<ProbeId, Activity>,
     shown_activity: HashMap<ProbeId, bool>,
     last_activity_read: Option<Instant>,
+    /// While motion is reduced, when the next snapshot of the traces may
+    /// go out.
+    next_snapshot: Option<Instant>,
+    /// The snapshot time an update now held by the caller would set, once
+    /// it is sent.
+    pending_snapshot: Option<Instant>,
 }
 
 impl Watcher {
@@ -228,7 +247,7 @@ impl Watcher {
             .collect();
         self.shown_levels
             .retain(|probe, _| current.iter().any(|(p, _)| p == probe));
-        let levels = changed(&self.shown_levels, &current);
+        let levels = changed(&self.shown_levels, &current, &watch.lasts);
 
         self.scopes.retain(|probe, _| watch.scopes.contains_key(probe));
         self.shown_traces.retain(|probe, _| watch.scopes.contains_key(probe));
@@ -393,8 +412,34 @@ impl Watcher {
             .collect()
     }
 
+    /// While motion is reduced, keeps `update`'s traces back until a second
+    /// has passed since the last snapshot went out. What was held is not
+    /// marked sent, so the next snapshot shows the latest picture, and a
+    /// silent display, which sends nothing, keeps its last snapshot.
+    pub fn hold_snapshots(&mut self, watch: &WatchList, update: &mut Update, now: Instant) {
+        self.pending_snapshot = None;
+        let traced = !(update.traces.is_empty()
+            && update.histories.is_empty()
+            && update.spectra.is_empty()
+            && update.xy.is_empty());
+        if !watch.reduced_motion || !traced {
+            return;
+        }
+        if self.next_snapshot.is_some_and(|next| now < next) {
+            update.traces.clear();
+            update.histories.clear();
+            update.spectra.clear();
+            update.xy.clear();
+        } else {
+            self.pending_snapshot = Some(now + crate::motion::SNAPSHOT);
+        }
+    }
+
     /// Notes that the UI has `update`, so it is not sent again.
     pub fn sent(&mut self, update: &Update) {
+        if let Some(next) = self.pending_snapshot.take() {
+            self.next_snapshot = Some(next);
+        }
         for (probe, level) in &update.levels {
             self.shown_levels.insert(*probe, steps(*level));
         }
@@ -547,7 +592,7 @@ pub const SCOPE_SEGMENT_CAP: usize = 64;
 /// Sampling and the trigger offset are explained in `docs/learn/triggered-scope.md`.
 ///
 /// Nothing shown yet counts as moved. With no drawn size known, any change
-/// counts. When both traces have no points (the middle zoom, where only the
+/// counts. When both traces have no points (the Reduced step, where only the
 /// level is drawn), any change of the level's 256 steps counts. When one has
 /// points and the other has none, it moved. Otherwise only the points are
 /// compared, so a level change alone sends nothing: a point of either trace
@@ -709,24 +754,48 @@ fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-/// The quantised left and optional right meter levels.
-pub type MeterSteps = (u8, u8, Option<(u8, u8)>);
+/// A meter reading as drawn, so only a visible change is sent: in order,
+/// the left side's RMS and its peak, in 256 steps each; the right side's
+/// RMS and peak, for a stereo port; and the last sample in [`LAST_STEPS`]
+/// steps a unit, which counts only for a probe a face reads.
+pub type MeterSteps = (u8, u8, Option<(u8, u8)>, i32);
 
-/// A level as drawn: 256 steps for RMS and peak.
+/// How finely a reading's last sample counts as a change: 1/1024 of a
+/// unit, under a pixel on any face's axis or ring, so a dot or a hand
+/// that moves is sent and a still one is not (module-faces.md, The
+/// probe's reading).
+const LAST_STEPS: f32 = 1024.0;
+
+/// A level as drawn: 256 steps for RMS and peak, and its last sample's
+/// steps.
 fn steps(level: Level) -> MeterSteps {
     let step = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     (
         step(level.rms),
         step(level.peak),
         level.right.map(|(rms, peak)| (step(rms), step(peak))),
+        if level.last.is_finite() {
+            (level.last * LAST_STEPS).round() as i32
+        } else {
+            0
+        },
     )
 }
 
-/// The levels that differ from `shown` by at least one step.
-pub fn changed(shown: &HashMap<ProbeId, MeterSteps>, levels: &[(ProbeId, Level)]) -> Vec<(ProbeId, Level)> {
+/// The levels that differ from `shown` by at least one step. The last
+/// sample counts only for the probes in `lasts`, the ones a face reads.
+pub fn changed(
+    shown: &HashMap<ProbeId, MeterSteps>,
+    levels: &[(ProbeId, Level)],
+    lasts: &HashSet<ProbeId>,
+) -> Vec<(ProbeId, Level)> {
     levels
         .iter()
-        .filter(|(probe, level)| shown.get(probe).copied().unwrap_or((0, 0, None)) != steps(*level))
+        .filter(|(probe, level)| {
+            let (rms, peak, right, last) = shown.get(probe).copied().unwrap_or((0, 0, None, 0));
+            let now = steps(*level);
+            (rms, peak, right) != (now.0, now.1, now.2) || (lasts.contains(probe) && last != now.3)
+        })
         .copied()
         .collect()
 }
@@ -767,6 +836,7 @@ pub fn run(monitor: &Monitor, tx: Outlet<Update>) {
             Instant::now(),
         );
         update.xy = watcher.take_pairs(&watch, telemetry.pairs(), monitor.sample_rate);
+        watcher.hold_snapshots(&watch, &mut update, Instant::now());
         if !update.is_empty() {
             match tx.try_send(update.clone()) {
                 Ok(()) => watcher.sent(&update),

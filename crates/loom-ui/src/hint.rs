@@ -18,7 +18,7 @@
 
 use crate::element::{Element, Length};
 use crate::layout::Layout;
-use loom_ui_core::{Color, Point, Rect, Size, TextMeasure, TextStyle, UiId, Weight};
+use loom_ui_core::{Color, Point, Rect, Size, TextMeasure, TextStyle, UiId};
 
 /// How hover text looks: the app fills it from its style tokens
 /// ([`App::hint_style`](crate::App::hint_style)), as it fills
@@ -43,28 +43,9 @@ pub struct HintStyle {
     pub max_width: f32,
     /// The room between the box and its element.
     pub gap: f32,
-}
-
-impl Default for HintStyle {
-    /// Dark grey on light grey, 12 px text, 6 px padding, at most 480 wide:
-    /// readable, so an app that sets nothing still shows its hover text.
-    fn default() -> Self {
-        Self {
-            text: TextStyle {
-                size: 12.0,
-                line_height: 1.3,
-                weight: Weight::Regular,
-            },
-            colour: Color::rgb(0.1, 0.1, 0.1),
-            background: Color::rgb(0.95, 0.95, 0.95),
-            border: Color::rgb(0.6, 0.6, 0.6),
-            border_width: 1.0,
-            radius: 4.0,
-            padding: 6.0,
-            max_width: 480.0,
-            gap: 2.0,
-        }
-    }
+    /// The least room between the box and each edge of the window, so its
+    /// border is never cut there.
+    pub margin: f32,
 }
 
 /// What the runtime keeps between frames to choose the hover text. Which
@@ -163,7 +144,9 @@ impl std::fmt::Debug for Shown {
 
 /// Lays out `text`, the hover text of the element at `anchor`, in a window
 /// of `window` size, with `style`, and places it above the element, or
-/// below it when there is no room above.
+/// below it when there is no room above. The box stays inside the window
+/// with the style's margin to spare at every edge, so its border is never
+/// cut (section 5, rule 11).
 pub(crate) fn place(
     source: UiId,
     text: String,
@@ -179,7 +162,7 @@ pub(crate) fn place(
             .wrap()
             .colour(style.colour)
             .padding(style.padding)
-            .max_width(style.max_width.min(window.width))
+            .max_width(style.max_width.min(window.width - 2.0 * style.margin).max(0.0))
             .width(Length::Shrink)
             .background(style.background)
             .border(style.border_width, style.border)
@@ -187,14 +170,15 @@ pub(crate) fn place(
     );
     layout.compute(window, measure);
     let size = layout.size();
-    let x = anchor.x.min(window.width - size.width).max(0.0);
+    let margin = style.margin;
+    let x = anchor.x.min(window.width - margin - size.width).max(margin);
     let above = anchor.y - style.gap - size.height;
-    let y = if above >= 0.0 {
+    let y = if above >= margin {
         above
     } else {
         (anchor.y + anchor.height + style.gap)
-            .min(window.height - size.height)
-            .max(0.0)
+            .min(window.height - margin - size.height)
+            .max(margin)
     };
     let rect = Rect::new(Point::new(x, y), size);
     Shown {

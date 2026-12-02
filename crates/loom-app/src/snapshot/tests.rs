@@ -50,11 +50,11 @@ fn a_dump_shows_the_focused_value_in_place_of_the_caption() {
         .find(|(_, w)| w.label == "Cutoff")
         .unwrap();
     let module = app.session.scene.module(4).unwrap();
-    loom_canvas::for_each_tile_text(module, |item| {
+    loom_canvas::for_each_tile_text(module, &loom_style::DARK, |item| {
         if item.kind == TextKind::Caption(index) {
             assert_eq!(
                 cutoff.shown.as_deref(),
-                Some(item.fit_value(module, &cutoff.text).as_ref())
+                Some(item.fit_value(module, &loom_style::DARK, &cutoff.text).as_ref())
             );
         }
     });
@@ -139,10 +139,11 @@ fn a_cut_label_shows_what_the_tile_draws() {
     let module = ModuleView {
         size: None,
         unknown: false,
+        voices: 1,
         id: 1,
         title: "Cramped".into(),
         hover: loom_canvas::HoverText::default(),
-        accent: loom_ui_core::Color::BLACK,
+        icon: None,
         position: loom_ui_core::Point::ORIGIN,
         inputs: Vec::new(),
         outputs: Vec::new(),

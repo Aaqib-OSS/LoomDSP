@@ -263,9 +263,9 @@ const FLAT: &str = r#"Patch(
     metadata: Metadata(name: "Flat"),
     modules: [
         PatchModule(id: 1, kind: "loom.midi.note@1", position: Some((0.0, 0.0))),
-        PatchModule(id: 2, kind: "loom.phase.generator@1", position: Some((192.0, 0.0))),
-        PatchModule(id: 3, kind: "loom.osc.sine@1", position: Some((384.0, 0.0))),
-        PatchModule(id: 4, kind: "loom.io.audio-out@1", position: Some((576.0, 0.0))),
+        PatchModule(id: 2, kind: "loom.phase.generator@1", position: Some((195.0, 0.0))),
+        PatchModule(id: 3, kind: "loom.osc.sine@1", position: Some((390.0, 0.0))),
+        PatchModule(id: 4, kind: "loom.io.audio-out@1", position: Some((585.0, 0.0))),
         PatchModule(id: 5, kind: "loom.clock.transport@1", position: Some((0.0, 240.0))),
     ],
     cables: [
@@ -332,7 +332,7 @@ fn ctrl_g_makes_a_sub_patch_and_undo_brings_the_modules_back() {
     assert_eq!(graph_cables(ui.app()), before, "the sound did not change");
     assert_eq!(ui.app().current_patch().subpatches.len(), 1);
     // The tile stands where the members were.
-    assert_eq!(ui.app().session.positions[&tile.id], (192.0, 0.0));
+    assert_eq!(ui.app().session.positions[&tile.id], (195.0, 0.0));
 
     ui.app_mut().undo();
     assert!(ui.app().session.hierarchy.is_flat());
@@ -1445,7 +1445,7 @@ fn a_mapping_row_says_its_range_is_a_share_of_the_exposed_range() {
     };
     app.session.controller.map_midi(control, svf, cutoff).unwrap();
     app.commit();
-    let note = "Low and High are a share of 200.0 Hz to 2000 Hz, the range exposed on Filter.";
+    let note = "Low and High are a share of 200 Hz to 2.0 kHz, the range exposed on Filter.";
     let inner = inspector_text(&mut app, svf.0);
     assert!(inner.contains(note), "the inner row: {inner}");
     let surface = inspector_text(&mut app, 2);

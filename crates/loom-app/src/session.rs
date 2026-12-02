@@ -111,18 +111,51 @@ pub(crate) struct PatchSession {
     pub(crate) values: PanelValues,
     /// Last brightness of each light, by module and widget.
     pub(crate) lights: BTreeMap<lights::Light, f32>,
+    /// While motion is reduced, each face's range over the last second, by
+    /// module, widget, and handle parameter (module-faces.md, The band).
+    pub(crate) face_ranges: crate::scene::FaceRanges,
+    /// While motion is reduced, the last second of the faces whose band
+    /// follows a modulated parameter, which no light reading brings: EQ's
+    /// and Crossover's. A face that reads a display value keeps its ring on
+    /// the light thread (`lights.rs`).
+    pub(crate) band_rings: std::collections::HashMap<(u32, usize, usize), crate::faces::BandRing>,
+    /// The next 250 ms boundary at which live dots move, while motion is
+    /// reduced (module-faces.md, Reduced motion).
+    pub(crate) live_step: crate::motion::Gate,
     /// Latest level of each meter probe.
     pub(crate) meter_levels: std::collections::HashMap<ProbeId, crate::live::Level>,
     /// Each meter's clip light and peak hold. By widget, not by probe, because
     /// a probe goes away with the meter on screen (`clip.rs`).
     pub(crate) clip_holds: clip::ClipHolds,
+    /// Each Divide's counts as read at its last reset, with the engine
+    /// generation they were read from: its face shows each count less
+    /// these. A reset sends nothing to the engine, and one kept from
+    /// another engine is dropped (module-faces.md, How the counts are
+    /// kept).
+    pub(crate) count_resets: BTreeMap<u32, crate::faces::CountReset>,
+    /// The probed outputs' last samples the number lines show while
+    /// motion is reduced, taken at 250 ms boundaries, so their dots step
+    /// (module-faces.md, the number line's reduced-motion form).
+    pub(crate) line_lasts: BTreeMap<loom_core::OutputRef, f32>,
+    /// The 250 ms boundaries those steps fall on.
+    pub(crate) line_step: crate::motion::Gate,
+    /// The phase rings' steps while motion is reduced: once per beat on a
+    /// ring the transport drives, every 250 ms otherwise (module-faces.md,
+    /// Reduced motion).
+    pub(crate) ring_steps: crate::faces::phase_ring::RingSteps,
     /// The traces of the scopes on screen (`docs/design/panels.md`, Drawing
     /// the scope trace).
     pub(crate) traces: loom_canvas::ScopeTraces,
+    /// The newest pictures of the moving faces, Spectrum's, apart from
+    /// `traces`: the canvas takes from here only on the frame budget's
+    /// tick, so a new picture rebuilds nothing until then (module-faces.md,
+    /// rule 5). Empty while motion is reduced, when faces show snapshots
+    /// through `traces`.
+    pub(crate) face_traces: loom_canvas::ScopeTraces,
     /// Outputs carrying a signal (`docs/design/panels.md`, Signal activity
     /// on ports).
     pub(crate) carrying: BTreeSet<OutputRef>,
-    /// True while the canvas draws full scope traces (close zoom), false
+    /// True while the canvas draws full scope traces (a tile at the Full step), false
     /// when it draws only their level.
     pub(crate) full_traces: bool,
     /// Modules whose lights or meters are on screen, as the canvas reports.
@@ -280,9 +313,17 @@ impl PatchSession {
             mode_key,
             values,
             lights: BTreeMap::new(),
+            face_ranges: BTreeMap::new(),
+            band_rings: std::collections::HashMap::new(),
+            live_step: crate::motion::Gate::default(),
             meter_levels: std::collections::HashMap::new(),
             clip_holds: clip::ClipHolds::default(),
+            count_resets: BTreeMap::new(),
+            line_lasts: BTreeMap::new(),
+            line_step: crate::motion::Gate::default(),
+            ring_steps: crate::faces::phase_ring::RingSteps::default(),
             traces: loom_canvas::ScopeTraces::new(),
+            face_traces: loom_canvas::ScopeTraces::new(),
             carrying: BTreeSet::new(),
             full_traces: true,
             visible_displays: Vec::new(),

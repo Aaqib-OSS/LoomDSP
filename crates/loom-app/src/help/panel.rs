@@ -84,6 +84,8 @@ pub(crate) struct Panel {
     title: &'static str,
     /// The family, category, and ID, or nothing for the shortcuts page.
     summary: Option<String>,
+    /// The family's icon, before the summary, when the page has a family.
+    icon: Option<&'static str>,
     /// The one-sentence description.
     description: &'static str,
     /// The notes before the example.
@@ -158,6 +160,7 @@ impl App {
         Panel {
             title: model.name,
             summary: module.then(|| model.summary()),
+            icon: (!model.icon.is_empty()).then_some(model.icon),
             description: model.description,
             lead: notes(&model.lead),
             sections: if module {
@@ -314,12 +317,23 @@ fn build_contents(panel: &Panel) -> Element {
     .width(Length::FILL);
     let mut body = Vec::new();
     if let Some(summary) = &panel.summary {
+        let text = Element::text(summary.clone(), style::SMALL_TEXT)
+            .colour(looks.quiet)
+            .wrap()
+            .width(Length::FILL)
+            .key("summary")
+            .access(Access::label(summary.clone()));
+        // The family's icon before the family word, which the summary
+        // starts with; the icon has no node (help-pages.md, Help in the
+        // app).
         body.push(
-            Element::text(summary.clone(), style::SMALL_TEXT)
-                .colour(looks.quiet)
-                .wrap()
-                .key("summary")
-                .access(Access::label(summary.clone())),
+            match panel.icon.and_then(|name| style::icon_look(name, style::ICON_COLOUR)) {
+                Some(look) => Element::row([Element::icon(look, style::ICON_ROW), text])
+                    .spacing(style::SPACE_SMALL)
+                    .align_y(Align::Center)
+                    .width(Length::FILL),
+                None => text,
+            },
         );
         body.push(
             Element::text(panel.description, style::BODY_TEXT)
@@ -337,7 +351,7 @@ fn build_contents(panel: &Panel) -> Element {
         body.push(button("example", "Open example"));
     }
     body.push(notes("example-notes", &panel.tail, looks));
-    let content = Element::column(body).spacing(12.0).width(Length::FILL);
+    let content = Element::column(body).spacing(style::SPACE_GROUP).width(Length::FILL);
     // The scroll keys reach it from Close too, which is outside it. A
     // filling column takes its content's height at least, as flexbox's
     // minimum does, so the body and the box may shrink to the room the
@@ -350,8 +364,8 @@ fn build_contents(panel: &Panel) -> Element {
         .width(Length::FILL)
         .access(Access::new(Role::ScrollView, "Help text"));
     let dialog = Element::column([title, scroll])
-        .spacing(12.0)
-        .padding(20.0)
+        .spacing(style::SPACE_GROUP)
+        .padding(style::HELP_PADDING)
         .max_width(style::HELP_WIDTH)
         .width(Length::FILL)
         .height(Length::FILL)
@@ -362,7 +376,7 @@ fn build_contents(panel: &Panel) -> Element {
     Element::column([dialog])
         .width(Length::FILL)
         .height(Length::FILL)
-        .padding(30.0)
+        .padding(style::DIALOG_MARGIN)
         .align_x(Align::Center)
 }
 
@@ -401,13 +415,13 @@ fn section(key: &'static str, title: &'static str, entries: &[EntryLines], looks
                     .wrap(),
                 Element::text(*description, style::BODY_TEXT).colour(looks.text).wrap(),
             ])
-            .spacing(2.0)
+            .spacing(style::SPACE_TIGHT)
             .key(*name)
             .access(Access::label(format!("{label}: {details} {description}"))),
         );
     }
     Element::column(rows)
-        .spacing(12.0)
+        .spacing(style::SPACE_GROUP)
         .key(key)
         .access(Access::new(Role::Group, title))
 }
@@ -441,12 +455,15 @@ fn notes(key: &'static str, notes: &Notes, looks: Looks) -> Element {
                 .access(Access::label(words));
             Some(match prefix {
                 Some(mark) => Element::row([Element::text(mark, style).colour(looks.text), text])
-                    .spacing(6.0)
+                    .spacing(style::SPACE_GAP)
                     .width(Length::FILL),
                 None => text,
             })
         });
-    Element::column(blocks).spacing(8.0).key(key).width(Length::FILL)
+    Element::column(blocks)
+        .spacing(style::SPACE_ROW)
+        .key(key)
+        .width(Length::FILL)
 }
 
 /// The pieces of `block` as rich text: bold, inline code in the monospace

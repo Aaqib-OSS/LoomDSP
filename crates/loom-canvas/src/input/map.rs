@@ -3,6 +3,31 @@
 use super::*;
 use loom_ui::paint::{Align, Quad, Segment, TextPainter, TextRun, TextStyle, Vertical, Weight};
 
+/// What a line on the patch map stands for, which picks its colour from
+/// the style: a cable, in its signal's colour, or a modulation assignment,
+/// in the assignment colour, as the canvas draws its own (visual-system.md,
+/// Jacks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapLineKind {
+    /// A cable carrying this signal.
+    Signal(loom_style::SignalRole),
+    /// A modulation assignment: dashed while it is on, dotted while off.
+    Assignment {
+        /// Whether it affects its target.
+        enabled: bool,
+    },
+}
+
+impl MapLineKind {
+    /// Its colour in `style`.
+    pub fn colour(self, style: &Style) -> Color {
+        match self {
+            Self::Signal(role) => style.signal(role),
+            Self::Assignment { .. } => style.roles.assignment,
+        }
+    }
+}
+
 /// A connection to draw between two miniature tiles.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapLine {
@@ -10,12 +35,29 @@ pub struct MapLine {
     pub from: u32,
     /// The target tile.
     pub to: u32,
-    /// The signal's colour.
-    pub colour: Color,
-    /// Thickness in logical pixels.
-    pub width: f32,
-    /// A repeating mark length in logical pixels, or zero for a solid line.
-    pub dash: f32,
+    /// What the line is, and so its colour and its dash.
+    pub kind: MapLineKind,
+    /// True when any cable it stands for carries stereo, which draws it
+    /// thicker.
+    pub stereo: bool,
+}
+
+impl MapLine {
+    /// Its thickness in logical pixels, from the style.
+    pub fn width(&self, style: &Style) -> f32 {
+        let map = &style.canvas.map;
+        if self.stereo { map.stereo_line } else { map.line }
+    }
+
+    /// Its repeating mark length in logical pixels, or zero for a solid
+    /// line, from the style.
+    pub fn dash(&self, style: &Style) -> f32 {
+        match self.kind {
+            MapLineKind::Signal(_) => 0.0,
+            MapLineKind::Assignment { enabled: true } => style.canvas.map.dash,
+            MapLineKind::Assignment { enabled: false } => style.canvas.map.off_dash,
+        }
+    }
 }
 
 /// Data for the overview, taken from the same structure as the outline.
@@ -53,7 +95,8 @@ struct Projection {
 pub(super) struct Artwork {
     generation: (u64, u64, u64),
     area: Rect,
-    palette: Palette,
+    /// The fingerprint of the style it was drawn with.
+    style_key: u64,
     style: TextStyle,
     segments: Vec<Segment>,
     boxes: Vec<Quad>,
@@ -226,23 +269,25 @@ impl CanvasModel<'_> {
         };
         painter.begin_layer(project.area);
         painter.quad(Quad {
+            angle: 0.0,
             rect: project.area,
-            fill: self.palette.control_body,
-            border: self.palette.control_track,
-            border_width: 1.0,
-            radius: 4.0,
+            fill: self.style.surfaces.face_well,
+            border: self.style.surfaces.control_track,
+            border_width: self.style.canvas.map.border,
+            radius: self.style.canvas.map.radius,
         });
         let mut cache = state.map_artwork.borrow_mut();
         let generation = (map.generation, self.scene.generation(), self.scene.overlay_generation());
         let style = TextStyle {
             size: map.text_size,
             weight: Weight::Regular,
-            line_height: 1.1,
+            line_height: self.style.canvas.map.line_height,
+            tabular: false,
         };
         if cache.as_ref().is_none_or(|art| {
             art.generation != generation
                 || art.area != project.area
-                || art.palette != self.palette
+                || art.style_key != self.style_key
                 || art.style != style
         }) {
             *cache = Some(self.map_artwork(map, project, generation, style));
@@ -263,16 +308,17 @@ impl CanvasModel<'_> {
                 vertical: Vertical::Center,
                 style,
                 wrap: false,
-                colour: self.palette.text,
+                colour: self.style.surfaces.text,
                 clip: *rect,
             });
         }
         let view = project.rect(state.camera.visible(canvas.size()));
         painter.quad(Quad {
+            angle: 0.0,
             rect: view,
             fill: Color::TRANSPARENT,
-            border: self.palette.text,
-            border_width: 1.0,
+            border: self.style.surfaces.text,
+            border_width: self.style.canvas.map.view_edge,
             radius: 0.0,
         });
         painter.end_layer();
@@ -297,16 +343,28 @@ impl CanvasModel<'_> {
                 project.point(a.bounds().center()),
                 project.point(b.bounds().center()),
                 *line,
+                self.style,
             );
         }
         for tile in self.scene.modules() {
             let rect = project.rect(tile.bounds());
-            boxes.push(Quad::filled(rect, tile.accent, 1.0));
+            let tokens = &self.style.canvas.map;
+            // The tile colour with its edge, as on the canvas: no family
+            // has a colour (visual-system.md, What stays of the family
+            // colours).
+            boxes.push(Quad {
+                rect,
+                fill: self.style.surfaces.tile,
+                border: self.style.surfaces.tile_edge,
+                border_width: tokens.tile_edge,
+                radius: tokens.tile_radius,
+                angle: 0.0,
+            });
             if map.graph.loops.contains(&tile.id) {
                 boxes.push(Quad::filled(
-                    Rect::new(rect.position(), Size::new(4.0, 4.0)),
-                    self.palette.text,
-                    1.0,
+                    Rect::new(rect.position(), Size::new(tokens.loop_mark, tokens.loop_mark)),
+                    self.style.surfaces.text,
+                    tokens.tile_radius,
                 ));
             }
             if rect.height >= style.size && rect.width > 4.0 {
@@ -319,7 +377,7 @@ impl CanvasModel<'_> {
         Artwork {
             generation,
             area: project.area,
-            palette: self.palette,
+            style_key: self.style_key,
             style,
             segments,
             boxes,
@@ -329,7 +387,9 @@ impl CanvasModel<'_> {
 }
 
 /// Builds one mark per solid line or dash.
-fn line_marks(segments: &mut Vec<Segment>, a: Point, b: Point, line: MapLine) {
+fn line_marks(segments: &mut Vec<Segment>, a: Point, b: Point, line: MapLine, style: &Style) {
+    let colour = line.kind.colour(style);
+    let (width, dash) = (line.width(style), line.dash(style));
     let delta = b - a;
     let length = delta.x.hypot(delta.y);
     if length == 0.0 {
@@ -339,19 +399,19 @@ fn line_marks(segments: &mut Vec<Segment>, a: Point, b: Point, line: MapLine) {
         segments.push(Segment {
             from,
             to,
-            width: line.width,
-            colour: line.colour,
+            width,
+            colour,
         })
     };
-    if line.dash <= 0.0 {
+    if dash <= 0.0 {
         push(a, b);
         return;
     }
     let mut start = 0.0;
     while start < length {
-        let end = (start + line.dash).min(length);
+        let end = (start + dash).min(length);
         push(a + delta * (start / length), a + delta * (end / length));
-        start += 2.0 * line.dash;
+        start += 2.0 * dash;
     }
 }
 

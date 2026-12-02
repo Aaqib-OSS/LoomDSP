@@ -26,7 +26,7 @@ pub(super) fn next_focus(panel: &crate::scene::PanelView, current: Option<usize>
 /// (ADR-0030). Tab and Enter both walk this list.
 pub(super) fn focusable(panel: &crate::scene::PanelView) -> Vec<usize> {
     (0..panel.widgets.len())
-        .filter(|&i| panel.widgets[i].is_control() && !panel.widgets[i].hidden)
+        .filter(|&i| panel.widgets[i].is_focus_stop())
         .collect()
 }
 
@@ -66,38 +66,42 @@ impl CanvasModel<'_> {
         Some(&self.scene.module(module)?.panel.widgets.get(widget)?.kind)
     }
 
-    /// Finds the topmost growable tile whose bottom-right grip is under the pointer.
-    pub(super) fn resize_at(&self, point: Point) -> Option<&crate::scene::ModuleView> {
+    /// The growable tile whose resize grip a press at `point` takes: the
+    /// hit test runs first, and the grip takes only a press its own tile
+    /// would take, so a port row or a control in the grip's corner keeps
+    /// its press (`crate::scene::grip_target`).
+    pub(super) fn resize_at(&self, state: &CanvasInput, point: Point) -> Option<&crate::scene::ModuleView> {
+        let Hit::Module(id) = self.hit(state, point) else {
+            return None;
+        };
         self.scene
-            .modules()
-            .iter()
-            .rev()
-            .find(|tile| tile.bounds().contains(point))
-            .filter(|tile| {
-                let bounds = tile.bounds();
-                tile.is_growable()
-                    && Rect::new(
-                        Point::new(bounds.x + bounds.width - GRID, bounds.y + bounds.height - GRID),
-                        Size::new(GRID, GRID),
-                    )
-                    .contains(point)
-            })
+            .module(id)
+            .filter(|tile| crate::scene::grip_target(tile).is_some_and(|grip| grip.contains(point)))
     }
 
     /// The modulated knob whose ring a press at `world` would grab to drag
     /// depth, given what the hit test found there. Not in MIDI learn mode.
     /// `press` and the hover cursor both ask this one method, so the cursor
     /// always tells the truth about the press (#198 was the two disagreeing).
-    pub(super) fn depth_drag_at(&self, hit: &Hit, world: Point) -> Option<(u32, usize, ControlPart)> {
+    pub(super) fn depth_drag_at(
+        &self,
+        state: &CanvasInput,
+        hit: &Hit,
+        world: Point,
+    ) -> Option<(u32, usize, ControlPart)> {
         if self.learn.is_some() || !matches!(hit, Hit::Widget { .. } | Hit::Module(_)) {
             return None;
         }
-        self.range_ring_at(world)
+        self.range_ring_at(state, world)
     }
 
-    /// The modulated knob whose range ring is under `world`, if any.
-    pub(super) fn range_ring_at(&self, world: Point) -> Option<(u32, usize, ControlPart)> {
+    /// The modulated knob whose range ring is under `world`, if any, on a
+    /// tile that draws its controls at its step.
+    pub(super) fn range_ring_at(&self, state: &CanvasInput, world: Point) -> Option<(u32, usize, ControlPart)> {
         let module = self.scene.modules().iter().rev().find(|m| m.bounds().contains(world))?;
+        if self.steps(state).of(module.id) == crate::Detail::HeaderAndJacks {
+            return None;
+        }
         (0..module.panel.widgets.len()).find_map(|w| Some((module.id, w, self.range_ring_part(module.id, w, world)?)))
     }
 
@@ -105,7 +109,9 @@ impl CanvasModel<'_> {
     pub(super) fn depth_scale(&self, module: u32, widget: usize, part: ControlPart, zoom: f32) -> ValueDrag {
         let rect = self.scene.module(module).and_then(|m| m.widget_bounds(widget));
         match (self.widget_kind(module, widget), rect) {
-            (Some(WidgetViewKind::XyPad { .. }), Some(rect)) => ValueDrag::xy_axis(xy_area(rect), part, zoom),
+            (Some(WidgetViewKind::XyPad { .. }), Some(rect)) => {
+                ValueDrag::xy_axis(xy_area(rect, self.style), part, zoom)
+            }
             _ => self.value_drag(module, widget, zoom),
         }
     }
@@ -115,13 +121,13 @@ impl CanvasModel<'_> {
     pub(super) fn drop_part(&self, module: u32, widget: usize, world: Point) -> ControlPart {
         let rect = self.scene.module(module).and_then(|m| m.widget_bounds(widget));
         match (self.widget_kind(module, widget), rect) {
-            (Some(WidgetViewKind::XyPad { .. }), Some(rect)) => xy_nearest_edge(xy_area(rect), world),
+            (Some(WidgetViewKind::XyPad { .. }), Some(rect)) => xy_nearest_edge(xy_area(rect, self.style), world),
             (Some(WidgetViewKind::Range { vertical, .. }), Some(rect)) => {
                 let (low, high) = (
                     self.part_position(module, widget, ControlPart::Main),
                     self.part_position(module, widget, ControlPart::Second),
                 );
-                range_nearest(rect, *vertical, low, high, world)
+                range_nearest(rect, *vertical, low, high, world, self.style)
             }
             _ => ControlPart::Main,
         }
@@ -137,7 +143,7 @@ impl CanvasModel<'_> {
                 let rect = self.scene.module(module)?.widget_bounds(widget)?;
                 let low = self.part_position(module, widget, ControlPart::Main);
                 let high = self.part_position(module, widget, ControlPart::Second);
-                RangeGrab::at(rect, *vertical, low, high, world).map(RangeGrab::reset)
+                RangeGrab::at(rect, *vertical, low, high, world, self.style).map(RangeGrab::reset)
             }
             _ => Some(ControlPart::Main),
         }
@@ -263,8 +269,12 @@ impl CanvasModel<'_> {
     pub(super) fn value_drag(&self, module: u32, widget: usize, zoom: f32) -> ValueDrag {
         let rect = self.scene.module(module).and_then(|m| m.widget_bounds(widget));
         match (self.widget_kind(module, widget), rect) {
-            (Some(WidgetViewKind::Fader { vertical, .. }), Some(rect)) => ValueDrag::fader(rect, *vertical, zoom),
-            (Some(WidgetViewKind::Range { vertical, .. }), Some(rect)) => ValueDrag::range(rect, *vertical, zoom),
+            (Some(WidgetViewKind::Fader { vertical, .. }), Some(rect)) => {
+                ValueDrag::fader(rect, *vertical, zoom, self.style)
+            }
+            (Some(WidgetViewKind::Range { vertical, .. }), Some(rect)) => {
+                ValueDrag::range(rect, *vertical, zoom, self.style)
+            }
             (Some(WidgetViewKind::Number { steps, .. }), _) => ValueDrag::number(*steps),
             _ => ValueDrag::KNOB,
         }
@@ -279,17 +289,17 @@ impl CanvasModel<'_> {
         let rect = self.scene.module(module)?.widget_bounds(widget)?;
         let part = match self.widget_kind(module, widget)? {
             WidgetViewKind::Knob { .. } => {
-                let d = world - crate::controls::knob_centre(rect);
+                let d = world - crate::controls::knob_centre(rect, self.style);
                 let distance = (d.x * d.x + d.y * d.y).sqrt();
-                (crate::controls::RANGE_RING_INNER..=crate::controls::RANGE_RING_OUTER)
+                crate::controls::range_ring_reach(self.style)
                     .contains(&distance)
                     .then_some(ControlPart::Main)
             }
             WidgetViewKind::Fader { vertical, .. } => {
-                crate::controls::on_fader_bar(rect, *vertical, world).then_some(ControlPart::Main)
+                crate::controls::on_fader_bar(rect, *vertical, world, self.style).then_some(ControlPart::Main)
             }
-            WidgetViewKind::XyPad { .. } => xy_bar_at(xy_area(rect), world),
-            WidgetViewKind::Range { vertical, .. } => range_bar_at(rect, *vertical, world),
+            WidgetViewKind::XyPad { .. } => xy_bar_at(xy_area(rect, self.style), world, self.style),
+            WidgetViewKind::Range { vertical, .. } => range_bar_at(rect, *vertical, world, self.style),
             _ => None,
         }?;
         let mark = self.values?.part_mark(module, widget, part);
@@ -527,7 +537,7 @@ impl CanvasModel<'_> {
                         .scene
                         .module(m)
                         .and_then(|module| module.panel.widgets.get(w))
-                        .is_some_and(|widget| widget.is_control() && !widget.hidden)
+                        .is_some_and(WidgetView::is_focus_stop)
             })
         {
             state.focus.clear();
@@ -561,6 +571,17 @@ impl CanvasModel<'_> {
             return true;
         }
         if self.range_keys(state, key, modifiers, repeat, now, out) {
+            out.redraw();
+            out.take();
+            return true;
+        }
+        let press = KeyPress {
+            key,
+            modifiers,
+            text,
+            repeat,
+        };
+        if self.face_keys(state, press, now, out) {
             out.redraw();
             out.take();
             return true;
@@ -601,6 +622,22 @@ impl CanvasModel<'_> {
                         out.take();
                         return true;
                     }
+                }
+                // From a followed port, Tab goes on to its tile's first stop,
+                // the face where it has one: ports, then the face, then the
+                // controls (module-faces.md, A face as a focus stop).
+                if !back
+                    && state.focus.control().is_none()
+                    && let Some(port) = self.focused_port
+                    && let Some(module) = self.scene.module(port.module)
+                    && let Some(first) = next_focus(&module.panel, None, false)
+                {
+                    self.select_for_edit(port.module, out);
+                    state.focus.set(port.module, first, true);
+                    state.focus_first = true;
+                    out.redraw();
+                    out.take();
+                    return true;
                 }
                 let at = selected.and_then(|id| order.iter().position(|m| m.id == id));
                 let next = match at {

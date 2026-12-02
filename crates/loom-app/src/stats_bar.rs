@@ -129,15 +129,19 @@ fn stats(bar: &Bar) -> Element {
             .collect()
     };
     parts.extend(named(&["patch"]));
-    parts.push(Element::row(named(&AUDIO)).spacing(10.0).align_y(Align::Center));
+    parts.push(
+        Element::row(named(&AUDIO))
+            .spacing(style::STATS_AUDIO_GAP)
+            .align_y(Align::Center),
+    );
     parts.extend(named(&["midi", "learning"]));
     if let Some(kept) = &model.kept {
         parts.push(field(kept, "kept"));
     }
     parts.push(field(&model.status, "status"));
     Element::row(parts)
-        .spacing(16.0)
-        .padding(Padding::symmetric(4.0, 10.0))
+        .spacing(style::STATS_SPACING)
+        .padding(style::STATS_PADDING)
         .align_y(Align::Center)
         .width(Length::FILL)
         .height(Length::FILL)
@@ -147,27 +151,63 @@ fn stats(bar: &Bar) -> Element {
 /// One fixed item: its text in its tone, with its hover text. A warning is
 /// a status, so a screen reader announces it; the rest are labels.
 fn item(item: &Item) -> Element {
+    // Its severity in a word, after its value, so a reading at Warning and
+    // one at Alarm differ by more than colour (visual-system.md, Status
+    // bar).
+    let suffix = item.severity_word().map(|word| format!(", {word}"));
+    let heard = format!("{}{}", item.text, suffix.as_deref().unwrap_or_default());
     let access = match item.kind {
-        Kind::Alert => Access::new(Role::Status, "").value(Value::Text(item.text.clone())),
-        Kind::Text => Access::label(item.text.clone()),
+        Kind::Alert => Access::new(Role::Status, "").value(Value::Text(heard)),
+        Kind::Text => Access::label(heard),
         // The load and the dropouts move while audio plays: a screen reader
         // hears them at most every 250 ms (ui-layer.md, section 7, rule 7).
-        Kind::Live => Access::label(item.text.clone()).live(),
+        // Their words are the live value table's, and the severity follows
+        // them.
+        Kind::Live => {
+            let access = Access::label(item.text.clone()).live();
+            match suffix {
+                Some(words) => access.value_suffix(words),
+                None => access,
+            }
+        }
+    };
+    let set = if item.bold() {
+        style::BODY_BOLD_TEXT
+    } else {
+        style::BODY_TEXT
     };
     // A live item's text is its sample, and its words the live value
     // table's.
     let text = if item.kind == Kind::Live {
-        Element::live_text(item.text.clone(), style::BODY_TEXT)
+        Element::live_text(item.text.clone(), set)
     } else {
-        Element::text(item.text.clone(), style::BODY_TEXT)
+        Element::text(item.text.clone(), set)
     };
     let text = match item.tone {
-        Some(severity) => text.colour(tone(severity)),
+        Some(severity) => text.colour(tone_colour(severity)),
         None => text,
     };
     let text = text.key(item.name).access(access);
-    match &item.hover {
+    let text = match &item.hover {
         Some(hover) => text.hover_text(hover.clone()),
+        None => text,
+    };
+    // At Warning or Alarm, its triangle before it, in its colour, with no
+    // node: its words say its severity.
+    match item.icon().zip(item.tone) {
+        Some((icon, tone)) => with_icon(icon, tone_colour(tone), text),
+        None => text,
+    }
+}
+
+/// `icon` in `colour`, 12 px, before `text`, centred on its line. The icon
+/// has no node: the words beside it are read (visual-system.md, The
+/// warning and error triangles).
+fn with_icon(icon: &str, colour: Color, text: Element) -> Element {
+    match style::icon_look(icon, colour) {
+        Some(look) => Element::row([Element::icon(look, style::ICON_ROW), text])
+            .spacing(style::SPACE_SMALL)
+            .align_y(Align::Center),
         None => text,
     }
 }
@@ -186,7 +226,12 @@ fn field(field: &Field, key: &str) -> Element {
     // A width of 0 at least, so a long message shrinks and is cut, rather
     // than pushing the fixed items out of the bar
     // (a flex item never shrinks below its content by default).
-    let words = Element::row([Element::text(field.shown.clone(), style::BODY_TEXT).colour(tone(field.severity))])
+    let words = match crate::bars::severity_icon(field.severity) {
+        // The triangle before `Warning:` or `Error:`.
+        Some(icon) => with_icon(icon, tone_colour(field.severity), status_words(field)),
+        None => status_words(field),
+    };
+    let words = Element::row([words])
         .width(Length::FILL)
         .min_width(0.0)
         .align_x(Align::End)
@@ -196,15 +241,34 @@ fn field(field: &Field, key: &str) -> Element {
         let hover = field.dismiss_hover();
         parts.push(
             Element::text("×", style::CONTROL_TEXT)
-                .padding(Padding::symmetric(0.0, 6.0))
+                .padding(Padding::symmetric(0.0, style::SPACE_GAP))
                 .key("dismiss")
                 .focusable()
                 .access(Access::new(Role::Button, hover).action(Action::Click))
                 .hover_text(hover),
         );
     }
+    // A face's reading is a status of its own, keyed by its number under
+    // `reading`, so each press of S is a new node a screen reader speaks,
+    // even with the same words (module-faces.md, Reading a face's whole
+    // state).
+    if let Some(number) = field.reading.filter(|_| !field.shown.is_empty()) {
+        let words = Element::row(parts)
+            .spacing(style::SPACE_SMALL)
+            .align_y(Align::Center)
+            .width(Length::FILL)
+            .min_width(0.0)
+            .key(number.to_string())
+            .access(Access::new(Role::Status, "").value(Value::Text(field.shown.clone())))
+            .hover_text(field.hover.clone());
+        let reading = Element::row([words]).width(Length::FILL).min_width(0.0).key("reading");
+        return Element::row([reading])
+            .width(Length::FILL)
+            .min_width(0.0)
+            .key(key.to_string());
+    }
     let row = Element::row(parts)
-        .spacing(4.0)
+        .spacing(style::SPACE_SMALL)
         .align_y(Align::Center)
         .width(Length::FILL)
         .min_width(0.0)
@@ -221,19 +285,20 @@ fn field(field: &Field, key: &str) -> Element {
 /// turned to, and its label.
 fn switch(bar: &Bar, key: &str, label: &str, on: bool) -> Element {
     let size = style::SWITCH;
-    let knob = size - 4.0;
+    let inset = style::SPACE_TIGHT;
+    let knob = size - inset - inset;
     let track = Element::row([Element::space(Length::Fixed(knob), Length::Fixed(knob))
         .background(bar.knob)
         .radius(knob / 2.0)])
     .width(Length::Fixed(size * 2.0))
     .height(Length::Fixed(size))
-    .padding(2.0)
+    .padding(inset)
     .align_x(if on { Align::End } else { Align::Start })
     .align_y(Align::Center)
     .background(if on { bar.on } else { bar.off })
     .radius(size / 2.0);
     Element::row([track, Element::text(label, style::BODY_TEXT)])
-        .spacing(6.0)
+        .spacing(style::SPACE_GAP)
         .align_y(Align::Center)
         .key(key.to_string())
         .focusable()
@@ -244,12 +309,41 @@ fn switch(bar: &Bar, key: &str, label: &str, on: bool) -> Element {
         )
 }
 
-/// The bar's colour for a warning level, as the window drew it.
-fn tone(severity: alerts::Severity) -> Color {
+/// The bar's colour for a warning level: the quiet text below it, and one
+/// colour for a warning and an alarm, which their words, an alarm's bold,
+/// and from #944 a triangle tell apart (visual-system.md, Status
+/// messages).
+pub(crate) fn tone_colour(severity: alerts::Severity) -> Color {
     match severity {
-        alerts::Severity::Normal => crate::style::QUIET,
-        alerts::Severity::Warning => crate::style::WARNING_TEXT,
-        alerts::Severity::Alarm => crate::style::ERROR_TEXT,
+        alerts::Severity::Normal | alerts::Severity::Reading => crate::style::QUIET,
+        alerts::Severity::Warning | alerts::Severity::Alarm => crate::style::ERROR_TEXT,
+    }
+}
+
+/// The word an error's line starts with, which it shows in bold.
+const ERROR_WORD: &str = "Error:";
+
+/// The word a status line of `severity` showing `shown` draws in bold:
+/// an error's `Error:`, and none for a warning or info.
+pub(crate) fn bold_word(severity: alerts::Severity, shown: &str) -> Option<&'static str> {
+    (severity == alerts::Severity::Alarm && shown.starts_with(ERROR_WORD)).then_some(ERROR_WORD)
+}
+
+/// A status line's words, in its tone, on one line: an error's `Error:` in
+/// bold and the rest regular, a warning's `Warning:` and the rest regular.
+fn status_words(field: &Field) -> Element {
+    let colour = tone_colour(field.severity);
+    match field.shown.strip_prefix(ERROR_WORD) {
+        Some(rest) if bold_word(field.severity, &field.shown).is_some() => Element::rich(
+            [
+                loom_ui::Inline::new(ERROR_WORD).bold(),
+                loom_ui::Inline::new(rest.to_string()),
+            ],
+            style::BODY_TEXT,
+        )
+        .rich_line()
+        .colour(colour),
+        _ => Element::text(field.shown.clone(), style::BODY_TEXT).colour(colour),
     }
 }
 

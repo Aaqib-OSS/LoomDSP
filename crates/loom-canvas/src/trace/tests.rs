@@ -5,10 +5,11 @@ fn scope_scene() -> Scene {
     let module = ModuleView {
         size: None,
         unknown: false,
+        voices: 1,
         id: 7,
         title: "Scope".into(),
         hover: crate::scene::HoverText::default(),
-        accent: Color::BLACK,
+        icon: None,
         position: Point::ORIGIN,
         inputs: vec![],
         outputs: vec![],
@@ -66,7 +67,14 @@ fn invalid_windows_draw_a_cross() {
         },
     );
     for full in [true, false] {
-        let geometry = TraceGeometry::build(&scene, &traces, full, &Palette::default());
+        let geometry = TraceGeometry::build(
+            &scene,
+            &traces,
+            &crate::budget::MovingFaces::default(),
+            None,
+            if full { crate::Steps::default() } else { REDUCED },
+            &loom_style::DARK,
+        );
         let [first, second] = geometry.segments.as_slice() else {
             panic!("expected two strokes")
         };
@@ -78,7 +86,7 @@ fn invalid_windows_draw_a_cross() {
 }
 
 /// Close up, the points become pieces in the frame, top at 1 and
-/// bottom at -1. At the middle zoom, one flat line at the centre.
+/// bottom at -1. At the Reduced step, one flat line at the centre.
 #[test]
 fn traces_fill_the_frame_close_up_and_flatten_further_out() {
     let scene = scope_scene();
@@ -95,17 +103,39 @@ fn traces_fill_the_frame_close_up_and_flatten_further_out() {
             ..Default::default()
         },
     );
-    let palette = Palette::default();
-    let close = TraceGeometry::build(&scene, &traces, true, &palette);
+    let style = loom_style::DARK;
+    let close = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        crate::Steps::default(),
+        &style,
+    );
     assert_eq!(close.segments.len(), 2);
     let (a, b) = close.segments[0].ends();
     assert_eq!(a, Point::new(area.x, area.y + area.height));
     assert_eq!(b, Point::new(area.center_x(), area.y));
     // Clamped to the top.
     assert_eq!(close.segments[1].ends().1, Point::new(area.x + area.width, area.y));
-    assert_eq!(close.key, (scene.generation(), traces.generation(), true));
+    assert_eq!(
+        close.key,
+        crate::gpu::BuildKey::new(
+            scene.generation(),
+            traces.generation(),
+            crate::Steps::default(),
+            style.fingerprint()
+        )
+    );
 
-    let middle = TraceGeometry::build(&scene, &traces, false, &palette);
+    let middle = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        REDUCED,
+        &style,
+    );
     assert_eq!(middle.segments.len(), 1);
     let (a, b) = middle.segments[0].ends();
     assert_eq!((a.y, b.y), (area.center_y(), area.center_y()));
@@ -114,9 +144,16 @@ fn traces_fill_the_frame_close_up_and_flatten_further_out() {
     // A silent scope draws no flat line.
     traces.set(7, 0, Trace::default());
     assert!(
-        TraceGeometry::build(&scene, &traces, false, &palette)
-            .segments
-            .is_empty()
+        TraceGeometry::build(
+            &scene,
+            &traces,
+            &crate::budget::MovingFaces::default(),
+            None,
+            REDUCED,
+            &style
+        )
+        .segments
+        .is_empty()
     );
 }
 
@@ -159,13 +196,27 @@ fn a_level_history_fills_its_columns() {
             ..Default::default()
         },
     );
-    let palette = Palette::default();
-    let close = TraceGeometry::build(&scene, &traces, true, &palette);
+    let style = loom_style::DARK;
+    let close = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        crate::Steps::default(),
+        &style,
+    );
     assert_eq!(close.fills.len(), 2, "a column at the floor draws nothing");
     assert_eq!(close.segments.len(), 2, "the peak line");
-    let middle = TraceGeometry::build(&scene, &traces, false, &palette);
+    let middle = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        REDUCED,
+        &style,
+    );
     assert_eq!(middle.fills.len(), 2, "the RMS shape stays");
-    assert!(middle.segments.is_empty(), "no peak at the middle zoom");
+    assert!(middle.segments.is_empty(), "no peak at the Reduced step");
 }
 
 /// A spectrum draws its line at both zooms, and its grid and hold only close up
@@ -186,21 +237,35 @@ fn a_spectrum_has_a_grid_only_close_up() {
             ..Default::default()
         },
     );
-    let palette = Palette::default();
-    let close = TraceGeometry::build(&scene, &traces, true, &palette);
+    let style = loom_style::DARK;
+    let close = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        crate::Steps::default(),
+        &style,
+    );
     assert_eq!(close.segments.len(), 3 + 1 + 2, "grid, hold, and line");
-    let middle = TraceGeometry::build(&scene, &traces, false, &palette);
+    let middle = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        REDUCED,
+        &style,
+    );
     assert_eq!(middle.segments.len(), 2, "the line only");
 }
 
-/// An XY scope fades its older points, and at the middle zoom the one point the
+/// An XY scope fades its older points, and at the Reduced step the one point the
 /// app sends is drawn as a dot (panel-widgets.md, XY scope).
 #[test]
-fn an_xy_scope_fades_and_has_a_dot_at_the_middle_zoom() {
+fn an_xy_scope_fades_and_has_a_dot_at_the_reduced_step() {
     let mut scene_module = history_scene().modules()[0].clone();
     scene_module.panel.widgets[0].kind = WidgetViewKind::XyScope;
     let scene = Scene::new(vec![scene_module], Vec::new());
-    let palette = Palette::default();
+    let style = loom_style::DARK;
     let mut traces = ScopeTraces::new();
     traces.set(
         7,
@@ -210,7 +275,14 @@ fn an_xy_scope_fades_and_has_a_dot_at_the_middle_zoom() {
             ..Trace::default()
         },
     );
-    let close = TraceGeometry::build(&scene, &traces, true, &palette);
+    let close = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        crate::Steps::default(),
+        &style,
+    );
     assert_eq!(close.segments.len(), 3);
     assert_ne!(close.segments[0], close.segments[2]);
     traces.set(
@@ -221,7 +293,14 @@ fn an_xy_scope_fades_and_has_a_dot_at_the_middle_zoom() {
             ..Trace::default()
         },
     );
-    let middle = TraceGeometry::build(&scene, &traces, false, &palette);
+    let middle = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        REDUCED,
+        &style,
+    );
     assert_eq!(middle.segments.len(), 1);
     let (from, to) = middle.segments[0].ends();
     assert_eq!(from, to, "a dot");
@@ -258,8 +337,21 @@ fn an_xy_scope_stays_square_when_it_grows() {
             ..Trace::default()
         },
     );
-    let drawn = TraceGeometry::build(&scene, &traces, true, &Palette::default());
+    let drawn = TraceGeometry::build(
+        &scene,
+        &traces,
+        &crate::budget::MovingFaces::default(),
+        None,
+        crate::Steps::default(),
+        &loom_style::DARK,
+    );
     let (from, to) = drawn.segments[0].ends();
     assert_eq!(from, Point::new(area.x, area.y + area.height));
     assert_eq!(to, Point::new(area.x + area.width, area.y));
 }
+
+/// Every tile at the Reduced step: traces draw their simple form.
+const REDUCED: crate::Steps = crate::Steps {
+    zoom: crate::Detail::Reduced,
+    full: None,
+};

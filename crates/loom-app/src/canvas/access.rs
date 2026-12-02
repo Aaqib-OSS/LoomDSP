@@ -56,19 +56,56 @@ pub(crate) fn canvas_nodes(
     };
     for tile in &snapshot.tiles {
         let tile_rect = window(tile.bounds);
-        let mut node = Access::new(Role::Group, tile.title.clone())
+        // The family word is in the name, since the header's icon is
+        // decorative: "SVF, Filters and effects" (visual-system.md, Family
+        // icons).
+        let name = match tile.family {
+            Some(family) => format!("{}, {family}", tile.title),
+            None => tile.title.clone(),
+        };
+        let mut node = Access::new(Role::Group, name)
             // Click selects the tile's module, so the inspector follows.
             .action(Action::Click)
             // ShowContextMenu opens the tile's menu, as a right-click does.
             // AccessKit's macOS adapter (0.27.2) does not pass it on.
             .action(Action::ShowContextMenu);
         let neighbours = ids.neighbours.get(&tile.id).filter(|text| !text.is_empty());
-        if let Some(description) = neighbours.or(tile.description.as_ref()) {
-            node = node.description(description.clone());
+        // A tile that runs as more than one voice says how many, as its
+        // header's POLY shows (visual-system.md, Module anatomy).
+        let voices = tile.voices.map(|voices| format!("{voices} voices."));
+        let description = [voices.as_ref(), neighbours.or(tile.description.as_ref())]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !description.is_empty() {
+            node = node.description(description);
         }
         // Focus on a tile changes nothing (section 7, rule 9), but the
         // tile offers it, so a screen reader can put its cursor there.
         add(nodes, &tile_id(tile.id), node, tile_rect).focusable();
+        // A screen reader meets a tile's parts in the anatomy's order: the
+        // header (the tile's own node), the ports, then the panel's widgets
+        // (visual-system.md, Module anatomy, The layout).
+        for (&(_, output, _), port) in ids.ports.range((tile.id, false, 0)..=(tile.id, true, usize::MAX)) {
+            let mut access = Access::new(Role::Button, port.label.clone()).description(port.description.clone());
+            if output {
+                for to in &port.controls {
+                    if let Some(peer) = ids.ports.get(&(to.module, to.output, to.index)) {
+                        access = access.controlling(peer.id.clone());
+                    }
+                }
+            }
+            // The port's row, its pointer target (visual-system.md, Jacks).
+            let world = WorldRect {
+                x: port.row.x,
+                y: port.row.y,
+                width: port.row.width,
+                height: port.row.height,
+            };
+            add(nodes, &port.id, access, window(world)).focusable();
+        }
         for (index, widget) in tile.widgets.iter().enumerate() {
             // A note's text is the tile's description, read once there.
             if widget.hidden || widget.kind == "note" {
@@ -113,38 +150,46 @@ pub(crate) fn canvas_nodes(
             }
             let Some(detail) = detail else { continue };
             for piece in pieces(&detail.kind) {
-                let piece_rect = widget
-                    .bounds
-                    .and_then(|rect| piece_bounds(widget, detail, piece, rect))
+                // A handle's axis is where its handle is: its target.
+                let handle_rect = match piece {
+                    Piece::Axis(n) => crate::a11y::tree::face_handle_of_axis(&detail.kind, n)
+                        .and_then(|h| widget.handles.get(h))
+                        .copied(),
+                    _ => None,
+                };
+                let piece_rect = handle_rect
+                    .or_else(|| widget.bounds.and_then(|rect| piece_bounds(widget, detail, piece, rect)))
                     .map_or(bounds, window);
-                let built = add(
-                    nodes,
-                    &piece_id(widget_id, &detail.kind, piece),
-                    piece_access(widget, detail, piece),
-                    piece_rect,
-                );
+                // A handle's axis is a slider named "Cutoff handle", with
+                // its twin's value, range, and step, so what it says and
+                // what an arrow does cannot differ (module-faces.md, Its
+                // accessibility nodes). An axis whose twin a mode hides is
+                // not there.
+                let access = match piece {
+                    Piece::Axis(n) => {
+                        let Some(axis) = crate::a11y::tree::face_axes(&detail.kind).get(n).copied() else {
+                            continue;
+                        };
+                        let Some(twin) = tile.widgets.get(axis.twin).filter(|twin| !twin.hidden) else {
+                            continue;
+                        };
+                        let twin_detail = ids.detail(tile.id, axis.twin);
+                        let kind = twin_detail.map_or(&detail.kind, |d| &d.kind);
+                        let spec = twin_detail.and_then(|d| d.main.as_ref());
+                        let access = slider(format!("{} handle", axis.label), kind, spec, twin.position);
+                        if twin.text.is_empty() {
+                            access
+                        } else {
+                            access.description(twin.text.clone())
+                        }
+                    }
+                    _ => piece_access(widget, detail, piece),
+                };
+                let built = add(nodes, &piece_id(widget_id, &detail.kind, piece), access, piece_rect);
                 if control {
                     built.focusable();
                 }
             }
-        }
-        for (&(_, output, _), port) in ids.ports.range((tile.id, false, 0)..=(tile.id, true, usize::MAX)) {
-            let mut access = Access::new(Role::Button, port.label.clone()).description(port.description.clone());
-            if output {
-                for to in &port.controls {
-                    if let Some(peer) = ids.ports.get(&(to.module, to.output, to.index)) {
-                        access = access.controlling(peer.id.clone());
-                    }
-                }
-            }
-            let radius = loom_canvas::PORT_HIT_RADIUS;
-            let world = WorldRect {
-                x: port.centre.x - radius,
-                y: port.centre.y - radius,
-                width: 2.0 * radius,
-                height: 2.0 * radius,
-            };
-            add(nodes, &port.id, access, window(world)).focusable();
         }
     }
     if let Some(map) = ids.map {
@@ -273,6 +318,16 @@ fn widget_access(widget: &Widget, detail: Option<&Detail>) -> Access {
     let mut description = (!widget.text.is_empty()).then(|| widget.text.clone());
     let role = control_role(&detail.kind);
     let access = match &detail.kind {
+        // A face is a group named by its module, its kind, and its mode,
+        // a name that does not move; its settings and live values are its
+        // description, kept current at most every 250 ms, never through a
+        // live region (module-faces.md, rule 2). It is a focus stop, as
+        // `canvas_nodes` makes every control.
+        WidgetViewKind::Face(face) => {
+            return Access::new(Role::Group, face.name.clone())
+                .description(widget.text.clone())
+                .live();
+        }
         WidgetViewKind::Knob { .. } | WidgetViewKind::Fader { .. } | WidgetViewKind::Number { .. } => {
             slider(detail.name.clone(), &detail.kind, detail.main.as_ref(), widget.position)
         }
@@ -330,6 +385,21 @@ fn widget_access(widget: &Widget, detail: Option<&Detail>) -> Access {
         // says of them in words.
         _ => Access::new(Role::Image, detail.name.clone()),
     };
+    // A still snapshot says its age and why after its values, so a player
+    // who does not point learns why it is still and where to change it; a
+    // face says them in its own words (module-faces.md, Reduced motion).
+    if let Some(age) = widget
+        .age
+        .as_ref()
+        .filter(|_| !matches!(detail.kind, WidgetViewKind::Face(_)))
+    {
+        let why = format!("{age}. {}", loom_canvas::Trace::REDUCED_MOTION);
+        description = Some(match description {
+            Some(values) if values.ends_with('.') => format!("{values} {why}"),
+            Some(values) => format!("{values}. {why}"),
+            None => why,
+        });
+    }
     match description {
         Some(description) => access.description(description),
         None => access,
@@ -362,6 +432,8 @@ fn piece_access(widget: &Widget, detail: &Detail, piece: Piece) -> Access {
                 None => access,
             }
         }
+        // Built by `canvas_nodes` from the twin it moves.
+        Piece::Axis(_) => Access::label(detail.name.clone()),
         Piece::Second => {
             let second = widget.second.as_ref();
             let position = second.map_or(0.0, |second| second.position);
@@ -382,12 +454,24 @@ fn piece_access(widget: &Widget, detail: &Detail, piece: Piece) -> Access {
 fn piece_bounds(widget: &Widget, detail: &Detail, piece: Piece, rect: WorldRect) -> Option<WorldRect> {
     let core = Rect::new(Point::new(rect.x, rect.y), Size::new(rect.width, rect.height));
     let found = match piece {
-        Piece::Whole => None,
-        Piece::Option(index) => option_bounds(&detail.kind, core, index),
-        Piece::Main => part_bounds(&detail.kind, core, widget.position, ControlPart::Main),
+        Piece::Whole | Piece::Axis(_) => None,
+        Piece::Option(index) => option_bounds(&detail.kind, core, index, crate::canvas::canvas_style()),
+        Piece::Main => part_bounds(
+            &detail.kind,
+            core,
+            widget.position,
+            ControlPart::Main,
+            crate::canvas::canvas_style(),
+        ),
         Piece::Second => {
             let position = widget.second.as_ref().map_or(0.0, |second| second.position);
-            part_bounds(&detail.kind, core, position, ControlPart::Second)
+            part_bounds(
+                &detail.kind,
+                core,
+                position,
+                ControlPart::Second,
+                crate::canvas::canvas_style(),
+            )
         }
     }?;
     Some(WorldRect {

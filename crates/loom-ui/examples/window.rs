@@ -68,6 +68,28 @@ struct Countdown {
 }
 
 impl App for Countdown {
+    /// This example is a host of its own, not LoomDSP, so it writes its own
+    /// hover text look: dark text on a light box.
+    fn hint_style(&self) -> loom_ui::HintStyle {
+        loom_ui::HintStyle {
+            text: loom_ui_core::TextStyle {
+                size: 12.0,
+                line_height: 1.3,
+                weight: loom_ui_core::Weight::Regular,
+                tabular: false,
+            },
+            colour: loom_ui_core::Color::rgb(0.1, 0.1, 0.1),
+            background: loom_ui_core::Color::rgb(0.95, 0.95, 0.95),
+            border: loom_ui_core::Color::rgb(0.6, 0.6, 0.6),
+            border_width: 1.0,
+            radius: 4.0,
+            padding: 6.0,
+            max_width: 480.0,
+            gap: 2.0,
+            margin: 4.0,
+        }
+    }
+
     type Message = Message;
 
     fn update(&mut self, message: Message, cx: &Context<'_, Message>) -> Effects<Message> {
@@ -156,11 +178,13 @@ const COUNT: TextStyle = TextStyle {
     size: 28.0,
     line_height: 1.2,
     weight: Weight::Bold,
+    tabular: false,
 };
 const STATUS: TextStyle = TextStyle {
     size: 14.0,
     line_height: 1.3,
     weight: Weight::Regular,
+    tabular: false,
 };
 
 /// The card's key in its panel.
@@ -233,7 +257,11 @@ impl Layers<Countdown> for Card {
                 edge: Color::rgb(0.6, 0.6, 0.6),
                 fill: Color::rgb(0.3, 0.5, 0.9),
                 mark: Color::rgb(0.1, 0.1, 0.1),
+                border: 1.0,
+                radius: 2.0,
+                stroke: 2.0,
             },
+            radio: loom_ui::paint::RadioLook { ring: 1.5, dot: 6.0 },
         };
         parts
             .panels
