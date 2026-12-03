@@ -149,6 +149,49 @@ fn every_module_never_allocates() {
     }
 }
 
+/// The worst burst for a Gate Shaper: far more edges than it has room for, each
+/// with a shorter delay than the last, so every gate goes to the front of a
+/// full queue and the last one is dropped. In From input mode, each fall of the
+/// input gives a waiting gate its length.
+#[test]
+fn a_gate_shaper_burst_never_allocates() {
+    let mut parts = create_engine(loom_modules::registry(), EngineConfig::with_sample_rate(SAMPLE_RATE));
+    let c = &mut parts.controller;
+    let pitch = c.add_module("loom.phase.generator").unwrap();
+    c.set_param_named(pitch, "octave", 5.5).unwrap();
+    let edges = c.add_module("loom.osc.sine").unwrap();
+    c.connect_named(pitch, "phase", edges, "phase").unwrap();
+    let lfo = c.add_module("loom.mod.lfo").unwrap();
+    c.set_param_named(lfo, "shape", 3.0).unwrap();
+    let shaper = c.add_module("loom.gate.shaper").unwrap();
+    c.connect_named(edges, "out", shaper, "gate").unwrap();
+    c.set_param_named(shaper, "length_mode", 2.0).unwrap();
+    c.set_param_named(shaper, "delay", 1.0).unwrap();
+    c.add_assignment_named(lfo, "out", shaper, "delay", 0.5).unwrap();
+    let gate = c.output_ref(shaper, "gate").unwrap();
+    c.add_probe(gate, ProbeKind::Meter).unwrap();
+    c.commit().unwrap();
+    let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
+    let (mut kept, mut dropped) = (0, 0);
+    // The ramp starts at 0, so the delay falls from 1 s to 0 in the first half
+    // second, and a gate that rises later starts earlier. Only the last 512
+    // fit, and all of them start before 0.65 s. The ones before them, which
+    // would start after that, are dropped. Then the delay jumps to 2 s and falls
+    // again, so no later gate starts before 1 s.
+    for block in 0..(2.0 * SAMPLE_RATE) as usize / 512 {
+        assert_no_alloc(|| parts.engine.process(&mut left, &mut right));
+        let high = parts.telemetry.meters().any(|reading| reading.peak > 0.0);
+        let seconds = (block * 512) as f32 / SAMPLE_RATE;
+        if (0.5..0.6).contains(&seconds) {
+            kept += usize::from(high);
+        } else if (0.65..0.95).contains(&seconds) {
+            dropped += usize::from(high);
+        }
+    }
+    assert!(kept > 0, "no gate played");
+    assert_eq!(dropped, 0, "the queue was never full");
+}
+
 #[test]
 fn audio_thread_never_allocates() {
     for patch in [

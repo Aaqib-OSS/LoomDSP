@@ -98,6 +98,7 @@ fn panels_follow_the_spec() {
                 ("loom.gate.euclid", "source"),
                 ("loom.route.selector", "mode"),
                 ("loom.phase.wrap", "mode"),
+                ("loom.phase.warp", "shape"),
                 ("loom.mix.crossfade", "law"),
                 ("loom.mix.mixer", "mute1"),
                 ("loom.mix.mixer", "mute2"),
@@ -125,6 +126,10 @@ fn panels_follow_the_spec() {
                 ("loom.eq.eq", "high_slope"),
                 ("loom.display.xy", "range"),
                 ("loom.display.xy", "rotate"),
+                ("loom.logic.counter", "first"),
+                ("loom.gate.shaper", "length_mode"),
+                ("loom.gate.shaper", "delay_mode"),
+                ("loom.gate.shaper", "retrigger"),
             ];
             if non_knob.contains(&(descriptor.id, param.name)) {
                 assert!(
@@ -148,6 +153,8 @@ fn panels_follow_the_spec() {
                 | ("loom.gate.euclid", "steps" | "hits" | "rotation")
                 | ("loom.midi.controller", "controller")
                 | ("loom.logic.divide", "n" | "offset")
+                | ("loom.logic.counter", "steps")
+                | ("loom.logic.step-select", "steps")
                 | ("loom.phase.scale", "multiply" | "divide")
                 | ("loom.voice.split", "first") => Some(Number),
                 ("loom.mix.mixer", "level1" | "level2" | "level3" | "level4") => Some(Fader { vertical: true }),
@@ -182,6 +189,9 @@ fn panels_follow_the_spec() {
             // Which phase ring is which; #947 plan, question 12).
             "loom.logic.divide" | "loom.clock.clock" => &["fired"],
             "loom.clock.transport" => &["beat"],
+            "loom.phase.from-clock" => &["running"],
+            "loom.logic.counter" => &["wrapped"],
+            "loom.gate.shaper" => &["gate"],
             _ => &[],
         };
         assert_eq!(lights, expected, "{}", descriptor.id);
@@ -224,9 +234,15 @@ fn parameters_in_hz_and_seconds_are_logarithmic() {
                 assert_eq!(param.options.mapping, ParamMapping::Linear);
                 continue;
             }
-            // Random's glide and Selector's fade start at 0 (instant), for the
-            // same reason.
-            if [("loom.rand.random", "glide"), ("loom.route.selector", "fade")].contains(&(descriptor.id, param.name)) {
+            // Random's glide, Selector's fade, and Gate Shaper's delay start at
+            // 0 (instant), for the same reason.
+            if [
+                ("loom.rand.random", "glide"),
+                ("loom.route.selector", "fade"),
+                ("loom.gate.shaper", "delay"),
+            ]
+            .contains(&(descriptor.id, param.name))
+            {
                 assert_eq!(param.options.mapping, ParamMapping::Linear);
                 continue;
             }
@@ -382,7 +398,7 @@ fn panels_put_the_view_first_then_choices_then_knobs() {
 }
 
 /// Every named choice a built-in tile shows is a select list, or a toggle
-/// when its names are exactly Off and On. The two knobs are the ones the
+/// when its names are exactly Off and On. The four knobs are the ones the
 /// spec names, with their reasons (panels.md, Panel layout, principle 6).
 #[test]
 fn every_named_choice_is_a_list_or_a_toggle() {
@@ -414,7 +430,12 @@ fn every_named_choice_is_a_list_or_a_toggle() {
     knobs.sort_unstable();
     assert_eq!(
         knobs,
-        [("loom.clock.clock", "rate"), ("loom.clock.transport", "denominator")]
+        [
+            ("loom.clock.clock", "rate"),
+            ("loom.clock.transport", "denominator"),
+            ("loom.gate.shaper", "delay_note"),
+            ("loom.gate.shaper", "length_note"),
+        ]
     );
     assert!(lists >= 24, "{lists} lists");
 }

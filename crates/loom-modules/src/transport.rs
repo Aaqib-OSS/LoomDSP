@@ -215,6 +215,7 @@ const TRANSPORT_FACE: loom_core::FaceSpec = crate::phase::ring_face(
         output: "bar-phase",
         words: "Bar phase",
         from_transport: false,
+        running: None,
     },
 );
 

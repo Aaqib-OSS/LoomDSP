@@ -37,6 +37,12 @@ use loom_core::{
 use loom_dsp::phase::wrap;
 use loom_rt::Smoothed;
 
+mod from_clock;
+mod warp;
+
+pub use from_clock::FROM_CLOCK;
+pub use warp::{MIRROR, WARP};
+
 /// `loom.phase.generator`: a ramp from 0 to 1 at the frequency set by pitch.
 pub static PHASE: ModuleDescriptor = ModuleDescriptor {
     id: "loom.phase.generator",
@@ -44,7 +50,7 @@ pub static PHASE: ModuleDescriptor = ModuleDescriptor {
     name: "Phase",
     category: "Phase",
     family: loom_core::Family::TimeAndRhythm,
-    description: "Ramp from 0 to 1 at the pitch frequency. Drives oscillators and LFOs.",
+    description: "A ramp from 0 to 1 at a pitch, to share between oscillators or to bend.",
     inputs: &[
         PortSpec {
             name: "pitch",
@@ -98,6 +104,7 @@ static PHASE_FACE: FaceSpec = ring_face(
         output: "phase",
         words: "Phase",
         from_transport: false,
+        running: None,
     },
 );
 

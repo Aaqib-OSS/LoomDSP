@@ -30,7 +30,7 @@ Each view of the app picked its own text sizes and button styles. The app set ei
 
 **Review a panel while it is silent and while it plays.** Ask a player to predict the effect of an edit, identify the part they can operate, and describe the result during playback. For an envelope, try two overlapping notes and release one early. Repeat using keyboard navigation and the accessible description. [Illustrated examples and interactive envelope study](../research/2026-11-19-release-polish.md#what-is-the-patch-doing-now)
 
-**Implementation scope.** Envelope, LFO and Dynamics have calculated, read-only previews. Direct parameter handles remain an open widget design. The current polyphony rules give displays voice 1. A future per-voice activity view needs an agreed change to those rules, including how it reports stage and level, handles coincident voices, and reads bounded telemetry without waking an idle or hidden panel. The studies illustrate those choices for review. [Shape previews](panel-widgets.md#read-only-shape-preview) · [Polyphony, rule 9](polyphony.md) · [Telemetry](telemetry.md)
+**Implementation scope.** Envelope, LFO, Dynamics, and Phase Warp have calculated, read-only previews. Direct parameter handles remain an open widget design. The current polyphony rules give displays voice 1. A future per-voice activity view needs an agreed change to those rules, including how it reports stage and level, handles coincident voices, and reads bounded telemetry without waking an idle or hidden panel. The studies illustrate those choices for review. [Shape previews](panel-widgets.md#read-only-shape-preview) · [Polyphony, rule 9](polyphony.md) · [Telemetry](telemetry.md)
 
 ### The style definition
 
@@ -625,7 +625,7 @@ Every module belongs to one of eight families. The module browser lists modules 
 | Sources | A wave | Sine, Saw, Pulse, Triangle, Noise |
 | Filters and effects | A falling curve | SVF, Ladder, One-Pole, EQ, Crossover, Dynamics, Delay Line, All-Pass |
 | Modulation | A contour | Envelope, LFO, Random, Sample and Hold |
-| Time and rhythm | A ring with a hand | Transport, Clock, Clock Divide, Chance, Euclidean Rhythm, Phase, Phase Reset, Phase Reverse, Phase Scale, Phase Shift, Phase Trigger, Phase Wrap and Fold |
+| Time and rhythm | A ring with a hand | Transport, Clock, Clock Divide, Clock to Phase, Counter, Step Select, Chance, Euclidean Rhythm, Gate Shaper, Phase, Phase Mirror, Phase Reset, Phase Reverse, Phase Scale, Phase Shift, Phase Trigger, Phase Warp, Phase Wrap and Fold |
 | Notes and pitch | A note | Pitch Constant |
 | Logic and math | A plus and a minus | Add, Subtract, Multiply, Divide, Constant, Convert, Compare, Logic, Memory |
 | Level and routing | Two faders | Amplifier, Clamp, Level Constant, Scale, Slew, Mixer, Crossfade, Join, Split, Selector, 1-Sample Delay, Voice Assigner, Voice Merge, Voice Split, Voice Spread |
