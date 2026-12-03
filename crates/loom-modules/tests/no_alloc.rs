@@ -1258,3 +1258,128 @@ fn module_data_never_allocates() {
     run(&mut parts);
     parts.controller.collect_garbage();
 }
+
+/// As [`module_data_never_allocates`], for curves and patterns, with a chord
+/// whose name this build does not know.
+#[test]
+fn curves_and_patterns_never_allocate() {
+    use loom_core::{Chord, ChordRoot, ChordShape, Curve, CurvePoint, Lane, Pattern, SlotData, Step};
+    use std::sync::Arc;
+    let mut registry = loom_core::Registry::new();
+    loom_modules::register_all(&mut registry).unwrap();
+    loom_modules::test_modules::register(&mut registry).unwrap();
+    let mut parts = create_engine(Arc::new(registry), EngineConfig::default());
+    let c = &mut parts.controller;
+    let sequence = c.add_module("test.sequence").unwrap();
+    let voices = c.add_module("test.voices").unwrap();
+    let out = c.add_module("loom.io.audio-out").unwrap();
+    c.set_param_named(voices, "voices", 8.0).unwrap();
+    c.connect_named(voices, "out", sequence, "position").unwrap();
+    let mix = c.add_module("loom.mix.mixer").unwrap();
+    for (port, input) in [("out", "in1"), ("steps", "in2"), ("chord", "in3"), ("notes", "in4")] {
+        c.connect_named(sequence, port, mix, input).unwrap();
+    }
+    c.connect_named(mix, "out", out, "in").unwrap();
+    c.commit().unwrap();
+    let mut left = [0.0; 512];
+    let mut right = [0.0; 512];
+    let mut run = |parts: &mut loom_core::EngineParts| {
+        assert_no_alloc(|| parts.engine.process(&mut left, &mut right));
+    };
+    run(&mut parts);
+    let set = |parts: &mut loom_core::EngineParts, slot: &str, value: SlotData| {
+        let index = loom_modules::test_modules::SEQUENCE.data_index(slot).unwrap();
+        parts.controller.set_data(sequence, index, value).unwrap();
+    };
+    for round in 1..5 {
+        // The graph holds the only handle outside the engine, and drops it
+        // at the next change.
+        let value = round as f32 / 8.0;
+        let points = vec![CurvePoint::new(0.0, value), CurvePoint::new(1.0, value)];
+        let (curve, _) = Curve::new(points, [("hold".to_string(), 1)]);
+        set(&mut parts, "curve", SlotData::Curve(Arc::new(curve)));
+        let steps = vec![
+            Step {
+                on: true,
+                value,
+                ..Step::DEFAULT
+            };
+            16
+        ];
+        let chord = Chord {
+            root: ChordRoot::Unknown(0),
+            shape: ChordShape::Unknown(1),
+            inversion: None,
+            octave_spread: None,
+        };
+        let lanes = vec![
+            Lane::Steps(steps),
+            Lane::Steps(Vec::new()),
+            Lane::Steps(Vec::new()),
+            Lane::Chords(vec![Some(chord); 16]),
+        ];
+        let (pattern, _) = Pattern::new(lanes, vec!["H".into(), "power".into()]);
+        set(&mut parts, "pattern", SlotData::Pattern(Arc::new(pattern)));
+        set(&mut parts, "clip", SlotData::Notes(Arc::new(full_clip(0.0, value))));
+        run(&mut parts);
+    }
+    for slot in ["curve", "shape", "pattern", "scale", "clip"] {
+        set(&mut parts, slot, SlotData::Empty);
+    }
+    run(&mut parts);
+    parts.controller.remove_module(sequence).unwrap();
+    parts.controller.commit().unwrap();
+    run(&mut parts);
+    run(&mut parts);
+    parts.controller.collect_garbage();
+}
+
+/// A clip with as many notes as fit, all of them in the first beat and each with
+/// its own pitch, from `pitch` up.
+fn full_clip(pitch: f32, length: f32) -> loom_core::Notes {
+    let notes = (0..loom_core::Notes::MAX_NOTES).map(|index| loom_core::Note {
+        pitch: pitch + index as f32 * 0.01,
+        start: index as f32 / 1024.0,
+        length,
+        velocity: 1.0,
+        chance: 1.0,
+    });
+    loom_core::Notes::new(notes.collect()).0
+}
+
+/// Notes play without allocating, also when more of them sound than one clip has,
+/// and so does taking over the state of another copy.
+#[test]
+fn notes_never_allocate() {
+    let clips = [full_clip(-20.0, 7.0), full_clip(0.0, 0.7), full_clip(20.0, 0.0)];
+    let mut player = loom_core::NotePlayer::new();
+    let mut copy = loom_core::NotePlayer::new();
+    let mut events = 0;
+    let mut made_room = 0;
+    assert_no_alloc(|| {
+        for (number, clip) in clips.iter().cycle().take(6).enumerate() {
+            // The notes of the first clip last through all the others.
+            let mut playing = player.with(clip, if number == 0 { 8.0 } else { 1.0 });
+            for frame in 0..200 {
+                playing.go_to(number as f64 + f64::from(frame) / 200.0, |event| {
+                    events += 1;
+                    // No note of the second clip ends by itself so early.
+                    let early = number == 1 && frame < 130;
+                    made_room += u32::from(early && matches!(event, loom_core::NoteEvent::End { .. }));
+                    true
+                });
+            }
+            copy.clone_from(&player);
+        }
+        for (position, jumps) in [(7.25, false), (2.0, false), (9.0, true)] {
+            let mut playing = player.with(&clips[2], 1.0);
+            playing.go_to(position, |_| true);
+            if jumps {
+                playing.jump_to(position, |_| true);
+            }
+        }
+        player.reset();
+    });
+    assert!(events > 6_000, "{events}");
+    assert!(made_room > 500, "{made_room}");
+}

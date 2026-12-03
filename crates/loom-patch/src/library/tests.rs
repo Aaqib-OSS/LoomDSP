@@ -1088,3 +1088,92 @@ fn an_item_without_its_audio_keeps_the_stored_copy() {
             if reason == "its audio Voice.audio/a-1-table.2.wav is missing or damaged"));
     assert_eq!(linked, before);
 }
+
+/// An item with more than its slots hold is cut when it comes in, and says so
+/// then. The stored copy is the same from then on, so the next open says
+/// nothing. A stored copy with too much is no reason to say it was updated.
+#[test]
+fn refresh_cuts_an_item_once() {
+    let mut registry = Registry::new();
+    loom_modules::register_all(&mut registry).unwrap();
+    loom_modules::test_modules::register(&mut registry).unwrap();
+    let item = |steps: &str| {
+        patch(&format!(
+            "Patch(version: 1, metadata: (name: \"Voice\"), modules: [(id: 1, kind: \"test.sequence@1\", \
+             data: {{\"pattern\": Pattern(lanes: [Steps(on: [{steps}])])}})])"
+        ))
+    };
+    let library = BTreeMap::from([("Voices/Voice.ron".to_string(), item("0, 17"))]);
+    let linked = |steps: &str| {
+        let (stored, _) = SubPatch::from_patch(&item(steps), &registry, Some("Voices/Voice.ron"));
+        let mut linked = patch(LINKED);
+        linked.subpatches.insert("voice".to_string(), stored);
+        linked
+    };
+    let cut = "Test Sequence \"pattern\": 1 step was left out";
+    let told = |linked: &mut Patch| -> Vec<String> {
+        let notes = linked.refresh_linked(&library, &registry);
+        let told =
+            |note: &&LoadWarning| matches!(note, LoadWarning::Data { .. } | LoadWarning::LibraryRefreshed { .. });
+        notes.iter().filter(told).map(ToString::to_string).collect()
+    };
+    let mut older = linked("3");
+    let said = told(&mut older);
+    assert_eq!(said[0], cut);
+    assert!(said[1].contains("Voice"), "{said:?}");
+    assert_eq!(said.len(), 2);
+    assert_eq!(told(&mut older), [""; 0], "as it is stored now");
+    let mut uncut = linked("0, 17");
+    assert_eq!(told(&mut uncut), [cut], "cut, and not updated");
+    assert_eq!(uncut.fit_data(&registry), [], "it took the item's");
+}
+
+/// An item whose data is cut down to its slot's default says so when it comes
+/// in, and never again: its own file still has the data, so a save loses nothing.
+#[test]
+fn refresh_says_once_that_data_became_the_default() {
+    let mut registry = Registry::new();
+    loom_modules::register_all(&mut registry).unwrap();
+    loom_modules::test_modules::register(&mut registry).unwrap();
+    let item = |data: &str| {
+        patch(&format!(
+            "Patch(version: 1, metadata: (name: \"Voice\"), \
+             modules: [(id: 1, kind: \"test.sequence@1\", data: {{{data}}})])"
+        ))
+    };
+    for (before, after, cut) in [
+        (
+            "\"pattern\": Pattern(lanes: [Steps(on: [3])])",
+            "\"pattern\": Pattern(lanes: [Steps(on: [17])])",
+            "Test Sequence \"pattern\": 1 step was left out",
+        ),
+        // The stored copy has the same, as when an earlier build saved it.
+        (
+            "\"pattern\": Pattern(lanes: [Steps(on: [17])])",
+            "\"pattern\": Pattern(lanes: [Steps(on: [17])])",
+            "Test Sequence \"pattern\": 1 step was left out",
+        ),
+        (
+            "\"shape\": Curve(points: [(0.0, 1.0, 0.0), (1.0, 1.0, 0.0)])",
+            "\"shape\": Curve()",
+            "Test Sequence \"shape\": the curve had fewer than 2 points, so the default is used",
+        ),
+    ] {
+        let library = BTreeMap::from([("Voices/Voice.ron".to_string(), item(after))]);
+        let (stored, _) = SubPatch::from_patch(&item(before), &registry, Some("Voices/Voice.ron"));
+        let mut linked = patch(LINKED);
+        linked.subpatches.insert("voice".to_string(), stored);
+        let told = |linked: &mut Patch| -> Vec<String> {
+            let notes = linked.refresh_linked(&library, &registry);
+            let data = notes.iter().filter(|note| matches!(note, LoadWarning::Data { .. }));
+            data.map(ToString::to_string).collect()
+        };
+        assert_eq!(told(&mut linked), [cut]);
+        assert_eq!(linked.fit_data(&registry), [], "the refresh said it");
+        // A save does not write the default.
+        let mut later = Patch::from_ron(&linked.to_ron().unwrap()).unwrap();
+        assert!(!later.has_data(), "{later:?}");
+        assert_eq!(told(&mut later), [""; 0], "a later open");
+        assert_eq!(later.fit_data(&registry), [], "a later open");
+    }
+}

@@ -236,6 +236,7 @@ impl App {
         let mut app = Self {
             session,
             run_files: document::RunFiles::default(),
+            copied: crate::clipboard::Copied::default(),
             right_tab: matrix::Tab::default(),
             focus: None,
             updates: 0,
@@ -387,7 +388,11 @@ impl Loaded {
         let mut sizes = BTreeMap::new();
         let mut original_unknown_positions = BTreeMap::new();
         let (parts, mut hierarchy, info, notes) = if let Some((patch, library)) = stored {
-            let prepared = patch.prepare(registry, config, library).map_err(|e| e.to_string())?;
+            let mut prepared = patch.prepare(registry, config, library).map_err(|e| e.to_string())?;
+            let size = crate::patch_file::check_size(&prepared.patch);
+            if matches!(size, Err(crate::patch_file::PatchFileError::TooLargeToSave)) {
+                prepared.notes.push(loom_patch::LoadWarning::TooLargeToSave);
+            }
             for (id, layout) in prepared.hierarchy.layouts(&prepared.patch) {
                 if prepared
                     .parts

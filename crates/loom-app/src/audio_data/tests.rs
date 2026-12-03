@@ -1,4 +1,5 @@
 mod clipboard;
+mod drawn;
 mod messages;
 mod rate;
 mod undo;
@@ -104,7 +105,7 @@ fn rows(app: &mut App, module: ModuleId) -> Vec<(String, bool)> {
     slots
         .filter(|(_, spec)| spec.saved)
         .map(|(index, spec)| {
-            let DataKind::Buffer(limits) = &spec.kind;
+            let limits = spec.buffer().unwrap();
             let rate = app.session.controller.config().sample_rate;
             app.session
                 .audio

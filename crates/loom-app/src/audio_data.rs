@@ -9,7 +9,7 @@
 //! names nothing new.
 
 use crate::{App, undo};
-use loom_core::{AudioFile, Buffer, BufferSpec, DataKind, LoomError, ModuleDescriptor, ModuleId, Samples, SlotData};
+use loom_core::{AudioFile, Buffer, BufferSpec, LoomError, ModuleDescriptor, ModuleId, Samples, SlotData};
 use loom_host_desktop::audio_file::{self, Load, LoadError, Loaded, Places, Room};
 use loom_host_desktop::audio_folder::AudioStore;
 use loom_patch::data::name;
@@ -155,7 +155,7 @@ pub(crate) struct Audio {
     seen: Option<(u64, u64, u64)>,
     /// The state of the undo history and the patch's audio when the history's
     /// audio was last looked at.
-    limited: Option<(u64, u64)>,
+    limited: Option<(u64, u64, Option<String>)>,
     /// How much audio the patch may hold. Always all of it, but tests make it
     /// small, so they need not fill half an hour.
     most: Room,
@@ -263,7 +263,9 @@ impl Audio {
                 };
                 (text, false)
             }
-            SlotData::Empty => ("No audio".to_string(), false),
+            SlotData::Empty | SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) => {
+                ("No audio".to_string(), false)
+            }
         }
     }
 }
@@ -323,8 +325,8 @@ fn slots_where<'a>(
         let slots = node.descriptor.data.iter().enumerate();
         let matching: Vec<_> = slots
             .filter(|(index, spec)| {
-                let DataKind::Buffer(limits) = &spec.kind;
-                node.data(*index).is_some_and(|data| wanted(data, limits))
+                let data = node.data(*index).zip(spec.buffer());
+                data.is_some_and(|(data, limits)| wanted(data, limits))
             })
             .map(|(index, _)| (id, index))
             .collect();
@@ -333,6 +335,20 @@ fn slots_where<'a>(
 }
 
 impl App {
+    /// Gives a data slot another value, in every stack copy of the module too:
+    /// they read one allocation. It is one undo step, or a part of the gesture
+    /// that is open: a drag on a curve, or a run of steps, is one step.
+    pub(crate) fn set_module_data(&mut self, module: ModuleId, index: usize, value: SlotData) -> Result<(), LoomError> {
+        let copies = self.session.hierarchy.copies_of(module);
+        let changes = std::iter::once(module)
+            .chain(copies.iter().map(|&(id, _)| id))
+            .map(|id| (id, index, value.clone()))
+            .collect();
+        let mut sent = Ok(());
+        self.edit(|app| sent = app.session.controller.set_data_all(changes));
+        sent
+    }
+
     /// Handles a message about audio in data slots.
     pub(crate) fn audio_data_message(&mut self, message: Message) {
         match message {
@@ -470,19 +486,44 @@ impl App {
         (bytes > most.bytes && bytes > before).then_some(LoadError::MemoryFull)
     }
 
+    /// Why the patch has no room for `more` audio, with an entry for each place
+    /// it goes in, if it has none.
+    pub(crate) fn audio_overfills(&self, more: &[Arc<Buffer>]) -> Option<LoadError> {
+        if more.is_empty() {
+            return None;
+        }
+        let mut then = Usage::of(self.current_patch());
+        let before = then.bytes();
+        for audio in more {
+            then.add(audio);
+        }
+        let most = self.session.audio.most;
+        if !most.fits_seconds(then.seconds) {
+            return Some(LoadError::PatchFull);
+        }
+        (then.bytes() > most.bytes && then.bytes() > before).then_some(LoadError::MemoryFull)
+    }
+
     /// Keeps the audio that only the undo history holds within `limit` bytes,
     /// and says what Undo can no longer bring back.
     pub(crate) fn limit_undo_audio(&mut self, limit: usize) {
         let history = &self.session.edits.history;
-        let state = (history.changes(), self.session.controller.data_revision());
-        if self.session.audio.limited == Some(state) {
+        let copied = self.copied.audio.as_ref();
+        let state = (
+            history.changes(),
+            self.session.controller.data_revision(),
+            copied.map(|copied| copied.token().to_string()),
+        );
+        if self.session.audio.limited.as_ref() == Some(&state) {
             return;
         }
         self.session.audio.limited = Some(state);
         if !history.holds_audio() {
             return;
         }
-        let live = self.audio_in_patch();
+        // Dropping what the last copy holds too frees no memory.
+        let mut live = self.audio_in_patch();
+        live.extend(copied.into_iter().flat_map(|copied| copied.buffers().cloned()));
         let store = &self.session.audio.store;
         let file_of = |buffer: &Buffer| store.file_of(buffer);
         let texts = self.session.edits.history.limit_audio(&live, limit, &file_of);
@@ -699,19 +740,13 @@ impl App {
                 return Ok(());
             }
         };
-        // The same module in every stack copy plays the same audio.
-        let copies = self.session.hierarchy.copies_of(chosen.module);
-        let value = SlotData::Buffer(Arc::clone(&loaded.buffer));
-        let changes = std::iter::once(chosen.module)
-            .chain(copies.iter().map(|&(id, _)| id))
-            .map(|id| (id, chosen.index, value.clone()))
-            .collect();
         let module = self.module_name(chosen.module);
         self.session.step_name = Some(format!("load audio file into {module}"));
-        let mut sent = Ok(());
-        self.edit(|app| sent = app.session.controller.set_data_all(changes));
-        sent?;
-        let DataKind::Buffer(limits) = &chosen.descriptor.data[chosen.index].kind;
+        let value = SlotData::Buffer(Arc::clone(&loaded.buffer));
+        self.set_module_data(chosen.module, chosen.index, value)?;
+        let Some(limits) = chosen.descriptor.data[chosen.index].buffer() else {
+            return Ok(());
+        };
         let mut parts = Vec::new();
         if loaded.changes.kept.is_none() {
             parts.push(describe(&loaded.buffer, limits));
@@ -887,7 +922,9 @@ impl App {
             self.say_module_gone(&chosen.path);
             return;
         };
-        let DataKind::Buffer(limits) = chosen.descriptor.data[chosen.index].kind;
+        let Some(&limits) = chosen.descriptor.data[chosen.index].buffer() else {
+            return;
+        };
         // What the slot holds now goes, so its room does not count.
         let held = node.data(chosen.index).and_then(SlotData::buffer).map(Arc::clone);
         let mut usage = Usage::of(self.current_patch());

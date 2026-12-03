@@ -249,19 +249,19 @@ impl ResolvedModule {
 }
 
 impl ResolvedModule {
-    /// The bytes that the data of this module that this build does not know
-    /// takes in a patch file. Audio it knows takes none here: it is a file name.
+    /// The bytes of this module's data that this build does not know.
     pub fn raw_data_len(&self) -> usize {
         let unknown = self.unknown.iter().flat_map(|unknown| unknown.data.values());
-        unknown.chain(self.raw_data.values()).map(|raw| raw.text.len()).sum()
+        let texts = unknown.chain(self.raw_data.values());
+        texts.map(|raw| PatchData::from_kept(raw).unknown_len()).sum()
     }
 
-    /// Takes the module's audio out, as [`crate::drop_audio`] does. Returns
-    /// true when there was any.
-    pub fn drop_audio(&mut self) -> bool {
+    /// Takes the module's audio out that is not in memory, as
+    /// [`crate::keep_loaded_audio`] does. Returns true when there was any.
+    pub fn keep_loaded_audio(&mut self) -> bool {
         let mut dropped = false;
         for value in &mut self.data {
-            if matches!(value, SlotData::Buffer(_) | SlotData::File(_)) {
+            if matches!(value, SlotData::File(_)) {
                 *value = SlotData::Empty;
                 dropped = true;
             }
@@ -271,6 +271,16 @@ impl ResolvedModule {
             let before = data.len();
             data.retain(|_, raw| !PatchData::Raw(raw.clone()).is_audio());
             dropped |= data.len() < before;
+        }
+        dropped
+    }
+
+    /// Takes all of the module's audio out. Returns true when there was any.
+    pub fn drop_audio(&mut self) -> bool {
+        let mut dropped = self.keep_loaded_audio();
+        for value in self.data.iter_mut().filter(|value| value.is_audio()) {
+            *value = SlotData::Empty;
+            dropped = true;
         }
         dropped
     }

@@ -23,6 +23,9 @@ pub enum PatchFileError {
         /// The path as the caller gave it.
         path: String,
     },
+    /// The patch would make a file larger than [`MAX_PATCH_BYTES`], so it is not
+    /// written.
+    TooLargeToSave,
     /// The patch's audio could not be written.
     Audio {
         /// The name of the audio folder.
@@ -32,8 +35,9 @@ pub enum PatchFileError {
     },
 }
 
-/// Largest patch file that is read. Audio is in files of its own, so a patch is
-/// text only, and no patch made in the app comes near this.
+/// Largest patch file that is read, and so the largest that is saved. Audio is in
+/// files of its own, so a patch is text only. About 500 clips of notes that are
+/// full, at 1,024 notes each, reach it.
 pub const MAX_PATCH_BYTES: u64 = 64 << 20;
 
 impl fmt::Display for PatchFileError {
@@ -42,6 +46,7 @@ impl fmt::Display for PatchFileError {
             Self::Io { path, source } => write!(f, "{path}: {source}"),
             Self::Patch(error) => error.fmt(f),
             Self::TooLarge { path } => write!(f, "{path}: the file is larger than 64 MB"),
+            Self::TooLargeToSave => f.write_str("its file would be larger than 64 MB"),
             Self::Audio { folder, reason } => write!(f, "could not save audio to {folder}: {reason}"),
         }
     }
@@ -52,7 +57,7 @@ impl std::error::Error for PatchFileError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Patch(error) => Some(error),
-            Self::TooLarge { .. } | Self::Audio { .. } => None,
+            Self::TooLarge { .. } | Self::TooLargeToSave | Self::Audio { .. } => None,
         }
     }
 }
@@ -61,6 +66,11 @@ impl From<PatchError> for PatchFileError {
     fn from(error: PatchError) -> Self {
         Self::Patch(error)
     }
+}
+
+/// Whether the text of a patch file is larger than one that is read.
+pub fn is_too_large(text: &str) -> bool {
+    text.len() as u64 > MAX_PATCH_BYTES
 }
 
 /// Reads a patch file. The audio it names is not read; each name is kept with
@@ -73,7 +83,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Patch, PatchFileError> {
     let file = std::fs::File::open(path).map_err(io)?;
     let mut text = String::new();
     file.take(MAX_PATCH_BYTES + 1).read_to_string(&mut text).map_err(io)?;
-    if text.len() as u64 > MAX_PATCH_BYTES {
+    if is_too_large(&text) {
         return Err(PatchFileError::TooLarge { path: shown() });
     }
     let mut patch = Patch::from_ron(&text)?;
