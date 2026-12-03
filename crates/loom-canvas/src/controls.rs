@@ -1291,17 +1291,15 @@ fn beyond_mark(kind: &WidgetViewKind, rect: Rect, beyond: Beyond, style: &Style)
     };
     let mut size = controls.arrow;
     let (centre, pointing) = match kind {
-        // In the corner of the knob's two rows, which the ring's round
-        // corner leaves free.
+        // In the corner the ring's round corner leaves free, its end level
+        // with the ring's, so it stays with the dial and above the caption.
         WidgetViewKind::Knob { .. } => {
             size = controls.knob_arrow;
             let [widest, stroke] = size;
             let away = 1.5 * GRID - 1.5 * stroke;
-            let centre = Point::new(
-                knob_centre(rect, style).x + side * away,
-                rect.y + 2.0 * GRID - 0.5 * widest,
-            );
-            (centre, level.0)
+            let dial = knob_centre(rect, style);
+            let end = dial.y + style.canvas.knob.focus_bottom;
+            (Point::new(dial.x + side * away, end - 0.5 * widest), level.0)
         }
         WidgetViewKind::Fader { vertical, .. } => {
             let handle = fader_handle(rect, *vertical, t, style);
@@ -1348,7 +1346,7 @@ fn modulation_dot(kind: &WidgetViewKind, rect: Rect, mark: ModulationMark, style
 
 /// Where a control's modulation dot goes: next to the control, clear of its
 /// value and caption.
-pub(crate) fn modulation_dot_centre(kind: &WidgetViewKind, rect: Rect, style: &Style) -> Point {
+pub fn modulation_dot_centre(kind: &WidgetViewKind, rect: Rect, style: &Style) -> Point {
     match kind {
         // In the gap at the bottom of the ring, clear of the knob body.
         WidgetViewKind::Knob { .. } => {
@@ -1363,22 +1361,22 @@ pub(crate) fn modulation_dot_centre(kind: &WidgetViewKind, rect: Rect, style: &S
         // Right of the track.
         WidgetViewKind::Toggle => {
             let track = toggle_track(rect, style);
-            Point::new(
-                track.x + track.width + style.canvas.controls.toggle_dot_away,
-                track.y + track.height * 0.5,
-            )
+            let [inset, _] = style.canvas.controls.dot_inset;
+            let beside = track.x + track.width + style.canvas.controls.toggle_dot_away;
+            Point::new(beside.min(rect.x + rect.width - inset), track.y + track.height * 0.5)
         }
         // The top right corner of the cell, beside the caption or the face.
-        _ => Point::new(
-            rect.x + rect.width - style.canvas.controls.dot_inset,
-            rect.y + style.canvas.controls.dot_inset,
-        ),
+        // Clear of the tile's edge on a panel's last column.
+        _ => {
+            let [right, top] = style.canvas.controls.dot_inset;
+            Point::new(rect.x + rect.width - right, rect.y + top)
+        }
     }
 }
 
-/// Centre of a knob's dial: in the top two grid rows of its 3 × 3 cell.
+/// Centre of a knob's dial: in the top rows of its 3 × 3 cell.
 pub(crate) fn knob_centre(rect: Rect, style: &Style) -> Point {
-    Point::new(rect.x + rect.width * 0.5, rect.y + GRID - style.canvas.knob.lift)
+    Point::new(rect.x + rect.width * 0.5, rect.y + GRID + style.canvas.knob.drop)
 }
 
 /// What a knob always draws: its ring, range arc, and live dot. Text beside
@@ -1403,8 +1401,18 @@ pub fn knob_range_ring(rect: Rect, style: &Style) -> (Point, f32) {
     (knob_centre(rect, style), (reach.start() + reach.end()) * 0.5)
 }
 
-/// Centre of a light: in the top row of its 3 × 2 cell.
+/// True for a toggle or a light in a cell as tall as a knob's, beside knobs
+/// (panels.md, A given size).
+pub(crate) fn beside_knobs(rect: Rect) -> bool {
+    rect.height >= 3.0 * GRID
+}
+
+/// Centre of a light: in the top row of its 3 × 2 cell, or level with the
+/// dials beside it.
 pub(crate) fn light_centre(rect: Rect, style: &Style) -> Point {
+    if beside_knobs(rect) {
+        return knob_centre(rect, style);
+    }
     Point::new(
         rect.x + rect.width * 0.5,
         rect.y + GRID * 0.5 + style.canvas.controls.light_drop,
@@ -1475,7 +1483,20 @@ pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f3
                 style.canvas.knob.focus_corner,
             )
         }
-        WidgetViewKind::Fader { vertical, .. } => (fader_drawn(rect, *vertical, style), plain.radius),
+        // A wider fader's ring keeps its kind's own width round the track, so
+        // it is clear of the tile's edge (panels.md, A given size).
+        WidgetViewKind::Fader { vertical: true, .. } => {
+            let drawn = fader_drawn(rect, true, style);
+            let width = drawn.width.min(2.0 * GRID);
+            (
+                Rect::new(
+                    Point::new(drawn.center_x() - width * 0.5, drawn.y),
+                    Size::new(width, drawn.height),
+                ),
+                plain.radius,
+            )
+        }
+        WidgetViewKind::Fader { vertical: false, .. } => (fader_drawn(rect, false, style), plain.radius),
         WidgetViewKind::XyPad { .. } => (fader_drawn(rect, true, style), plain.radius),
         WidgetViewKind::Range { vertical, .. } => (fader_drawn(rect, *vertical, style), plain.radius),
         WidgetViewKind::Toggle => (toggle_track(rect, style).expand(round.gap), round.radius),
@@ -2069,11 +2090,17 @@ pub(crate) fn button_body(rect: Rect, style: &Style) -> Rect {
     )
 }
 
-/// The track of a toggle switch: in the top row of its 3 × 2 cell.
+/// The track of a toggle switch: in the top row of its 3 × 2 cell, or level
+/// with the dials beside it.
 fn toggle_track(rect: Rect, style: &Style) -> Rect {
     let [left, top] = style.canvas.controls.toggle_inset;
     let [width, height] = style.canvas.controls.toggle_track;
-    Rect::new(Point::new(rect.x + left, rect.y + top), Size::new(width, height))
+    let top = if beside_knobs(rect) {
+        knob_centre(rect, style).y - height * 0.5
+    } else {
+        rect.y + top
+    };
+    Rect::new(Point::new(rect.x + left, top), Size::new(width, height))
 }
 
 /// Centre of radio option `i`: two grid rows each, below the label row,

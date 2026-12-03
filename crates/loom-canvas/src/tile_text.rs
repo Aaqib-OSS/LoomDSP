@@ -8,7 +8,7 @@
 //! Positions are anchors, as the text painter reads them: centred text is
 //! centred on its anchor, and right-aligned text ends at it.
 
-use crate::controls::{fader_drawn, knob_centre, knob_drawn, light_centre, number_box, radio_centre, select_box};
+use crate::controls::{beside_knobs, fader_drawn, knob_drawn, light_centre, number_box, radio_centre, select_box};
 use crate::scene::{GRID, HEADER, ModuleView, PortRef, WidgetViewKind, fit_label, text_width};
 use loom_style::{DARK, Style};
 use loom_ui::paint::Align;
@@ -337,11 +337,30 @@ impl TextItem<'_> {
         None
     }
 
-    /// Fits a value to its caption's space. The final positions of other
-    /// labels may differ from their panel cells, so use the drawn bounds.
+    /// Where the text that replaces this caption is aligned to: the caption's
+    /// own place, moved in from the tile's side where the text would meet the
+    /// tile's edge, also the thicker edge of a selected tile.
+    pub fn replacement_anchor(&self, module: &ModuleView, style: &Style, text: &str) -> Point {
+        let tile = module.bounds();
+        let room = style.canvas.tile.edge * 2.0 + text_width(text, self.size) * 0.5;
+        let (least, most) = (tile.x + room, tile.x + tile.width - room);
+        if self.align != Align::Center || least > most {
+            return self.anchor;
+        }
+        Point::new(self.anchor.x.clamp(least, most), self.anchor.y)
+    }
+
+    /// Fits a value to its caption's space, and at least to its control's own
+    /// cell: a caption moved off its control's centre has only its own width.
+    /// The final positions of other labels may differ from their panel cells,
+    /// so use the drawn bounds.
     pub fn fit_value<'text>(&self, module: &ModuleView, style: &Style, text: &'text str) -> Cow<'text, str> {
         let caption = self.bounds();
-        let mut width = self.width;
+        let cell = match self.kind {
+            TextKind::Caption(index) => module.widget_bounds(index).map_or(0.0, |cell| cell.width),
+            _ => 0.0,
+        };
+        let mut width = self.width.max(cell);
         for_each(module, style, |other| {
             if other.kind == self.kind {
                 return;
@@ -515,7 +534,8 @@ fn centre_y(rect: Rect, i: usize, style: &Style) -> f32 {
 /// Where a widget's caption sits, as the vertical centre of its text.
 fn caption_y(kind: &WidgetViewKind, rect: Rect, style: &Style) -> f32 {
     match kind {
-        WidgetViewKind::Knob { .. } => knob_centre(rect, style).y + 1.5 * GRID,
+        WidgetViewKind::Knob { .. } => rect.y + style.canvas.knob.caption,
+        WidgetViewKind::Toggle | WidgetViewKind::Light if beside_knobs(rect) => rect.y + style.canvas.knob.caption,
         WidgetViewKind::Fader { vertical: true, .. } | WidgetViewKind::Range { vertical: true, .. } => {
             rect.y + rect.height - GRID * 0.5
         }

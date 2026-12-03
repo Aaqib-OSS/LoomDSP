@@ -278,6 +278,33 @@ fn dots_show_on_knobs_without_a_range_and_on_toggles_and_radios() {
     assert!((0..3).all(|index| dot(&plain, &scene, index).is_none()));
 }
 
+/// A vertical fader's modulation dot stands beside its track, clear of its
+/// handle at both ends of the travel and inside its cell, on a fader of 2
+/// and of 3 units.
+#[test]
+fn a_faders_modulation_dot_is_clear_of_its_handle_at_both_ends() {
+    let style = &loom_style::DARK;
+    let kind = WidgetViewKind::Fader {
+        vertical: true,
+        steps: 0,
+    };
+    let reach = style.canvas.controls.modulation_dot;
+    for units in [2.0, 3.0] {
+        let rect = Rect::new(Point::ORIGIN, Size::new(units * GRID, 6.0 * GRID));
+        let dot = modulation_dot_centre(&kind, rect, style);
+        assert!(dot.x + reach <= rect.width, "{units} units: {dot:?}");
+        for t in [0.0, 1.0] {
+            let handle = fader_handle(rect, true, t, style);
+            let near = Point::new(
+                dot.x.clamp(handle.x, handle.x + handle.width),
+                dot.y.clamp(handle.y, handle.y + handle.height),
+            );
+            let away = (near.x - dot.x).hypot(near.y - dot.y);
+            assert!(away > reach, "{units} units at {t}: {away}");
+        }
+    }
+}
+
 #[test]
 fn a_knob_focus_ring_clears_the_range_arc_and_the_caption() {
     let rect = Rect::new(Point::ORIGIN, Size::new(3.0 * GRID, 3.0 * GRID));
@@ -1477,4 +1504,35 @@ fn a_refresh_of_live_marks_is_a_live_change() {
         },
     );
     assert_ne!(values.steady_generation(), steady);
+}
+
+/// A knob's range arc stays inside its cell, so a face or a list over it
+/// covers none of it, and its focus ring ends over the letters of its
+/// caption.
+#[test]
+fn a_knobs_range_arc_stays_in_its_cell() {
+    let style = &loom_style::DARK;
+    let cell = Rect::new(Point::ORIGIN, Size::new(3.0 * GRID, 3.0 * GRID));
+    let centre = knob_centre(cell, style);
+    let knob = &style.canvas.knob;
+    let reach = knob.range_radius + knob.range_arc * 0.5;
+    assert!(centre.y >= reach && centre.x >= reach, "{centre:?} {reach}");
+    let drawn = knob_drawn(cell, style);
+    assert!(drawn.y >= -1.0, "the live dot {drawn:?}");
+    let letters = knob.caption - 0.33 * crate::tile_text::LABEL_SIZE;
+    assert!(centre.y + knob.focus_bottom + 1.0 <= letters, "{letters}");
+}
+
+/// A toggle and a light beside knobs stand level with the dials, and in a
+/// cell of their own height in its top row (panels.md, A given size).
+#[test]
+fn a_toggle_and_a_light_beside_knobs_are_level_with_them() {
+    let style = &loom_style::DARK;
+    let tall = Rect::new(Point::ORIGIN, Size::new(3.0 * GRID, 3.0 * GRID));
+    let own = Rect::new(Point::ORIGIN, Size::new(3.0 * GRID, 2.0 * GRID));
+    let dial = knob_centre(tall, style).y;
+    assert!((toggle_track(tall, style).center_y() - dial).abs() < 0.01);
+    assert_eq!(light_centre(tall, style).y, dial);
+    assert!(toggle_track(own, style).center_y() < GRID);
+    assert!(light_centre(own, style).y < GRID);
 }

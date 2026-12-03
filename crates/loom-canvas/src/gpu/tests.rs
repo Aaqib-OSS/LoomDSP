@@ -133,11 +133,11 @@ fn builds_one_instance_per_item() {
     );
     let geometry = Geometry::build(&scene, &loom_style::DARK);
     assert_eq!(geometry.cables.len(), 1);
-    // Four shapes per tile (its shadow, body, and two header strips), no
-    // bars (the titles are empty), and one marker per port.
-    assert_eq!(geometry.shapes.len(), 2 * 4 + 6);
-    assert_eq!(geometry.tiles, 2 * 4);
-    assert_eq!(geometry.markers(), 2 * 4);
+    // Two shapes per tile (its shadow and body; the header is the tile's own
+    // fill), no bars (the titles are empty), and one marker per port.
+    assert_eq!(geometry.shapes.len(), 2 * 2 + 6);
+    assert_eq!(geometry.tiles, 2 * 2);
+    assert_eq!(geometry.markers(), 2 * 2);
     assert_eq!(geometry.key.generations[0], scene.generation());
 }
 
@@ -523,13 +523,20 @@ fn the_scene_draws_patched_jacks_filled() {
     assert_eq!(unknown.angle(), 0.0, "a circle");
 }
 
-/// Every header has the same neutral fill, whatever its family: the
-/// header's two shapes take `surfaces.header` for a Sources tile and an
-/// Interface tile alike (rule 6 of Signal colours and shapes; criterion
-/// "A tile's header is neutral").
+/// Every header has the same neutral fill, whatever its family: in a style
+/// whose header differs from its tile, the header's two shapes take
+/// `surfaces.header` for a Sources tile and an Interface tile alike (rule 6
+/// of Signal colours and shapes; criterion "A tile's header is neutral").
+/// Both stand inside the tile's edge, so it shows all round; in the dark
+/// style, where the header is the tile's own fill, no strip is drawn over
+/// the edge at all. The check is at 100%. Under about 67% the edge is drawn
+/// one pixel wide, which is wider than its own units, so a strip of a style
+/// that has one would cover part of it there.
 #[test]
 fn every_header_is_neutral() {
-    let style = loom_style::DARK;
+    let mut style = loom_style::DARK;
+    assert_eq!(style.surfaces.header, style.surfaces.tile);
+    style.surfaces.header = style.surfaces.face_well;
     let module = |id, icon| ModuleView {
         size: None,
         unknown: false,
@@ -543,19 +550,28 @@ fn every_header_is_neutral() {
         outputs: vec![port()],
         panel: Default::default(),
     };
-    let geometry = |icon| Geometry::build(&Scene::new(vec![module(1, icon)], Vec::new()), &style);
-    let fills = |g: &Geometry| -> Vec<[f32; 4]> {
-        g.shapes
+    let strips = |style: &loom_style::Style, icon| -> Vec<[f32; 4]> {
+        Geometry::build(&Scene::new(vec![module(1, icon)], Vec::new()), style)
+            .shapes
             .iter()
-            .filter(|shape| shape.rect()[1] == 0.0 && shape.rect()[3] <= crate::scene::HEADER)
-            .map(Shape::fill)
+            .filter(|shape| shape.fill() == packed(style.surfaces.header))
+            .filter(|shape| shape.rect()[1] + shape.rect()[3] <= crate::scene::HEADER)
+            .map(Shape::rect)
             .collect()
     };
-    let sources = fills(&geometry(Some("sources")));
-    let interface = fills(&geometry(Some("interface")));
-    assert!(!sources.is_empty(), "the header is drawn");
+    let sources = strips(&style, Some("sources"));
+    let interface = strips(&style, Some("interface"));
+    assert_eq!(sources.len(), 2, "the header is drawn");
     assert_eq!(sources, interface, "the same for every family");
-    assert!(sources.iter().all(|fill| *fill == packed(style.surfaces.header)));
+    let (left, edge) = (300.0, style.canvas.tile.edge);
+    let right = left + module(1, None).width();
+    for [x, y, width, _] in sources {
+        assert!(x >= left + edge && y >= edge && x + width <= right - edge);
+    }
+    assert!(
+        strips(&loom_style::DARK, Some("sources")).is_empty(),
+        "nothing covers the edge"
+    );
 }
 
 /// Every icon's coverage at `side` physical pixels, with a margin of four
