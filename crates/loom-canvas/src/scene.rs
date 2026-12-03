@@ -326,6 +326,9 @@ pub struct WidgetView {
     pub given_size: Option<(u8, u8)>,
 }
 
+/// A shape preview's height in grid units.
+pub(crate) const SHAPE_ROWS: u8 = 5;
+
 impl WidgetView {
     /// Width and height in grid units. Must match `Widget::size` in
     /// `loom-core`.
@@ -345,7 +348,7 @@ impl WidgetView {
             WidgetViewKind::LevelHistory => (9, 6),
             WidgetViewKind::Spectrum => (9, 5),
             WidgetViewKind::XyScope => (6, 6),
-            WidgetViewKind::Shape { width, .. } => (*width, 5),
+            WidgetViewKind::Shape { width, .. } => (*width, SHAPE_ROWS),
             WidgetViewKind::Toggle | WidgetViewKind::Light => (3, 2),
             WidgetViewKind::Button => (6, 3),
             WidgetViewKind::Radio { options } => (6, 2 * options.len() as u8 + 1),
