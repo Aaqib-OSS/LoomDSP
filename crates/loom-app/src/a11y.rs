@@ -322,7 +322,13 @@ impl crate::App {
                     view.label.clone()
                 };
                 let of = |part| {
-                    let target = crate::surface::control_target(graph, hierarchy, tile.id, index, part)?;
+                    let target = crate::surface::control_target(
+                        graph,
+                        hierarchy,
+                        tile.id,
+                        crate::surface::WidgetIndex(index),
+                        part,
+                    )?;
                     let value = graph.node(target.module).map(|node| node.params[target.index]);
                     Some((target.spec, value))
                 };

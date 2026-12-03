@@ -743,6 +743,7 @@ impl Message {
                     | M::SelectModule(_)
                     | M::DropRow(_)
                     | M::Expose { .. }
+                    | M::ExposeDisplay { .. }
                     | M::Unexpose { .. } => false,
                 };
                 from(field, InputOwner::Canvas)
@@ -1297,6 +1298,7 @@ impl App {
         // A module added straight to the controller is a top-level module
         // the hierarchy must know (ADR-0039, invariant 1).
         self.session.hierarchy.adopt(self.session.controller.graph());
+        self.session.hierarchy.refresh_surfaces(self.session.controller.graph());
         layout::auto_layout_levels(
             &self.session.controller,
             &self.session.hierarchy,
@@ -1341,8 +1343,8 @@ impl App {
             .filter(|((_, _, read), _)| *read == 0)
             .map(|(&(module, widget, _), &level)| ((module, widget), (level, 0.0, None)))
             .collect();
-        let modules: Vec<u32> = self.session.controller.graph().nodes().map(|(id, _)| id.0).collect();
-        for (widget, output) in scene::meter_outputs(&self.session.controller, &modules) {
+        let tiles = self.display_tiles();
+        for (widget, output) in scene::meter_outputs(&self.session.controller, &self.session.hierarchy, &tiles) {
             let level = self
                 .session
                 .engine
@@ -1419,22 +1421,40 @@ impl App {
         }
     }
 
+    /// Every tile that can own a display: the modules, then the sub-patches.
+    pub(crate) fn display_tiles(&self) -> Vec<u32> {
+        let modules = self.session.controller.graph().nodes().map(|(id, _)| id.0);
+        let instances = surface::instances(&self.session.hierarchy);
+        modules.chain(instances.into_iter().map(|id| id.0)).collect()
+    }
+
+    /// The tiles that own the displays on screen: each tile the canvas
+    /// reports, with a slot's current part for the slot (`part_tile`). It is
+    /// worked out where it is used, because a swap changes a slot's part and
+    /// the canvas, whose tiles stay the same, reports nothing.
+    pub(crate) fn visible_owners(&self) -> Vec<u32> {
+        let hierarchy = &self.session.hierarchy;
+        let tiles = self.session.visible_displays.iter();
+        tiles.map(|&tile| surface::part_tile(hierarchy, tile)).collect()
+    }
+
     /// The outputs of the meters and level histories on screen: each needs a
     /// meter probe.
     fn metered_outputs(&self) -> BTreeSet<OutputRef> {
-        scene::meter_outputs(&self.session.controller, &self.session.visible_displays)
-            .into_iter()
-            .map(|(_, output)| output)
-            .chain(
-                scene::history_outputs(&self.session.controller, &self.session.visible_displays)
-                    .into_iter()
-                    .map(|history| history.output),
-            )
-            .chain(scene::line_outputs(
-                &self.session.controller,
-                &self.session.visible_displays,
-            ))
-            .collect()
+        scene::meter_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        )
+        .into_iter()
+        .map(|(_, output)| output)
+        .chain(
+            scene::history_outputs(&self.session.controller, &self.visible_owners())
+                .into_iter()
+                .map(|history| history.output),
+        )
+        .chain(scene::line_outputs(&self.session.controller, &self.visible_owners()))
+        .collect()
     }
 
     /// Brings the meter and scope probes in line with the graph and the
@@ -1442,13 +1462,33 @@ impl App {
     /// Call it before a commit.
     fn sync_live(&mut self) {
         let graph = self.session.controller.graph();
+        // A surface's widgets move as items come and go, so a clip light
+        // follows its meter before the ones that are gone are forgotten, each
+        // reading its light, and each trace its scope.
+        let displays = surface::surface_displays(graph, &self.session.hierarchy);
+        if let Some(moved) = self.session.clip_holds.follow(displays) {
+            self.session.traces.follow(&moved);
+            let moved = |(tile, widget, read): lights::Light| {
+                let (tile, widget) = moved((tile, widget))?;
+                Some((tile, widget, read))
+            };
+            self.session.lights = std::mem::take(&mut self.session.lights)
+                .into_iter()
+                .filter_map(|(light, value)| Some((moved(light)?, value)))
+                .collect();
+            self.session.shown_triggers = std::mem::take(&mut self.session.shown_triggers)
+                .into_iter()
+                .filter_map(moved)
+                .collect();
+        }
         self.session
             .clip_holds
-            .retain(|module, _| graph.node(ModuleId(module)).is_some());
+            .retain(|module| graph.node(ModuleId(module)).is_some());
+        self.darken_new_triggers();
         let wanted = self.metered_outputs();
         self.session.engine.live.sync(&mut self.session.controller, &wanted);
         let mut phases = BTreeSet::new();
-        if scene::rings_read_the_bar(&self.session.controller, &self.session.visible_displays) {
+        if scene::rings_read_the_bar(&self.session.controller, &self.visible_owners()) {
             phases.insert(loom_core::ProbeTarget::BarPhase);
         }
         // The beat phase steps the rings the transport drives, only while
@@ -1460,21 +1500,24 @@ impl App {
             .engine
             .live
             .sync_transport(&mut self.session.controller, &phases);
-        let scopes: BTreeSet<OutputRef> =
-            scene::scope_outputs(&self.session.controller, &self.session.visible_displays)
+        let scopes: BTreeSet<OutputRef> = scene::scope_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        )
+        .into_iter()
+        .map(|scope| scope.output)
+        .chain(
+            scene::spectrum_outputs(&self.session.controller, &self.visible_owners())
                 .into_iter()
-                .map(|scope| scope.output)
-                .chain(
-                    scene::spectrum_outputs(&self.session.controller, &self.session.visible_displays)
-                        .into_iter()
-                        .map(|spectrum| spectrum.output),
-                )
-                .collect();
+                .map(|spectrum| spectrum.output),
+        )
+        .collect();
         self.session
             .engine
             .live
             .sync_scopes(&mut self.session.controller, &scopes);
-        let pairs: Vec<_> = scene::xy_outputs(&self.session.controller, &self.session.visible_displays)
+        let pairs: Vec<_> = scene::xy_outputs(&self.session.controller, &self.visible_owners())
             .into_iter()
             .map(|scope| (scope.x, scope.y, scope.y_input))
             .collect();
@@ -1499,7 +1542,11 @@ impl App {
             .collect();
         let rate = self.session.engine.monitor.sample_rate();
         let mut scopes = std::collections::HashMap::<ProbeId, monitor::ScopeWant>::new();
-        for scope in scene::scope_outputs(&self.session.controller, &self.session.visible_displays) {
+        for scope in scene::scope_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        ) {
             let Some(probe) = self.session.engine.live.scope_probe(scope.output) else {
                 continue;
             };
@@ -1517,7 +1564,7 @@ impl App {
                 });
         }
         let histories = self.trace_wants(
-            scene::history_outputs(&self.session.controller, &self.session.visible_displays)
+            scene::history_outputs(&self.session.controller, &self.visible_owners())
                 .into_iter()
                 .filter_map(|history| {
                     Some((
@@ -1528,7 +1575,7 @@ impl App {
                 }),
         );
         let spectra = self.trace_wants(
-            scene::spectrum_outputs(&self.session.controller, &self.session.visible_displays)
+            scene::spectrum_outputs(&self.session.controller, &self.visible_owners())
                 .into_iter()
                 .filter_map(|spectrum| {
                     let settings = monitor::SpectrumWant {
@@ -1543,7 +1590,7 @@ impl App {
                 }),
         );
         let xy = self.trace_wants(
-            scene::xy_outputs(&self.session.controller, &self.session.visible_displays)
+            scene::xy_outputs(&self.session.controller, &self.visible_owners())
                 .into_iter()
                 .filter_map(|scope| {
                     let settings = monitor::XyWant {
@@ -1562,7 +1609,7 @@ impl App {
         self.session
             .carrying
             .retain(|output| self.session.engine.live.probe(*output).is_some());
-        let lasts = scene::line_outputs(&self.session.controller, &self.session.visible_displays)
+        let lasts = scene::line_outputs(&self.session.controller, &self.visible_owners())
             .into_iter()
             .filter_map(|output| self.session.engine.live.probe(output))
             .chain(self.session.engine.live.transport_probes())
@@ -1582,33 +1629,37 @@ impl App {
         // An equal list changes nothing, so the thread is not woken.
         self.session.engine.monitor.watch(list);
         // A display that left the screen, or lost its probe, keeps no trace.
-        let shown: BTreeSet<(u32, usize)> =
-            scene::scope_outputs(&self.session.controller, &self.session.visible_displays)
+        let shown: BTreeSet<(u32, usize)> = scene::scope_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        )
+        .into_iter()
+        .filter(|scope| self.session.engine.live.scope_probe(scope.output).is_some())
+        .map(|scope| scope.widget)
+        .chain(
+            scene::history_outputs(&self.session.controller, &self.visible_owners())
                 .into_iter()
-                .filter(|scope| self.session.engine.live.scope_probe(scope.output).is_some())
-                .map(|scope| scope.widget)
-                .chain(
-                    scene::history_outputs(&self.session.controller, &self.session.visible_displays)
-                        .into_iter()
-                        .filter(|history| self.session.engine.live.probe(history.output).is_some())
-                        .map(|history| history.widget),
-                )
-                .chain(
-                    scene::spectrum_outputs(&self.session.controller, &self.session.visible_displays)
-                        .into_iter()
-                        .filter(|spectrum| self.session.engine.live.scope_probe(spectrum.output).is_some())
-                        .map(|spectrum| spectrum.widget),
-                )
-                .chain(
-                    scene::xy_outputs(&self.session.controller, &self.session.visible_displays)
-                        .into_iter()
-                        .filter(|scope| self.session.engine.live.pair_probe(scope.x, scope.y).is_some())
-                        .map(|scope| scope.widget),
-                )
-                .collect();
+                .filter(|history| self.session.engine.live.probe(history.output).is_some())
+                .map(|history| history.widget),
+        )
+        .chain(
+            scene::spectrum_outputs(&self.session.controller, &self.visible_owners())
+                .into_iter()
+                .filter(|spectrum| self.session.engine.live.scope_probe(spectrum.output).is_some())
+                .map(|spectrum| spectrum.widget),
+        )
+        .chain(
+            scene::xy_outputs(&self.session.controller, &self.visible_owners())
+                .into_iter()
+                .filter(|scope| self.session.engine.live.pair_probe(scope.x, scope.y).is_some())
+                .map(|scope| scope.widget),
+        )
+        .collect();
+        let hierarchy = &self.session.hierarchy;
         self.session
             .traces
-            .retain(|module, widget| shown.contains(&(module, widget)));
+            .retain(|tile, widget| shown.contains(&(surface::part_tile(hierarchy, tile), widget)));
     }
 
     /// A scope widget's size as drawn, in physical pixels: its bounds on the
@@ -1618,7 +1669,8 @@ impl App {
     /// a widget not drawn.
     fn scope_drawn_size(&self, (module, widget): (u32, usize)) -> Option<monitor::DrawnSize> {
         let zoom = self.session.cameras.get(&self.session.level)?.zoom;
-        let bounds = self.session.scene.module(module)?.widget_bounds(widget)?;
+        let tile = surface::drawn_tile(&self.session.hierarchy, module);
+        let bounds = self.session.scene.module(tile)?.widget_bounds(widget)?;
         let scale = zoom * self.window_scale;
         Some(monitor::DrawnSize::new(bounds.width * scale, bounds.height * scale))
     }
@@ -1633,7 +1685,8 @@ impl App {
         let zoom = self.session.cameras.get(&self.session.level).map(|camera| camera.zoom);
         for (probe, (module, index), settings) in displays {
             let drawn = zoom.and_then(|zoom| {
-                let tile = self.session.scene.module(module)?;
+                let tile = surface::drawn_tile(&self.session.hierarchy, module);
+                let tile = self.session.scene.module(tile)?;
                 let bounds = tile.widget_bounds(index)?;
                 let area = loom_canvas::trace_draw_area(bounds, &tile.panel.widgets.get(index)?.kind);
                 let scale = zoom * self.window_scale;
@@ -1659,10 +1712,16 @@ impl App {
                 if showing != Some(probe) {
                     continue;
                 }
-                if budgeted && self.is_moving_face((module, widget)) {
-                    self.session.face_traces.set(module, widget, trace.clone());
+                let drawn = surface::drawn_tile(&self.session.hierarchy, module);
+                let moving = budgeted && self.is_moving_face((drawn, widget));
+                let store = if moving {
+                    &mut self.session.face_traces
                 } else {
-                    self.session.traces.set(module, widget, trace.clone());
+                    &mut self.session.traces
+                };
+                // A slot's tile draws its part's panel under its own ID.
+                for tile in BTreeSet::from([module, drawn]) {
+                    store.set(tile, widget, trace.clone());
                 }
             }
         }
@@ -1691,10 +1750,14 @@ impl App {
         if traces.is_empty() {
             return;
         }
-        let shown: Vec<_> = scene::scope_outputs(&self.session.controller, &self.session.visible_displays)
-            .iter()
-            .map(|scope| (scope.widget, self.session.engine.live.scope_probe(scope.output)))
-            .collect();
+        let shown: Vec<_> = scene::scope_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        )
+        .iter()
+        .map(|scope| (scope.widget, self.session.engine.live.scope_probe(scope.output)))
+        .collect();
         self.give_traces(traces, &shown);
     }
 
@@ -1703,13 +1766,17 @@ impl App {
     /// counts, so a reset of one clears only its news
     /// (`docs/design/panels.md`, Meter widget, Two meters on one output).
     fn peak_resets(&self) -> std::collections::HashMap<clip::MeterWidget, (ProbeId, u64)> {
-        scene::meter_outputs(&self.session.controller, &self.session.visible_displays)
-            .into_iter()
-            .filter_map(|(meter, output)| {
-                let probe = self.session.engine.live.probe(output)?;
-                Some((meter, (probe, self.session.clip_holds.resets(meter))))
-            })
-            .collect()
+        scene::meter_outputs(
+            &self.session.controller,
+            &self.session.hierarchy,
+            &self.visible_owners(),
+        )
+        .into_iter()
+        .filter_map(|(meter, output)| {
+            let probe = self.session.engine.live.probe(output)?;
+            Some((meter, (probe, self.session.clip_holds.resets(meter))))
+        })
+        .collect()
     }
 
     /// Takes raw peaks from the telemetry thread into the clip lights and peak
@@ -1754,7 +1821,7 @@ impl App {
         if histories.is_empty() {
             return;
         }
-        let shown: Vec<_> = scene::history_outputs(&self.session.controller, &self.session.visible_displays)
+        let shown: Vec<_> = scene::history_outputs(&self.session.controller, &self.visible_owners())
             .iter()
             .map(|history| (history.widget, self.session.engine.live.probe(history.output)))
             .collect();
@@ -1766,7 +1833,7 @@ impl App {
         if traces.is_empty() {
             return;
         }
-        let shown: Vec<_> = scene::xy_outputs(&self.session.controller, &self.session.visible_displays)
+        let shown: Vec<_> = scene::xy_outputs(&self.session.controller, &self.visible_owners())
             .iter()
             .map(|scope| (scope.widget, self.session.engine.live.pair_probe(scope.x, scope.y)))
             .collect();
@@ -1779,7 +1846,7 @@ impl App {
         if spectra.is_empty() {
             return;
         }
-        let shown: Vec<_> = scene::spectrum_outputs(&self.session.controller, &self.session.visible_displays)
+        let shown: Vec<_> = scene::spectrum_outputs(&self.session.controller, &self.visible_owners())
             .iter()
             .map(|spectrum| (spectrum.widget, self.session.engine.live.scope_probe(spectrum.output)))
             .collect();
@@ -1796,17 +1863,24 @@ impl App {
         self.commit_maintenance();
     }
 
-    fn report(&mut self) {
+    /// What every commit says of the patch's feedback loops.
+    pub(crate) fn loops_text(&self) -> String {
         let report = self.session.controller.last_report();
         let inserted = report.inserted_delays().count();
-        self.alerts.say(match report.loops.len() {
+        match report.loops.len() {
             0 => "no feedback loops".to_string(),
             n => format!(
                 "{n} feedback {}, {inserted} automatic 1-sample {} (dashed)",
                 if n == 1 { "loop" } else { "loops" },
                 if inserted == 1 { "delay" } else { "delays" },
             ),
-        });
+        }
+    }
+
+    fn report(&mut self) {
+        let loops = self.loops_text();
+        self.alerts.say(loops);
+        let report = self.session.controller.last_report();
         // Warn only on entry into the overflow state, including after a
         // patch has returned below the table limit.
         if self.alerts.live_values_full(report.without_live_value > 0) {
@@ -2489,7 +2563,8 @@ impl App {
                 }
             }
             Message::ResetClip(id) => {
-                let meters = scene::meter_outputs(&self.session.controller, &[id]);
+                let id = surface::part_tile(&self.session.hierarchy, id);
+                let meters = scene::meter_outputs(&self.session.controller, &self.session.hierarchy, &[id]);
                 for (meter, _) in meters {
                     self.reset_clip(meter, true);
                 }

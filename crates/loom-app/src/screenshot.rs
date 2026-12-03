@@ -671,7 +671,7 @@ fn depth_assignment(
         controller.graph(),
         hierarchy,
         module,
-        widget,
+        crate::surface::WidgetIndex(widget),
         loom_canvas::ControlPart::Main,
     )
     .ok_or("not a parameter control")?;

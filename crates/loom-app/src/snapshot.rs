@@ -277,6 +277,41 @@ pub struct Tile {
     pub outputs: Vec<Output>,
     /// The panel's widgets, in focus order.
     pub widgets: Vec<Widget>,
+    /// The labels of a designed panel. Left out when it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelShown>,
+    /// The frames of a designed panel. Left out when it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<FrameShown>,
+}
+
+/// Static text on a designed panel (panels.md, The panel editor).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LabelShown {
+    /// What it says.
+    pub text: String,
+    /// Where it is, in world units.
+    pub bounds: Rect,
+    /// The widget it is read before, by index.
+    pub before: usize,
+    /// How many of the panel's frames are read before it.
+    #[serde(skip)]
+    pub frames_before: usize,
+    /// The frame it is inside, by index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<usize>,
+}
+
+/// A group on a designed panel: a border around its widgets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FrameShown {
+    /// What the group is called, or empty.
+    pub title: String,
+    /// Where it is, in world units.
+    pub bounds: Rect,
+    /// The widgets it holds, by index: the first, and the one after the
+    /// last.
+    pub widgets: (usize, usize),
 }
 
 /// An input port on a tile.
@@ -491,6 +526,8 @@ fn cut_labels(module: &ModuleView, active: Option<(usize, &str)>, learn: Option<
             TextKind::Port(port) => module.inputs.get(port.index).map(|p| &p.label),
             TextKind::Caption(index) => module.panel.widgets.get(index).map(|w| &w.label),
             TextKind::Title => Some(&module.title),
+            TextKind::Label(index) => module.panel.labels.get(index).map(|l| &l.text),
+            TextKind::FrameTitle(index) => module.panel.frames.get(index).map(|f| &f.title),
             TextKind::Badge | TextKind::Unknown | TextKind::Option(..) | TextKind::Value(..) => None,
         };
         if label.is_some_and(|label| *label != item.content) {
@@ -537,7 +574,7 @@ impl App {
     /// Runs the idle engine for `frames` frames, then takes the live values,
     /// lights, meter levels, and scope traces it left, through the same
     /// messages the window uses. With no window to say what is on screen,
-    /// every module counts as shown.
+    /// every module and sub-patch counts as shown.
     ///
     /// The run plays block by block and reads the telemetry queues after
     /// every block, so it never fills them, and `telemetry_dropped` counts
@@ -556,7 +593,7 @@ impl App {
     /// Starts a run of `frames` frames: [`App::run_slice`] then plays it,
     /// whole or in slices, and [`App::finish_run`] shows where it ended.
     pub(crate) fn start_run(&mut self, frames: usize) -> EngineRun {
-        self.session.visible_displays = self.session.controller.graph().nodes().map(|(id, _)| id.0).collect();
+        self.session.visible_displays = self.display_tiles();
         // Meters and scopes need their probes before the engine runs.
         self.sync_probes();
         let watch = self.session.engine.monitor.watched();
@@ -872,6 +909,26 @@ impl App {
                                 },
                                 inert: w.inert.then(|| w.hover.description.clone()),
                             }
+                        })
+                        .collect(),
+                    labels: (m.panel.labels.iter().enumerate())
+                        .filter_map(|(index, label)| {
+                            Some(LabelShown {
+                                text: label.text.clone(),
+                                bounds: m.label_bounds(index)?.into(),
+                                before: label.before,
+                                frames_before: label.frames_before,
+                                frame: label.frame,
+                            })
+                        })
+                        .collect(),
+                    frames: (m.panel.frames.iter().enumerate())
+                        .filter_map(|(index, frame)| {
+                            Some(FrameShown {
+                                title: frame.title.clone(),
+                                bounds: m.frame_bounds(index)?.into(),
+                                widgets: (frame.widgets.start, frame.widgets.end),
+                            })
                         })
                         .collect(),
                 }

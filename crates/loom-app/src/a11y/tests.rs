@@ -415,7 +415,11 @@ fn tree_shows_tiles_and_controls() {
     assert_eq!(cutoff.label(), Some(shown.label.as_str()));
     // The value is the parameter's own number, in its own range: a new module's
     // default, to the last bit, with no trip through the knob's position.
-    let spec = ui.app().control_target(module, knob, ControlPart::Main).unwrap().spec;
+    let spec = ui
+        .app()
+        .control_target(module, crate::surface::WidgetIndex(knob), ControlPart::Main)
+        .unwrap()
+        .spec;
     assert_eq!(cutoff.numeric_value(), Some(f64::from(spec.default)));
     assert_eq!(cutoff.min_numeric_value(), Some(f64::from(spec.min)));
     assert_eq!(cutoff.max_numeric_value(), Some(f64::from(spec.max)));
@@ -687,7 +691,10 @@ fn a_step_is_declared_only_where_it_is_one_number() {
     let update = tree(&mut ui);
     let spec =
         |ui: &crate::ui_test::Ui, widget| ui.app().control_target(module, widget, ControlPart::Main).unwrap().spec;
-    assert_eq!(spec(&ui, knob).options.mapping, loom_core::ParamMapping::Logarithmic);
+    assert_eq!(
+        spec(&ui, crate::surface::WidgetIndex(knob)).options.mapping,
+        loom_core::ParamMapping::Logarithmic
+    );
     assert_eq!(
         node(&update, widget_node(&mut ui, module, knob)).numeric_value_step(),
         None
@@ -697,12 +704,15 @@ fn a_step_is_declared_only_where_it_is_one_number() {
     let linear = (0..tile.widgets.len())
         .find(|i| {
             tile.widgets[*i].kind == "knob"
-                && ui.app().control_target(module, *i, ControlPart::Main).is_some_and(|t| {
-                    t.spec.options.mapping == loom_core::ParamMapping::Linear && !t.spec.options.integer
-                })
+                && ui
+                    .app()
+                    .control_target(module, crate::surface::WidgetIndex(*i), ControlPart::Main)
+                    .is_some_and(|t| {
+                        t.spec.options.mapping == loom_core::ParamMapping::Linear && !t.spec.options.integer
+                    })
         })
         .expect("the filter has a linear knob");
-    let s = spec(&ui, linear);
+    let s = spec(&ui, crate::surface::WidgetIndex(linear));
     let step = node(&update, widget_node(&mut ui, module, linear))
         .numeric_value_step()
         .unwrap();
@@ -1039,7 +1049,10 @@ fn the_canvas_wakes_once_for_an_open_group() {
 fn set_value_is_in_the_parameters_range_and_clamped() {
     let (app, module, knob) = app_with_filter();
     let cutoff = bare_widget_node(&app, module, knob);
-    let spec = app.control_target(module, knob, ControlPart::Main).unwrap().spec;
+    let spec = app
+        .control_target(module, crate::surface::WidgetIndex(knob), ControlPart::Main)
+        .unwrap()
+        .spec;
     let set = |app: &App, value| bare_events(app, &request(Action::SetValue, cutoff, Some(value)));
     let at = |events: Vec<CanvasEvent>| match events.as_slice() {
         [
@@ -1083,7 +1096,11 @@ fn set_value_on_a_tile_keeps_the_exact_number() {
     let (mut ui, module, knob) = ui_with_filter();
     let _ = tree(&mut ui);
     let cutoff = widget_node(&mut ui, module, knob);
-    let index = ui.app().control_target(module, knob, ControlPart::Main).unwrap().index;
+    let index = ui
+        .app()
+        .control_target(module, crate::surface::WidgetIndex(knob), ControlPart::Main)
+        .unwrap()
+        .index;
     let stored = |ui: &crate::ui_test::Ui| {
         let graph = ui.app().session.controller.graph();
         graph.node(loom_core::ModuleId(module)).unwrap().params[index]
@@ -1116,7 +1133,8 @@ fn set_value_is_exact_at_the_ends_and_on_whole_numbers() {
             if widget.hidden || !["knob", "fader", "number"].contains(&widget.kind) {
                 continue;
             }
-            let Some(target) = app.control_target(tile.id, index, ControlPart::Main) else {
+            let Some(target) = app.control_target(tile.id, crate::surface::WidgetIndex(index), ControlPart::Main)
+            else {
                 continue;
             };
             let spec = target.spec;
@@ -1148,7 +1166,9 @@ fn set_value_is_exact_at_the_ends_and_on_whole_numbers() {
 #[test]
 fn set_value_in_the_inspector_keeps_the_exact_number() {
     let (mut app, module, knob) = app_with_filter();
-    let target = app.control_target(module, knob, ControlPart::Main).unwrap();
+    let target = app
+        .control_target(module, crate::surface::WidgetIndex(knob), ControlPart::Main)
+        .unwrap();
     let set = crate::panel_actions::SetNumber::Param {
         module,
         index: target.index,
@@ -1277,7 +1297,10 @@ fn each_value_of_a_two_value_control_is_its_own_slider() {
     let (module, range) = first_of(&app, "range");
     let low = piece_node(&mut app, module, range, tree::Piece::Main);
     let high = piece_node(&mut app, module, range, tree::Piece::Second);
-    let spec = app.control_target(module, range, ControlPart::Main).unwrap().spec;
+    let spec = app
+        .control_target(module, crate::surface::WidgetIndex(range), ControlPart::Main)
+        .unwrap()
+        .spec;
     assert!(stored(&app, module, range, ControlPart::Main) < stored(&app, module, range, ControlPart::Second));
     let top = f64::from(spec.max) * 2.0;
     set_number(&mut app, low, top);
@@ -1298,13 +1321,17 @@ fn each_value_of_a_two_value_control_is_its_own_slider() {
 
 /// The stored value of one part of a panel control.
 fn stored(app: &App, module: u32, widget: usize, part: ControlPart) -> f32 {
-    let target = app.control_target(module, widget, part).unwrap();
+    let target = app
+        .control_target(module, crate::surface::WidgetIndex(widget), part)
+        .unwrap();
     app.session.controller.graph().node(target.module).unwrap().params[target.index]
 }
 
 /// Stores `value` in one part of a panel control, with no trip through a place.
 fn store(app: &mut App, module: u32, widget: usize, part: ControlPart, value: f32) {
-    let target = app.control_target(module, widget, part).unwrap();
+    let target = app
+        .control_target(module, crate::surface::WidgetIndex(widget), part)
+        .unwrap();
     app.set_param(target.module.0, target.index, value);
 }
 
@@ -1323,7 +1350,10 @@ fn set_number(app: &mut App, node: NodeId, number: f64) {
 fn a_range_handle_takes_the_other_handles_exact_value() {
     let mut app = app_with_every_widget();
     let (module, range) = first_of(&app, "range");
-    let spec = app.control_target(module, range, ControlPart::Main).unwrap().spec;
+    let spec = app
+        .control_target(module, crate::surface::WidgetIndex(range), ControlPart::Main)
+        .unwrap()
+        .spec;
     let low_node = piece_node(&mut app, module, range, tree::Piece::Main);
     let high_node = piece_node(&mut app, module, range, tree::Piece::Second);
     let (low, high) = (ControlPart::Main, ControlPart::Second);
@@ -2619,7 +2649,11 @@ fn an_inspector_slider_steps_as_its_own_arrow_key_and_groups() {
         .iter()
         .position(|w| w.binds("cutoff"))
         .unwrap();
-    let spec = ui.app().control_target(module, cutoff, ControlPart::Main).unwrap().spec;
+    let spec = ui
+        .app()
+        .control_target(module, crate::surface::WidgetIndex(cutoff), ControlPart::Main)
+        .unwrap()
+        .spec;
     assert_eq!(found.min_numeric_value(), Some(f64::from(spec.min)));
     assert_eq!(found.max_numeric_value(), Some(f64::from(spec.max)));
     assert!(
@@ -2955,7 +2989,11 @@ fn the_inspector_slider_steps_as_the_tile_knob() {
         .unwrap()
         .parameter_index("cutoff")
         .unwrap();
-    let spec = ui.app().control_target(module, knob, ControlPart::Main).unwrap().spec;
+    let spec = ui
+        .app()
+        .control_target(module, crate::surface::WidgetIndex(knob), ControlPart::Main)
+        .unwrap()
+        .spec;
     let position = |ui: &crate::ui_test::Ui| {
         spec.normalize(
             ui.app()

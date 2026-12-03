@@ -226,6 +226,7 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
         carrying,
         full_traces,
         visible_displays,
+        shown_triggers,
         visible_controls,
         engine,
     } = session;
@@ -269,7 +270,7 @@ fn replacing_the_patch_keeps_or_resets_every_field() {
     assert!(face_traces.get(added.0, 0).is_none());
     assert!(carrying.is_empty());
     assert!(*full_traces);
-    assert!(visible_displays.is_empty());
+    assert!(visible_displays.is_empty() && shown_triggers.is_empty());
     assert!(visible_controls.is_none());
     assert!(selection.is_empty());
     assert_eq!(document.file(), None);
@@ -469,4 +470,68 @@ fn a_failed_save_shows_the_reason_in_the_window() {
     assert!(matches!(asked.as_slice(), [Asked::Save(_)]), "{asked:?}");
     assert_eq!(ui.app().ui_snapshot().question.unwrap().text, status);
     assert_eq!(ui.app().session.document.file(), None);
+}
+
+/// A patch whose saved panel names an item that is gone and leaves one out.
+const BAD_PANEL: &str = r#"Patch(
+    version: 1,
+    metadata: Metadata(name: "Repair"),
+    subpatches: {"voice": SubPatch(
+        metadata: Metadata(name: "Voice"),
+        modules: [PatchModule(id: 1, kind: "loom.filter.svf@1")],
+        exposed: [Exposed(name: "Cutoff", module: 1, param: "cutoff")],
+        panel: Some(Panel(size: (3, 3), widgets: [Widget(kind: Knob, bind: "Gone")])),
+    )},
+    modules: [
+        PatchModule(id: 1, kind: "loom.struct.subpatch@1", subpatch: Some("voice")),
+        PatchModule(id: 2, kind: "loom.clock.transport@1"),
+    ],
+)"#;
+
+/// The repair note is a warning in the status line, so it is a Status node,
+/// which a screen reader announces: the player hears that Save will change the
+/// file.
+#[test]
+fn a_repaired_panel_is_announced() {
+    let tmp = TempDir::new("panel-announced");
+    let path = tmp.0.join("voice.ron");
+    std::fs::write(&path, BAD_PANEL).unwrap();
+    let mut app = app();
+    assert!(app.replace(Source::File(&path)));
+    let mut ui = Ui::with_app(app);
+    let _ = ui.redraw();
+    let tree = ui.a11y_tree();
+    let status = tree.node_by_id(&crate::stats_bar::stats_id().with("status"));
+    assert_eq!(status.role(), accesskit::Role::Status, "a screen reader speaks it");
+    let words = status.value().unwrap_or_default();
+    assert!(words.contains("its panel was put right"), "{words}");
+    assert!(ui.app().unsaved());
+}
+
+/// A patch whose saved panel had to be put right opens with a note that
+/// lists what changed, and counts as changed until it is saved. The file is
+/// written only then, and opens clean after.
+#[test]
+fn a_repaired_panel_is_noted_and_saved_only_by_the_player() {
+    let tmp = TempDir::new("panel-repair");
+    let path = tmp.0.join("voice.ron");
+    let text = BAD_PANEL;
+    std::fs::write(&path, text).unwrap();
+    let mut app = app();
+    assert!(app.replace(Source::File(&path)));
+    let status = app.alerts.status().to_string();
+    assert!(
+        status.contains(
+            "Voice: its panel was put right: \"Gone\" is not exposed, so its widget was removed; \"Cutoff\" was added."
+        ),
+        "{status}"
+    );
+    assert!(app.unsaved(), "the patch is not what the file holds");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the file is as it was");
+
+    assert!(app.write_to(path.clone()));
+    assert!(!app.unsaved());
+    assert!(app.replace(Source::File(&path)));
+    assert!(!app.unsaved());
+    assert!(!app.alerts.status().contains("put right"));
 }

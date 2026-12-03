@@ -207,13 +207,25 @@ fn a_button_shows_the_parameter_its_mode_chooses() {
     let id = controller.add_module("loom.ui.button").unwrap();
     controller.set_param_named(id, "on", 1.0).unwrap();
     let flat = loom_patch::Hierarchy::flat();
-    let index = crate::surface::control_target(controller.graph(), &flat, id.0, 0, loom_canvas::ControlPart::Main)
-        .unwrap()
-        .index;
+    let index = crate::surface::control_target(
+        controller.graph(),
+        &flat,
+        id.0,
+        crate::surface::WidgetIndex(0),
+        loom_canvas::ControlPart::Main,
+    )
+    .unwrap()
+    .index;
     assert_eq!(controller.graph().node(id).unwrap().descriptor.params[index].name, "on");
     controller.set_param_named(id, "mode", 1.0).unwrap();
-    let target =
-        crate::surface::control_target(controller.graph(), &flat, id.0, 0, loom_canvas::ControlPart::Main).unwrap();
+    let target = crate::surface::control_target(
+        controller.graph(),
+        &flat,
+        id.0,
+        crate::surface::WidgetIndex(0),
+        loom_canvas::ControlPart::Main,
+    )
+    .unwrap();
     let (index, spec) = (target.index, target.spec);
     assert_eq!(spec.name, "hold");
     let node = controller.graph().node(id).unwrap();
@@ -741,11 +753,13 @@ fn hiding_a_whole_row_shortens_the_panel() {
         hidden: false,
         exposed: false,
         inert: false,
+        given_size: None,
     };
     let mut panel = PanelView {
         width: 6,
         height: 9,
         widgets: vec![knob(0, 0, "A"), knob(0, 3, "B"), knob(3, 3, "C"), knob(0, 6, "D")],
+        ..PanelView::default()
     };
     close_up(&mut panel, &[false, true, true, false]);
     assert_eq!((panel.width, panel.height), (6, 6));
