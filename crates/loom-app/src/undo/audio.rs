@@ -20,6 +20,22 @@ pub const AUDIO_LIMIT: usize = 256 << 20;
 /// in that patch.
 pub type FileOf<'a> = &'a dyn Fn(&Buffer) -> Option<(Arc<Path>, String)>;
 
+/// The places of the held parts that have an audio, by its identity.
+pub type HeldPlaces = BTreeMap<usize, BTreeSet<String>>;
+
+/// The audio that the parts held in a patch have, with their places.
+pub fn held_places(hierarchy: &Hierarchy) -> HeldPlaces {
+    let mut places = HeldPlaces::new();
+    hierarchy.clone().each_held_data(&mut |place, entry| {
+        if let PatchData::Buffer(held) = entry
+            && let Some(audio) = &held.audio
+        {
+            places.entry(audio.source_id()).or_default().insert(place.to_string());
+        }
+    });
+    places
+}
+
 /// What a step lost when audio was dropped for memory and no file has it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Lost {
@@ -148,12 +164,13 @@ impl Step {
 
     /// Takes `audio` out of the step. `file` is where it still is on disk, if
     /// anywhere: then the step names it, and it loads again when it is needed.
-    fn drop_audio(&mut self, audio: &Buffer, file: Option<&(Arc<Path>, String)>) {
-        let is_it = |value: Option<&SlotData>| {
-            value
-                .and_then(SlotData::buffer)
-                .is_some_and(|buffer| buffer.same_source(audio))
+    /// A held part at a place in `keep` keeps it.
+    fn drop_audio(&mut self, audio: &Buffer, file: Option<&(Arc<Path>, String)>, keep: Option<&BTreeSet<String>>) {
+        let held_in = |value: &SlotData| {
+            let buffer = value.buffer().filter(|buffer| buffer.same_source(audio));
+            buffer.map(Arc::clone)
         };
+        let is_it = |value: Option<&SlotData>| value.and_then(held_in).is_some();
         let mut lost = Lost::default();
         for pair in self.modules.values_mut() {
             let slots = |state: &Option<ModuleState>| -> BTreeSet<usize> {
@@ -172,9 +189,7 @@ impl Step {
             }
             for state in both(pair) {
                 each_slot(state, |descriptor, index, value, dropped| {
-                    if !is_it(Some(value)) {
-                        return;
-                    }
+                    let Some(held) = held_in(value) else { return };
                     let Some(limits) = descriptor.data[index].buffer() else {
                         return;
                     };
@@ -182,7 +197,9 @@ impl Step {
                         Some((base, file)) => SlotData::File(Arc::new(AudioFile {
                             file: file.clone(),
                             frame_length: limits.frame_length,
-                            slices: audio.source_slices().to_vec(),
+                            // Its own: one load may be cut in several ways.
+                            slices: held.source_slices().to_vec(),
+                            scale: audio.source().scale(),
                             base: Some(Arc::clone(base)),
                         })),
                         None => {
@@ -198,11 +215,13 @@ impl Step {
             for (side, places) in [before, after].into_iter().zip(&mut places) {
                 side.each_held_data(&mut |place, entry| {
                     let PatchData::Buffer(held) = entry else { return };
-                    if !held.audio.as_ref().is_some_and(|buffer| buffer.same_source(audio)) {
+                    if !held.audio.as_ref().is_some_and(|buffer| buffer.same_source(audio))
+                        || keep.is_some_and(|keep| keep.contains(place))
+                    {
                         return;
                     }
                     places.insert(place.to_string());
-                    held.audio = None;
+                    held.take_audio();
                     if let Some((base, file)) = file {
                         entry.set_file_in(Arc::clone(base), file);
                     }
@@ -221,6 +240,17 @@ impl Step {
             self.lost.undo = self.lost.undo.or(lost.undo);
             self.lost.redo = self.lost.redo.or(lost.redo);
         }
+    }
+
+    /// Takes `audio` out of the step because the patch has no room for it.
+    /// `file` is where it is on disk, if anywhere, and `held` the audio that
+    /// the parts held in the patch have: they keep it. The step says nothing of
+    /// memory then, as [`Self::lost_text`] does of audio dropped for it.
+    pub fn leave_out(&mut self, audio: &Buffer, file: Option<&(Arc<Path>, String)>, held: &HeldPlaces) {
+        let lost = self.lost;
+        self.drop_audio(audio, file, held.get(&audio.source_id()));
+        self.lost = lost;
+        self.note_audio();
     }
 
     /// Why going over the step does not bring everything back, as the status
@@ -292,7 +322,7 @@ impl History {
                 if step.audio.iter().any(|held| held.same_source(&audio)) {
                     let forward = index >= self.position;
                     let before = step.lost_text(forward);
-                    step.drop_audio(&audio, file.as_ref());
+                    step.drop_audio(&audio, file.as_ref(), None);
                     let after = step.lost_text(forward);
                     if after != before {
                         texts.extend(after);

@@ -1117,8 +1117,9 @@ impl Library for WithAudio {
         self.0.read(path)
     }
 
-    fn has_audio(&self, _base: &Path, _file: &str) -> bool {
-        self.1
+    fn audio_check(&self) -> Box<IsWholeAudio> {
+        let there = self.1;
+        Box::new(move |_, _| there)
     }
 }
 
@@ -1135,12 +1136,12 @@ fn voice_with_audio(there: bool) -> (Patch, WithAudio) {
     let mut item = patch(VOICE);
     item.modules[0]
         .data
-        .insert("table".into(), named("/library/Voices", "Voice.audio/a-1-table.2.wav"));
+        .insert("table".into(), named("/library/Voices", "Voice.audio/a-1-table.2.flac"));
     let (mut stored, _) = SubPatch::from_patch(&item, &registry(), Some("Voices/Voice.ron"));
     let module = stored.modules.iter_mut().find(|m| !m.data.is_empty()).unwrap();
     module
         .data
-        .insert("table".into(), named("/songs", "Song.audio/a-voice.1-table.5.wav"));
+        .insert("table".into(), named("/songs", "Song.audio/a-voice.1-table.5.flac"));
     let mut linked = patch(LINKED);
     linked.subpatches.insert("voice".to_string(), stored);
     let library = BTreeMap::from([("Voices/Voice.ron".to_string(), item)]);
@@ -1156,7 +1157,7 @@ fn refresh_follows_the_audio_of_a_library_item_without_a_word() {
     let mut files = Vec::new();
     linked.each_data(|_, _, entry| files.push(entry.file().unwrap()));
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0].0, "Voice.audio/a-1-table.2.wav");
+    assert_eq!(files[0].0, "Voice.audio/a-1-table.2.flac");
     assert_eq!(files[0].1.as_deref(), Some(Path::new("/library/Voices")));
     // And it is what plays.
     let (patch, library) = voice_with_audio(true);
@@ -1175,7 +1176,7 @@ fn an_item_without_its_audio_keeps_the_stored_copy() {
     let before = linked.clone();
     let notes = linked.refresh_linked(&library, &registry());
     assert!(matches!(&notes[..], [LoadWarning::LibraryUnreadable { reason, .. }]
-            if reason == "its audio Voice.audio/a-1-table.2.wav is missing or damaged"));
+            if reason == "its audio Voice.audio/a-1-table.2.flac is missing or damaged, or there is too much audio to check"));
     assert_eq!(linked, before);
 }
 

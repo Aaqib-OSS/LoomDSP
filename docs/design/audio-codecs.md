@@ -17,8 +17,8 @@ A number in round brackets with no other name, such as (9.2.7), is a section of 
 1. **Bytes in and samples out, and back.** The crate knows no files, threads, clock, window, or patch. The caller opens the file, decides what to keep, and stops when it wants to. *Why:* the same code then works in the app, in a browser, and in a test.
 2. **No dependency that reaches users, and no `unsafe`.** *Why:* the bytes come from strangers, so all code that touches them is ours and checked by the compiler. *Checked by:* `purity.rs`, and `forbid(unsafe_code)`.
 3. **Nothing in it panics.** Lints refuse an index that may not be there, a sum that may overflow, a number that may be cut, and every `unwrap`, `expect`, and `panic!`. An exception is an `expect` on one item with its reason. There are these: the tables of the checksums, which the compiler works out while it builds, and one conversion from a float in the writer. The code that reads a stream has none. *Why:* a panic would end the app in the middle of a set. *Checked by:* clippy, `the_crate_denies_what_could_panic`, and the changed streams of `mutations.rs`.
-4. **Clean room.** The sources are RFCs and papers, named in the crate's README. Test files are made from our own sound. claxon reads what we write, in tests only, and its source is never read.
-5. **One block at a time.** The reader gives a block and waits. *Why:* the caller can stop between blocks, so the crate needs no callback and no thread.
+4. **Clean room.** The sources are RFCs, published standards, and papers, named in the crate's README. Test files are made from our own sound. claxon reads what we write, in tests only, and its source is never read.
+5. **One block at a time.** A reader gives a block and waits. *Why:* the caller can stop between blocks, so the crate needs no callback and no thread.
 
 ## FLAC: what the reader takes
 
@@ -39,6 +39,8 @@ A number in round brackets with no other name, such as (9.2.7), is a section of 
 | Sizes of frames in bytes | Passed over. *Why:* they help a player that seeks, and nothing here depends on them. | 8.2 | `metadata_is_passed` |
 
 **The start alone.** `Header::read` reads the first 42 bytes and nothing after them, so a caller can look at a file without reading it. `Header` is what the stream claims. *Checked by:* `the_header_alone`.
+
+**What bytes can hold.** `most_frames` gives the most frames that a stream of so many bytes can hold, so a caller can refuse a claim before it takes memory. The smallest frame of the most samples, 65,535 (9.1.6), has 12 bytes. Its header has 8 (9.1): 2 with the sync code, 2 of codes, 1 of the coded number, 2 of the block size, and 1 of checksum. Its subframe has 8 bits of header (9.2.1) and one sample of at least 4 bits (9.2.3), filled to 2 bytes. Its checksum has 2 (9.3). *Checked by:* `the_smallest_frame_sets_the_bound`.
 
 **The whole standard, by other hands.** The three examples of Appendix D are read to their last sample (`rfc_examples.rs`), and so are twelve files that the `flac` tool wrote (`foreign.rs`).
 
@@ -91,7 +93,7 @@ Each row is one `Fault`. `every_rule_refuses` takes streams for each row that br
 
 **Stricter than the standard.** `Channels` and `ManyMetadata` are limits of our own. `NotAudio` refuses a rate of 0, which the standard allows for what is not audio (8.2). `FormatChanged` refuses a change that a decoder may choose to follow (9). `Signature` and `Sync` refuse an ID3 tag in front and bytes at the end, which some programs pass over. `UnevenBlocks` refuses blocks of different sizes that are not marked as such. Programs before July 2007 could write them, and the mark was added because a frame number then has two meanings (Appendix B.1). `CommentLength` refuses the whole file, its audio too, when only the comments are damaged. *Why:* a length there that is wrong means that the file is damaged or made to do harm, and then nothing in it is taken.
 
-**A limit is not damage.** A caller can tell them apart: `Fault::section` gives "ours" for `Channels` and `ManyMetadata`. So the app can say "more than two channels" and not "damaged".
+**A limit is not damage.** A caller can tell them apart: `Fault::is_own_limit` is true for `Channels` and `ManyMetadata`. *Checked by:* `own_limits_are_told_apart`. So the app can say "more than two channels" and not "damaged".
 
 The standard lets a decoder stop at data that is not valid (5), and at a frame that differs from streaminfo (9). This one always stops. *Why:* a file that breaks a rule is damaged or made to do harm, and half of a sound is worse than a clear message.
 
@@ -119,8 +121,33 @@ The standard lets a decoder stop at data that is not valid (5), and at a frame t
 8. **At least 100 times real time** for ten seconds of 24-bit stereo at 48 kHz, in both directions, on the reference machine. *Checked by hand:* `cargo bench -p loom-codecs`.
 9. **The vendor text is `LoomDSP`, with no comments,** and streaminfo states the sizes of the smallest and the largest frame. *Checked by:* `the_stream_describes_itself`.
 
+## WAV
+
+`wav::Reader` reads WAV, as Microsoft and IBM ("Multimedia Programming Interface and Data Specifications 1.0", 1991) and Microsoft's documents on `WAVEFORMATEX` and `WAVEFORMATEXTENSIBLE` state it. There is no WAV writer. The tests are in `wav/reader/tests.rs`.
+
+1. **What it takes:** 1 or 2 channels, at any sample rate but 0, as whole numbers of 8, 16, 24, or 32 bits or as floats of 32 bits, with the short or the extensible header. *Checked by:* `every_kind_is_read`, `the_extensible_header_is_read`.
+2. **Whole numbers come as `i32`,** in the range of the file's bits, and floats as `f32`, as they stand. A float may be no number, infinite, or far too large. Making it safe is the caller's work, and so is scaling.
+3. **Every length is checked against the file before it is used.** So a file that was cut, and the length `0xFFFFFFFF` that a recorder writes before it knows, are errors and not guesses. *Checked by:* `a_cut_file_is_truncated`, `other_chunks_are_passed_over`.
+4. **One block of at most 4,096 frames at a time, in at most 100 KB,** whatever the file claims. *Checked by:* `reading_needs_little_memory`.
+5. **No bytes cause a panic.** *Checked by:* `strange_bytes_are_safe`, on 10,000 changed files.
+6. **After an error nothing more is read,** and a source that says "interrupted" 100 times in a row ends. *Checked by:* `the_source_may_fail`.
+
+What it refuses. `every_rule_refuses` has a file for each row. More than two channels, and none, is an error of its own, which says how many there are.
+
+| Fault | What is refused |
+|---|---|
+| `Signature` | Anything that does not start with `RIFF`, a length, and `WAVE` |
+| `NoFormat` | Audio before the chunk that describes it, and a file with neither |
+| `FormatSize` | A description that is shorter than its fields |
+| `Format` | Any other kind of audio: compressed, floats of 64 bits, or 20 bits |
+| `FrameSize` | A size of a frame that is not that of its samples |
+| `SampleRate` | A sample rate of 0 |
+| `ManyChunks` | More than 1,024 chunks |
+| `NoAudio` | Audio with no whole frame |
+
 ## Out of scope
 
 - More than two channels, FLAC in Ogg or MP4, seeking, and pictures.
+- Writing WAV.
 - Scaling to floats, resampling, and limits on what a patch may hold. They belong to the caller.
 - Writing comments. Not built yet.
