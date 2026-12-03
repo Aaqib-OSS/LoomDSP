@@ -98,6 +98,8 @@ mod runtime_fields;
 mod scene;
 mod screenshot;
 mod script_vars;
+#[cfg(test)]
+mod select_list_tests;
 mod services;
 mod session;
 mod settings;
@@ -110,6 +112,7 @@ mod stream;
 mod style;
 mod subscriptions;
 mod surface;
+mod switch;
 mod tabs;
 mod targets;
 #[cfg(any(test, feature = "test-ui"))]
@@ -1961,6 +1964,7 @@ impl App {
         // where the tree says the canvas's focus is (`a11y.rs`).
         self.a11y.canvas = crate::canvas::live_view(cx);
         self.a11y.typed = crate::canvas::live_typed(self, cx);
+        self.a11y.list = crate::canvas::live_list(self, cx).map(|list| list.control);
         // What reads the runtime's layout (where a part is for `locate`, the
         // nodes for the tree) waits for the draw that lays out a view a
         // live value just rebuilt, so it never reads a layout half made.
@@ -2957,7 +2961,7 @@ Drag tiles to move them. Shift-click or drag a box to select several. Cmd/Ctrl+A
 Delete or Backspace removes the selection.\n\
 Drag a knob up or down; Shift for fine steps; double-click resets it.\n\
 Tab and Shift-Tab select modules in reading order. Enter focuses the selected module's first control.\n\
-With a control focused, Tab moves between controls and arrow keys change values. Enter or a digit starts typing a value on a knob, fader, or number. Space or Enter acts on a toggle, radio, or button.\n\
+With a control focused, Tab moves between controls and arrow keys change values. Enter or a digit starts typing a value on a knob, fader, or number. Space or Enter opens a list, and acts on a toggle, radio, or button.\n\
 Escape clears control focus, then the selection. With a module selected and no control focused, arrow keys move it.\n\
 Right-drag or two-finger scroll to pan. Wheel or Cmd/Ctrl-scroll to zoom.\n\
 F1, or Cmd/Ctrl+/, opens help for the selected module, or this page.\n\

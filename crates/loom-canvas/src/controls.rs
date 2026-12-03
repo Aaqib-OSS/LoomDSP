@@ -1362,7 +1362,7 @@ pub(crate) fn meter_colour(level: f32, style: &Style) -> Color {
 /// The keyboard focus ring of a control, and its corner radius: around the
 /// control itself, never its caption, so a value shown there stays clear
 /// (panels.md, Interaction).
-pub(crate) fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f32) {
+pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f32) {
     let controls = &style.canvas.controls;
     let (round, boxed, plain) = (&controls.focus_round, &controls.focus_box, &controls.focus_plain);
     match kind {
@@ -1396,7 +1396,10 @@ pub(crate) fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (R
         WidgetViewKind::Segmented { options, .. } => {
             let first = segment_rect(rect, 0, options.len(), style);
             let last = segment_rect(rect, options.len().saturating_sub(1), options.len(), style);
-            (first.union(last).expand(boxed.gap), boxed.radius)
+            (
+                first.union(last).expand(controls.focus_segments.gap),
+                controls.focus_segments.radius,
+            )
         }
         WidgetViewKind::Button => (button_body(rect, style).expand(round.gap), round.radius),
         // The options, below the caption row.
@@ -1959,8 +1962,11 @@ pub(crate) fn number_box(rect: Rect, style: &Style) -> Rect {
 pub(crate) fn select_box(rect: Rect, style: &Style) -> Rect {
     let [side, top] = style.canvas.controls.box_inset;
     Rect::new(
-        Point::new(rect.x + side, rect.y + GRID + top),
-        Size::new(rect.width - 2.0 * side, GRID - top - side),
+        Point::new(rect.x + side, rect.y + top),
+        Size::new(
+            rect.width - 2.0 * side,
+            rect.height - top - style.canvas.controls.box_below,
+        ),
     )
 }
 
@@ -2177,7 +2183,8 @@ pub fn arrow_share(kind: &WidgetViewKind) -> Option<f32> {
 /// Where one arrow key press moves a control: the new positions of its
 /// first and second value, from the ones it has now. `part` is the value
 /// the key moves: `Main` or `Second` for one value of an XY pad or one
-/// handle of a range, `Both` for a range's band. `up` is Up or Right.
+/// handle of a range, `Both` for a range's band. `up` is Up or Right, or Down
+/// or Right on a select, whose next choice is the one below.
 /// `fine` is Shift, 10 times finer on a continuous value. A control with
 /// one value gets `second` back as it was.
 ///
