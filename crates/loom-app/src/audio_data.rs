@@ -11,7 +11,7 @@
 use crate::{App, undo};
 use loom_core::{AudioFile, Buffer, BufferSpec, LoomError, ModuleDescriptor, ModuleId, Samples, SlotData};
 use loom_host_desktop::audio_file::{
-    self, Amounts, Count, Limit, Limits, Load, LoadError, Loaded, Place, Seen, Sound, rate_text,
+    self, Amounts, Count, Limit, Limits, Load, LoadError, Loaded, Place, Seen, Sound, amount_text, rate_text, size_text,
 };
 use loom_host_desktop::audio_folder::{AudioStore, audio_limits};
 use loom_patch::data::name;
@@ -210,6 +210,9 @@ pub(crate) struct Audio {
     silent: HashSet<(ModuleId, usize)>,
     /// What was counted last.
     counted: Option<Counted>,
+    /// What the amount line was counted for, and the bytes of the patch's audio
+    /// files then (module-data.md, Limits).
+    amount: Option<(AmountKey, u64)>,
     /// How often the audio was counted, for tests.
     #[cfg(test)]
     counts: usize,
@@ -227,6 +230,12 @@ struct Audible {
     /// The slots that have it, stack copies too.
     slots: Vec<(ModuleId, usize)>,
 }
+
+/// What the amount line depends on, each read without a walk of the patch: the
+/// engine's generation, the graph's revision and data revision, what the store
+/// learned of files, and the limits. A held part, a fade, or a library item changes
+/// the graph too when it changes the patch's audio.
+type AmountKey = (u64, u64, u64, u64, Limits);
 
 /// Audio that was counted.
 #[derive(Debug)]
@@ -538,6 +547,7 @@ impl App {
             return;
         }
         self.next_audio();
+        self.keep_audio_amount();
         self.session.audio.store.encoded().tidy();
         self.limit_undo_audio(self.session.audio.undo_limit);
     }
@@ -570,6 +580,57 @@ impl App {
         let rate = controller.config().sample_rate;
         let store = &self.session.audio.store;
         store.count(self.current_patch(), controller.registry(), rate)
+    }
+
+    /// The patch's audio files against their limit, as `3 MB of 10 MB`: in steps
+    /// of 0.1 MB, rounded up, and the limit in whole MB. With the bytes of the files.
+    /// As of the last message, or counted now before the first.
+    pub(crate) fn audio_amount(&self) -> (u64, String) {
+        let files = match &self.session.audio.amount {
+            Some((_, files)) => *files,
+            None => self.audio_files(&self.audible()),
+        };
+        let limit = self.session.audio.store.limits.files;
+        (files, format!("{} of {}", amount_text(files), size_text(limit)))
+    }
+
+    /// Counts the bytes of the patch's audio files for the amount line, when what
+    /// they depend on changed: the patch, or what the store learned of a file's size,
+    /// as a save or an encoding learns it with no edit. Most messages change neither,
+    /// and cost a comparison. It uses the last count when that is of the same audio,
+    /// and counts with nothing else, so a job that runs leaves it current.
+    fn keep_audio_amount(&mut self) {
+        let key = self.amount_key();
+        if self.session.audio.amount.as_ref().is_some_and(|(seen, _)| *seen == key) {
+            return;
+        }
+        let files = self.audio_files(&self.audible());
+        self.session.audio.amount = Some((key, files));
+    }
+
+    /// What the amount line depends on now.
+    fn amount_key(&self) -> AmountKey {
+        let controller = &self.session.controller;
+        let store = &self.session.audio.store;
+        (
+            self.generation,
+            controller.revision(),
+            controller.data_revision(),
+            store.learned(),
+            store.limits,
+        )
+    }
+
+    /// The bytes of the files of `audible`: from the last count when that is of the
+    /// same audio, and counted otherwise.
+    fn audio_files(&self, audible: &Audible) -> u64 {
+        let limits = self.session.audio.store.limits;
+        let known = self.session.audio.counted.as_ref();
+        match known.filter(|known| known.audible == *audible && known.limits == limits) {
+            Some(known) => known.count.amounts.files,
+            None if audible.places.is_empty() => 0,
+            None => Count::of(audible.places.clone(), &limits).amounts.files,
+        }
     }
 
     /// The audio that this build plays, with its places as [`AudioStore::places`] has
