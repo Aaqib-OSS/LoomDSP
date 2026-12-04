@@ -73,7 +73,11 @@ fn converting_keeps_the_original() {
     assert_eq!(back.channel(0), original.channel(0));
     assert_eq!(back.bytes(), 4_800 * 4);
     assert!(back.same_source(&lower));
-    assert_ne!(back, lower, "one is played at another rate");
+    assert_eq!(back, lower, "another rate is no other sound");
+    assert!(lower.is_converted() && !back.is_converted());
+    let bare = lower.unconverted();
+    assert_eq!((bare.bytes(), bare.sample_rate()), (4_800 * 4, 48_000.0));
+    assert!(!bare.is_converted() && bare.same_source(&lower));
 }
 
 /// A slot with a frame length takes the samples as they are.
@@ -89,6 +93,28 @@ fn frames_are_never_resampled() {
 fn a_converted_buffer_fits_the_slot() {
     let buffer = Buffer::convert(source(vec![0.5; 48_000]), &limits(1, None), 22_050.5, &|| false).unwrap();
     assert_eq!(buffer.misfit(&limits(1, None)), None);
+}
+
+/// The length of what is made is known before it is made, and so is what a slot keeps.
+#[test]
+fn the_length_is_known_before() {
+    for frames in [1, 255, 256, 4_801, 48_000, 48_001] {
+        let long = source(vec![0.5; frames]);
+        for limits in [limits(1, None), limits(1, Some(256))] {
+            let kept = limits.kept_frames(frames, 48_000.0);
+            for rate in [8_000.0, 22_050.5, 44_100.0, 48_000.0, 96_000.0] {
+                let made = Buffer::converted_frames(kept, 48_000.0, &limits, rate);
+                if kept == 0 {
+                    continue;
+                }
+                let buffer = Buffer::convert(Arc::clone(&long), &limits, rate, &|| false).unwrap();
+                assert_eq!(buffer.source().frames(), kept, "{frames} at {rate}");
+                assert_eq!(buffer.frames(), made.unwrap_or(kept), "{frames} at {rate}");
+                let extra = made.map_or(0, |made| made * 4);
+                assert_eq!(buffer.bytes(), kept * 4 + extra, "{frames} at {rate}");
+            }
+        }
+    }
 }
 
 /// Audio longer than its slot is cut at its own rate, so it fits whatever the

@@ -4,6 +4,7 @@
 //! frees its lock.
 
 mod audio;
+mod restoring;
 
 use super::*;
 use crate::recovery::tests::sessions;
@@ -25,6 +26,14 @@ impl Answer {
             asked: Vec::new(),
         }
     }
+}
+
+/// The deadline of what waits for a look or a check, with the app's clock at it, so
+/// that it is due.
+fn at_the_deadline(app: &mut App) -> crate::Message {
+    let deadline = app.check_deadline().expect("the 30 seconds");
+    app.clock = crate::clock::Clock::stepped(deadline.at);
+    deadline.message
 }
 
 /// The error a failed restore shows in the window, which it also keeps in
@@ -446,7 +455,7 @@ fn restore_replaces_the_command_line_patch() {
     let app = setup.boot(Some(setup.file()), &mut Answer::new(Choice::Restore));
     assert_eq!(app.current_patch(), edited);
     assert!(
-        app.alerts.status().ends_with("drone.ron was not opened."),
+        app.alerts.status().ends_with("\"drone.ron\" was not opened."),
         "{}",
         app.alerts.status()
     );

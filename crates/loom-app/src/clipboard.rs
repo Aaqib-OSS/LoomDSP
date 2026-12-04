@@ -15,10 +15,10 @@
 //! definition's and a module's are its descriptor's.
 
 use loom_canvas::GRID;
-use loom_core::{
-    AssignmentId, Buffer, Controller, Graph, ModuleId, ModuleNames, Polarity, Registry, RoleDescriptor, SlotData,
-};
-use loom_host_desktop::audio_folder::EncodedAudio;
+use loom_core::{AssignmentId, Controller, Graph, ModuleId, ModuleNames, Polarity, Registry, RoleDescriptor};
+use loom_host_desktop::audio_file::Place;
+use loom_host_desktop::audio_folder::{AudioStore, EncodedAudio};
+use loom_patch::data::PatchData;
 use loom_patch::{
     End, Hierarchy, INPUT_KIND, Layout, LoadWarning, ModulePath, OUTPUT_KIND, Patch, PatchCable, PatchError,
     PatchModulation, PatchModule, PatchPolarity, ResolveError, ResolveOptions, ResolvedModule, SUBPATCH_KIND, SubPatch,
@@ -26,7 +26,6 @@ use loom_patch::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 mod audio;
 pub use audio::{Copied, CopiedAudio};
@@ -428,16 +427,22 @@ impl Group {
         None
     }
 
-    /// The audio that the group adds to a patch, with an entry for each place.
-    pub fn audio(&self) -> Vec<Arc<Buffer>> {
-        let mut audio = Vec::new();
+    /// What the group adds to the audio of a patch, for an engine at `rate`.
+    /// `store` knows how large the files are.
+    pub fn audio(&self, registry: &Registry, store: &AudioStore, rate: f32) -> Vec<Place> {
+        let mut added = Vec::new();
+        let mut patch = Patch::new("");
         for member in &self.members {
             if let Member::Module(module) = member {
-                audio.extend(module.data.iter().filter_map(SlotData::buffer).cloned());
+                for (spec, value) in module.descriptor.data.iter().zip(&module.data) {
+                    let entry = PatchData::from_slot(value, spec);
+                    added.extend(entry.and_then(|entry| store.place_added(&entry, spec.buffer(), rate)));
+                }
             }
         }
-        self.each_list(&mut |modules| audio.extend(loom_patch::audio_of(modules).cloned()));
-        audio
+        self.each_list(&mut |modules| patch.modules.extend_from_slice(modules));
+        added.extend(store.places_added(patch, registry, rate));
+        added
     }
 
     /// Calls `visit` with each list of modules that the group adds to a patch,
@@ -863,7 +868,8 @@ impl Group {
             (true, _) => format!("{done} {what} without their audio"),
         };
         if let Some(most) = self.past {
-            text.push_str(&format!(": it is more than {} MB", most >> 20));
+            let most = most as u64 / loom_host_desktop::audio_file::MB;
+            text.push_str(&format!(": it is more than {most} MB"));
         }
         Done {
             text,

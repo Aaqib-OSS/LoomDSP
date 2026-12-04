@@ -8,12 +8,15 @@
 //! that fails at any point leaves the earlier patch with its audio. See
 //! `docs/learn/audio-in-patches.md`.
 
-use crate::audio_file::{Digest, LoadError, Stamp, check_folder, open_named};
+use crate::audio_file::{
+    self, Count, Digest, FILES, Limits, LoadError, Looks, Place, PlaceAudio, Sound, Stamp, check_folder, most_encoded,
+    open_named,
+};
 use crate::durable;
 use crate::patch_file::PatchFileError;
-use loom_core::{Buffer, Samples};
+use loom_core::{Buffer, BufferSpec, Controller, Registry, Samples};
 use loom_patch::data::{DataPlace, PatchData, name};
-use loom_patch::{Patch, PatchModule};
+use loom_patch::{Hierarchy, Layout, Patch, PatchModule};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -22,16 +25,21 @@ use std::sync::{Arc, Weak};
 
 mod encoded;
 use encoded::Holder;
+#[cfg(test)]
 pub(crate) use encoded::encode;
+pub(crate) use encoded::encode_at_most;
 pub use encoded::{Encoded, EncodedAudio};
 mod work;
 use work::{Copied, Cut, Folder, Made, Planned, Task, Temp, Unread};
 pub use work::{Ready, Work, WorkError};
 
+// The app cannot reach these two limits today: a file that cannot be read as audio
+// counts its whole size against the limit of files, so a patch within its limits
+// never copies more. They stay as a safety net.
 /// Largest file copied as it is, because it could not be read as audio.
-const MAX_COPY: u64 = 512 << 20;
+const MAX_COPY: u64 = FILES;
 /// Most bytes copied as they are in one save.
-const MAX_COPIES: u64 = 1 << 30;
+const MAX_COPIES: u64 = FILES;
 /// Highest number a file is given. A higher one in a name is not counted from,
 /// so no file a stranger put in the folder can end the numbering.
 const MAX_NUMBER: u32 = 1_000_000;
@@ -78,6 +86,14 @@ pub struct AudioStore {
     kept: BTreeSet<PathBuf>,
     /// Where audio is in its encoded form, for the whole app.
     encoded: EncodedAudio,
+    /// The file that a place of the patch names, by the place. A place whose audio
+    /// was changed since has another sound, and none of its files is this one.
+    named: HashMap<DataPlace, PathBuf>,
+    /// What was seen of the audio files that the patch names, and of those that the
+    /// app has written.
+    pub looks: Looks,
+    /// How much audio the patch may hold.
+    pub limits: Limits,
     /// Makes every new file fail.
     #[cfg(test)]
     fault: Option<AudioProblem>,
@@ -113,8 +129,12 @@ impl std::fmt::Display for LeftReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable(error) => error.fmt(f),
-            Self::TooLarge => f.write_str("it is larger than 512 MB"),
-            Self::TooMuch => f.write_str("this save would copy more than 1 GB"),
+            Self::TooLarge => write!(f, "it is larger than {}", audio_file::size_text(MAX_COPY)),
+            Self::TooMuch => write!(
+                f,
+                "this save would copy more than {}",
+                audio_file::size_text(MAX_COPIES)
+            ),
             Self::Unnamed => f.write_str("this version cannot rename it"),
             Self::Unwritten(problem) => problem.fmt(f),
         }
@@ -179,6 +199,10 @@ struct Saving<'a> {
     /// Files this save wrote.
     wrote: Vec<PathBuf>,
     copied_bytes: u64,
+    /// The files in the folder that hold the audio of places, for a save.
+    placed: Vec<(DataPlace, PathBuf)>,
+    /// Bytes of the files with audio that a recovery copy has so far.
+    files: u64,
     /// Files that were made for this save before.
     ready: Ready,
     /// Set to find out what there is to make, and to write nothing: the files
@@ -272,32 +296,50 @@ impl AudioStore {
         });
     }
 
-    /// Notes the files `patch` uses, as it was opened from `path`: a later save
-    /// may delete them when the patch no longer does.
+    /// Notes the files `patch` uses, as it was opened from `path`, as they are now:
+    /// a later save may delete them when the patch no longer does.
     pub fn opened(&mut self, patch: &Patch, path: &Path) {
+        self.own_files(patch, path, |_, _, path| Stamp::at(path));
+    }
+
+    /// Notes the files `patch` uses, as it was opened from `path`, as the store's
+    /// look found them. A file that is not as the look found it now is left out: it
+    /// was replaced after the look, as while a question was open, so it is not this
+    /// app's to delete.
+    pub fn opened_as_looked(&mut self, patch: &Patch, path: &Path) {
+        let looks = std::mem::take(&mut self.looks);
+        self.own_files(patch, path, |base, file, path| {
+            let then = looks.stamp(base?, file)?;
+            (Stamp::at(path) == Some(then)).then_some(then)
+        });
+        self.looks = looks;
+    }
+
+    /// Notes the files in the patch's own folder that `patch` uses, as it was opened
+    /// from `path`, each with the stamp `stamp` gives it from the folder its patch
+    /// names it in, its name there, and its path. One with no stamp is not noted.
+    fn own_files(&mut self, patch: &Patch, path: &Path, stamp: impl Fn(Option<&Path>, &str, &Path) -> Option<Stamp>) {
         let parent = folder_of(path);
         let own = as_spelled(&parent.join(folder_name(path)));
         patch.clone().each_data(|_, _, entry| {
-            let Some((file, _)) = entry.file() else { return };
+            let Some((file, base)) = entry.file() else { return };
             let Ok((folder, name)) = name::split(&file) else { return };
             let folder = as_spelled(&parent.join(folder));
             let path = folder.join(name);
             if folder == own
-                && let Some(stamp) = Stamp::at(&path)
+                && let Some(stamp) = stamp(base.as_deref(), &file, &path)
             {
                 self.owned.insert(path, stamp);
             }
         });
     }
 
-    /// As [`AudioStore::opened`], for a patch that a recovery copy of its own was
-    /// restored in place of. A later save cleans up nothing until
-    /// [`AudioStore::checked`] says what a check of that copy found. The files
-    /// count as they are now, so one that changes meanwhile is never deleted.
-    pub fn opened_unchecked(&mut self, patch: &Patch, path: &Path) {
-        let mut found = Self::default();
-        found.opened(patch, path);
-        self.unchecked = Some(found.owned);
+    /// The patch that `before` [opened](AudioStore::opened) is the one that a recovery
+    /// copy was restored in place of. A later save cleans up nothing until
+    /// [`AudioStore::checked`] says what a check of that copy found. The files count as
+    /// they were then, so one that changes meanwhile is never deleted.
+    pub fn opened_unchecked(&mut self, before: Self) {
+        self.unchecked = Some(before.owned);
     }
 
     /// Ends the wait of [`AudioStore::opened_unchecked`]. Only when `whole` may
@@ -316,13 +358,137 @@ impl AudioStore {
     /// Notes the file `buffer` was loaded from, when a patch names that file. A
     /// file that holds exactly that audio has a digest.
     pub fn loaded(&mut self, buffer: &Buffer, path: &Path, stamp: Option<Stamp>, digest: Option<Digest>) {
+        let as_named = path;
         let path = file_as_spelled(path);
         if let Some(digest) = digest {
             self.encoded.is_in(buffer.source(), &path, digest);
+            if let Some(facts) = digest.facts() {
+                self.looks.note(path.clone(), facts);
+            }
         }
+        // Undo names the file as the disk spells it.
+        self.looks.alias(as_named, &path);
         if let Some(stamp) = stamp {
             self.remember(buffer.source(), path, stamp);
         }
+    }
+
+    /// Notes that the patch names the file at `path` at `place`, when that file is
+    /// known for `buffer`.
+    pub fn at_place(&mut self, place: DataPlace, buffer: &Buffer, path: &Path) {
+        let path = file_as_spelled(path);
+        if self.named.get(&place) != Some(&path) && self.on_disk(buffer, &path).is_some() {
+            self.named.insert(place, path);
+        }
+    }
+
+    /// The file at `path`, when it is known for `buffer`.
+    fn on_disk(&self, buffer: &Buffer, path: &Path) -> Option<&OnDisk> {
+        let (_, files) = self.files.get(&buffer.source_id())?;
+        files.iter().find(|file| file.path == path)
+    }
+
+    /// How many bytes the file of `buffer` at `place` has, or will have when the
+    /// patch is saved (module-data.md, One count). Reads nothing.
+    pub fn size_at(&self, place: &DataPlace, buffer: &Buffer) -> u64 {
+        let named = self.named.get(place);
+        let named = named.and_then(|path| self.on_disk(buffer, path));
+        named.map_or_else(|| self.size_of(buffer), |file| file.stamp.size())
+    }
+
+    /// [`AudioStore::size_at`], at a place that names no file with the audio.
+    pub fn size_of(&self, buffer: &Buffer) -> u64 {
+        match self.encoded.size_of(buffer) {
+            0 => {
+                let same = self.encoded.files(buffer.source());
+                same.first()
+                    .map_or_else(|| most_encoded(buffer), |file| file.digest.size())
+            }
+            bytes => bytes as u64,
+        }
+    }
+
+    /// The audio at `place` of a patch, for an engine at `rate`. `limits` are those
+    /// of the slot, when this build knows it. `None` when it has no audio.
+    pub fn place(&self, place: &DataPlace, entry: &PatchData, limits: Option<&BufferSpec>, rate: f32) -> Option<Place> {
+        if let PatchData::Buffer(buffer) = entry
+            && let Some(audio) = &buffer.audio
+            && let Some(limits) = limits
+        {
+            return Some(self.place_of(place, audio, limits, buffer.saved, rate));
+        }
+        let (file, base) = entry.file()?;
+        // One that this build does not play keeps its size.
+        let base = base.unwrap_or_else(|| Path::new("").into());
+        Some(self.place_of_file(place, &base, &file, limits, rate))
+    }
+
+    /// The audio `buffer` in memory at `place`.
+    pub fn place_of(&self, place: &DataPlace, buffer: &Buffer, limits: &BufferSpec, saved: bool, rate: f32) -> Place {
+        let file = if saved { self.size_at(place, buffer) } else { 0 };
+        Place {
+            place: place.clone(),
+            sound: Sound::Memory(buffer.source_id()),
+            audio: PlaceAudio::of_buffer(buffer, file, limits, rate),
+            plays: buffer.plays_at(limits, rate),
+        }
+    }
+
+    /// The audio at `place` that is in the file `reference` names in `base`.
+    pub fn place_of_file(
+        &self,
+        place: &DataPlace,
+        base: &Path,
+        reference: &str,
+        limits: Option<&BufferSpec>,
+        rate: f32,
+    ) -> Place {
+        Place {
+            place: place.clone(),
+            sound: Sound::File(base.join(reference)),
+            audio: PlaceAudio::of_file(&self.looks.get(base, reference), limits, rate),
+            plays: false,
+        }
+    }
+
+    /// All the places of `patch` with audio.
+    pub fn places(&self, mut patch: Patch, registry: &Registry, rate: f32) -> Vec<Place> {
+        let mut places = Vec::new();
+        if patch.has_data() {
+            patch.each_data(|place, module, entry| {
+                let kind = place.held.as_deref().unwrap_or(&module.kind);
+                places.extend(self.place(place, entry, audio_limits(registry, kind, &place.slot), rate));
+            });
+        }
+        places
+    }
+
+    /// The audio that the modules and the definitions of `patch` add to a patch. They
+    /// have no place in it yet, and so no files of their own there.
+    pub fn places_added(&self, mut patch: Patch, registry: &Registry, rate: f32) -> Vec<Place> {
+        let mut places = Vec::new();
+        patch.each_data(|place, module, entry| {
+            let kind = place.held.as_deref().unwrap_or(&module.kind);
+            let limits = audio_limits(registry, kind, &place.slot);
+            places.extend(self.place_added(entry, limits, rate));
+        });
+        places
+    }
+
+    /// The audio of one entry that is added to a patch, as [`Self::places_added`] has it.
+    pub fn place_added(&self, entry: &PatchData, limits: Option<&BufferSpec>, rate: f32) -> Option<Place> {
+        let nowhere = DataPlace {
+            definition: Some(String::new()),
+            module: 0,
+            held: None,
+            slot: String::new(),
+        };
+        self.place(&nowhere, entry, limits, rate)
+    }
+
+    /// The audio of `patch`, counted for an engine at `rate`.
+    pub fn count(&self, patch: Patch, registry: &Registry, rate: f32) -> Count {
+        Count::of(self.places(patch, registry, rate), &self.limits)
     }
 
     /// The files that are known for `buffer`, also those that are gone or changed
@@ -333,6 +499,25 @@ impl AudioStore {
         let files = known.map(|(_, files)| files.as_slice()).unwrap_or_default();
         let holders = self.encoded.files(buffer.source()).into_iter().map(|file| file.path);
         files.iter().map(|file| file.path.clone()).chain(holders)
+    }
+
+    /// Loads all the audio that the patch in `controller` names, and waits for it: for
+    /// a tool with no window. What has no room at the engine's rate stays silent.
+    /// Returns what to tell the user.
+    pub fn load_all(&self, controller: &mut Controller, hierarchy: &Hierarchy) -> Vec<String> {
+        let graph = controller.graph();
+        let patch = hierarchy.unflatten(graph, |_| Layout::default());
+        let count = self.count(patch, controller.registry(), controller.config().sample_rate);
+        let mut silent = HashSet::new();
+        for (id, node) in graph.nodes() {
+            for (index, spec) in node.descriptor.data.iter().enumerate() {
+                let place = hierarchy.data_place(id, spec.name);
+                if place.is_some_and(|place| count.silent.contains(&place)) {
+                    silent.insert((id, index));
+                }
+            }
+        }
+        audio_file::load_all(controller, &self.looks, &|id, index| silent.contains(&(id, index)))
     }
 
     /// The file that holds `buffer`: the folder of the patch it belongs to, and
@@ -476,6 +661,8 @@ impl AudioStore {
             there: None,
             wrote: Vec::new(),
             copied_bytes: 0,
+            placed: Vec::new(),
+            files: 0,
             ready,
             plan: None,
             report: Saved::default(),
@@ -492,7 +679,9 @@ impl AudioStore {
         write: impl FnOnce(&Patch) -> Result<(), PatchFileError>,
     ) -> Result<Saved, PatchFileError> {
         let mut saving = self.saving(target, purpose, ready);
-        let placed = saving.place_all(&mut patch);
+        let placed = saving
+            .place_all(&mut patch)
+            .and_then(|()| saving.check_size(&mut patch));
         if purpose == Purpose::Save && !saving.wrote.is_empty() {
             durable::sync_folder(saving.folder.path());
         }
@@ -506,6 +695,9 @@ impl AudioStore {
                     saving.clean_up(&folder_of(target), &mut patch);
                 }
                 saving.folder.settle(&mut saving.ready);
+                for (place, path) in std::mem::take(&mut saving.placed) {
+                    saving.store.named.insert(place, path);
+                }
                 Ok(saving.report)
             }
             Err(error) => {
@@ -550,6 +742,15 @@ impl Saving<'_> {
     fn place_all(&mut self, patch: &mut Patch) -> Result<(), PatchFileError> {
         let mut result = Ok(());
         let mut placed = Vec::new();
+        if self.purpose == Purpose::Recovery {
+            // Files that are not in memory go along in any case. The audio in memory
+            // has the room that they leave.
+            patch.each_data(|_, _, entry| {
+                if !matches!(entry, PatchData::Buffer(buffer) if buffer.audio.is_some()) {
+                    self.files = self.files.saturating_add(self.named_size(entry));
+                }
+            });
+        }
         patch.each_data(|place, _: &PatchModule, entry| {
             if result.is_ok() {
                 result = self.place(place, entry).map(|here| placed.push(here));
@@ -609,10 +810,25 @@ impl Saving<'_> {
                     let known = known.map(|(_, files)| files.as_slice()).unwrap_or_default();
                     file = self.anywhere(known).or_else(|| self.anywhere(self.copies_of(entry)));
                 }
+                file = file.filter(|file| match name::split(file) {
+                    Ok((_, name)) => {
+                        let path = self.folder.path().join(name);
+                        // A copy made before for a recovery copy is known as a copy only.
+                        let copy = || self.copies_of(entry).iter().find(|copy| copy.path == path);
+                        let size = self.store.on_disk(&audio, &path).or_else(copy);
+                        let has_room = self.take_room(size.map_or(0, |file| file.stamp.size()));
+                        if has_room && self.purpose == Purpose::Save {
+                            self.placed.push((place.clone(), path));
+                        }
+                        has_room
+                    }
+                    Err(_) => true,
+                });
                 let here = file.is_some();
                 let file = file.unwrap_or_else(|| {
                     // A name without a folder of its own is the song's.
                     let named = entry.file().filter(|(_, base)| base.is_none());
+                    let named = named.filter(|(file, _)| self.take_room(self.song_size(&audio, file)));
                     let no_file = || format!("{}/{}", self.own, name::file_of(place, 0));
                     named.map_or_else(no_file, |(file, _)| file)
                 });
@@ -624,6 +840,38 @@ impl Saving<'_> {
             }
             _ => self.place_unread(place, entry),
         }
+    }
+
+    /// Counts a file of `size` bytes. False when a recovery copy has no room for it:
+    /// the copy does without what a patch cannot have.
+    fn take_room(&mut self, size: u64) -> bool {
+        let files = self.files.saturating_add(size);
+        let has_room = self.purpose == Purpose::Save || files <= self.store.limits.files;
+        if has_room {
+            self.files = files;
+        }
+        has_room
+    }
+
+    /// How many bytes the file has that `entry` names, when it is there.
+    fn named_size(&self, entry: &PatchData) -> u64 {
+        let size = || {
+            let (file, base) = entry.file()?;
+            let path = match base {
+                Some(base) => base.join(file),
+                None => self.folder.path().parent()?.join(file),
+            };
+            Some(Stamp::at(&path)?.size())
+        };
+        size().unwrap_or_default()
+    }
+
+    /// How many bytes the file `file` of the song has, which a recovery copy names for
+    /// `audio`.
+    fn song_size(&self, audio: &Buffer, file: &str) -> u64 {
+        let holders = self.store.encoded.files(audio.source());
+        let known = holders.iter().find(|holder| holder.path.ends_with(file));
+        known.map_or_else(|| self.store.size_of(audio), |holder| holder.digest.size())
     }
 
     /// The file among `known` that is at this place already.
@@ -747,6 +995,9 @@ impl Saving<'_> {
                 // A recovery copy can go at any time.
                 if self.purpose == Purpose::Save {
                     self.store.encoded.is_in(source, &written.path, digest);
+                    if let Some(facts) = digest.facts() {
+                        self.store.looks.note(written.path.clone(), facts);
+                    }
                     if let Some(lost) = lost {
                         self.note_lost(&lost, &written.path);
                     }
@@ -787,8 +1038,54 @@ impl Saving<'_> {
                 Cut::Stopped => io::ErrorKind::Interrupted.into(),
             })?,
         };
+        // As `take_room`, which counts it once it is written.
+        let files = self.files.saturating_add(digest.size());
+        if self.purpose == Purpose::Recovery && files > self.store.limits.files {
+            return Err(AudioProblem::TooMuch);
+        }
         let (reference, written) = self.name_file(place, temp)?;
         Ok((reference, written, digest))
+    }
+
+    /// Checks that the files of `patch`, as it will be written, are not more than a
+    /// patch has: audio that had to be encoded again can take more than it did
+    /// before. What is saved must open again.
+    fn check_size(&mut self, patch: &mut Patch) -> Result<(), PatchFileError> {
+        let most = self.store.limits.files;
+        if self.purpose == Purpose::Recovery || self.plan.is_some() || self.wrote.is_empty() {
+            return Ok(());
+        }
+        let mut files = 0_u64;
+        patch.each_data(|_, _, entry| {
+            let Some((file, base)) = entry.file() else { return };
+            let Ok((folder, name)) = name::split(&file) else { return };
+            let path = self.folder.path().join(name);
+            let known = match entry {
+                PatchData::Buffer(buffer) => buffer.audio.as_ref(),
+                _ => None,
+            };
+            let own = self.store.owned.get(&path).filter(|_| folder == self.own);
+            let size = match (own, base) {
+                (Some(stamp), _) => stamp.size(),
+                // A store that never looked at it, as a save to the library, measures it.
+                (None, Some(base)) => match self.store.looks.get(&base, &file) {
+                    audio_file::Seen::Not { size: 0, .. } => open_named(&base, &file)
+                        .and_then(|(_, opened)| Ok(opened.metadata()?.len()))
+                        .unwrap_or(0),
+                    seen => seen.size(),
+                },
+                // After a restore, not all of its files are owned.
+                (None, None) => known.and_then(|audio| self.store.on_disk(audio, &path)).map_or_else(
+                    || Stamp::at(&path).map_or(0, |stamp| stamp.size()),
+                    |file| file.stamp.size(),
+                ),
+            };
+            files = files.saturating_add(size);
+        });
+        if files > most {
+            return Err(PatchFileError::AudioTooLarge);
+        }
+        Ok(())
     }
 
     /// An entry with no audio in memory: [`Saving::copy_unread`], and when that
@@ -970,6 +1267,13 @@ impl Saving<'_> {
     }
 }
 
+/// The limits of the data slot `slot` of a module of this `kind`, when it is one for
+/// audio that this build knows.
+pub fn audio_limits(registry: &Registry, kind: &str, slot: &str) -> Option<&'static BufferSpec> {
+    let known = registry.resolve(kind).ok()?;
+    known.data.get(known.data_index(slot)?)?.buffer()
+}
+
 /// Deletes the files in `folder` that are in `owned`, have a name this app
 /// makes, are as they were, and that `unused` picks. Only regular files,
 /// directly in a folder that is no link. The folder goes when it is empty.
@@ -1059,6 +1363,8 @@ pub enum AudioProblem {
     Memory,
     /// The file could not be made: FLAC cannot hold the audio, or a bug.
     Failed,
+    /// A patch cannot have that many bytes of audio files.
+    TooMuch,
     /// The system's reason.
     System(io::ErrorKind),
 }
@@ -1077,6 +1383,7 @@ impl std::fmt::Display for AudioProblem {
             Self::Name => "its name is not allowed",
             Self::Memory => "there is not enough memory",
             Self::Failed => "LoomDSP could not make the file",
+            Self::TooMuch => "the patch has too much audio",
             Self::System(io::ErrorKind::StorageFull) => "the disk is full",
             Self::System(io::ErrorKind::PermissionDenied) => "you do not have permission to write there",
             Self::System(_) => "the system could not write there",

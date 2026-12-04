@@ -46,7 +46,29 @@ pub(super) fn remove_socket(path: &std::path::Path) {
 }
 
 /// How long a listener waits for the app to answer one command.
-pub(super) const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Waits {
+    /// For a command that opens a patch: a look and a check can take 30 s each.
+    pub(super) open: Duration,
+    /// For every other command.
+    pub(super) other: Duration,
+}
+
+impl Waits {
+    /// Those of a listener.
+    pub(super) const REAL: Self = Self {
+        open: Duration::from_secs(90),
+        other: Duration::from_secs(60),
+    };
+
+    /// That for `command`.
+    pub(super) fn of(&self, command: &Command) -> Duration {
+        match command {
+            Command::Open { .. } => self.open,
+            _ => self.other,
+        }
+    }
+}
 
 /// Where a listener hands each call: the outlet of the control channel's
 /// watcher, which wakes the loop through the runtime's waker (the event
@@ -57,17 +79,21 @@ pub(super) type Outlet = crate::watcher::Outlet<Call>;
 #[cfg(unix)]
 pub(super) fn listen(path: &std::path::Path, outlet: &Outlet) {
     use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixListener;
-    // A socket left by an earlier run is replaced; any other file is not.
+    // A socket left by an earlier run is replaced; one that answers, and any other
+    // file, are not.
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_socket() {
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                eprintln!("loom-app: control: Another app is listening at {}.", path.display());
+                return;
+            }
             remove_socket(path);
         } else {
             eprintln!("loom-app: control: {} exists and is not a socket", path.display());
             return;
         }
     }
-    let listener = match UnixListener::bind(path) {
+    let listener = match bind_private(path) {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!("loom-app: control socket {}: {e}", path.display());
@@ -93,6 +119,61 @@ pub(super) fn listen(path: &std::path::Path, outlet: &Outlet) {
         }
     }
     remove_socket(path);
+}
+
+/// Binds a socket at `path` that only this user can connect to (rule 15). It is bound
+/// in a new folder that only this user can open, given mode 0600 there, and then linked
+/// to `path` in one step. So it has mode 0600 from the moment another user could reach
+/// it, whatever the umask, and the process's umask, which every thread shares, is not
+/// changed. A file at `path` is never replaced: the link fails instead (rule 13).
+#[cfg(unix)]
+pub(super) fn bind_private(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    SocketAddr::from_pathname(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    // A new folder: one that is there already is never used, as another user may have
+    // made it. The name is short, as a socket's path has a limit, and the path inside
+    // it is checked against that limit before the folder is made.
+    let mut made = None;
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let folder = parent.join(format!(".l{}-{n}", std::process::id()));
+        SocketAddr::from_pathname(folder.join("s"))?;
+        match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => {
+                made = Some(folder);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let folder = made.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
+    let inside = folder.join("s");
+    let bound = (|| {
+        // The umask can only take bits away from 0700, and this sets it exactly.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+        let listener = UnixListener::bind(&inside)?;
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600))?;
+        // A link, not a rename: a rename would replace a file put at `path` since
+        // `listen` looked there.
+        std::fs::hard_link(&inside, path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                std::io::Error::new(std::io::ErrorKind::AddrInUse, "a file was put at that path meanwhile")
+            }
+            _ => e,
+        })?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&inside);
+    let _ = std::fs::remove_dir(&folder);
+    bound
 }
 
 #[cfg(not(unix))]
@@ -149,7 +230,7 @@ pub(super) fn serve(input: impl BufRead, mut output: impl Write, outlet: &Outlet
         // its reply could not be written (stdout closed).
         if stop {
             EXIT_STATUS.store(COULD_NOT_RUN, std::sync::atomic::Ordering::Relaxed);
-            let _ = send(Command::Quit, outlet);
+            let _ = send(Command::Quit, outlet, Waits::REAL);
             return;
         }
         if write_failed {
@@ -178,7 +259,7 @@ pub(super) fn run_line(line: &str, outlet: &Outlet, env: Env) -> (Option<Value>,
         Ok(command) => command,
         Err(e) => return (id, Err(e.to_string()), vars, false),
     };
-    (id, send(command, outlet), vars, false)
+    (id, send(command, outlet, Waits::REAL), vars, false)
 }
 
 /// The control channel's watcher: runs the listener on the watcher's own
@@ -200,12 +281,13 @@ pub fn watch(listener: &Listener, outlet: Outlet) {
     }
 }
 
-/// Has the app run one command and waits for its answer.
-pub(super) fn send(command: Command, outlet: &Outlet) -> Answer {
+/// Has the app run one command and waits for its answer, as long as `waits` says.
+pub(super) fn send(command: Command, outlet: &Outlet, waits: Waits) -> Answer {
     if let Command::Wait { ms } = command {
         std::thread::sleep(Duration::from_millis(ms));
         return Ok(Map::new());
     }
+    let wait = waits.of(&command);
     let (sender, receiver) = std::sync::mpsc::channel();
     let call = Call {
         command,
@@ -215,6 +297,6 @@ pub(super) fn send(command: Command, outlet: &Outlet) -> Answer {
         return Err("the app closed".to_string());
     }
     receiver
-        .recv_timeout(ANSWER_TIMEOUT)
+        .recv_timeout(wait)
         .unwrap_or_else(|_| Err("the app did not answer".to_string()))
 }

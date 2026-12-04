@@ -85,13 +85,19 @@ fn each_way_of_dropping_the_patch_asks() {
     assert!(!ui.app().unsaved());
     assert_eq!(ui.app().alerts.status(), "new patch");
 
-    // Open: the dialog comes after the answer, never before it.
+    // Open: the dialog comes first, and then the question, which names both patches.
     let mut ui = changed();
     fake::answer_open(Some(other.clone()));
     ui.send(AppMessage::File(FileAction::Open));
-    assert_eq!(fake::asked(), Vec::new(), "no picker before the answer");
-    answer(&mut ui, Answer::DontSave);
     assert!(matches!(fake::asked().as_slice(), [Asked::Open(_)]));
+    let asked = ui.app().overlays.question.as_ref().unwrap().model();
+    assert_eq!(
+        asked.title,
+        "Save changes to \"Untitled\" before opening \"other.ron\"?"
+    );
+    assert_eq!(asked.text, "Your changes will be lost if you do not save them.");
+    assert!(ui.app().session.document.file().is_none(), "it waits for the answer");
+    answer(&mut ui, Answer::DontSave);
     assert_eq!(ui.app().session.document.file(), Some(other.as_path()));
     fake::answer_open(None);
 
@@ -498,7 +504,7 @@ fn rows_still_reach_a_browser_under_the_question() {
 /// on overwriting a file.
 #[test]
 fn the_primary_style_is_on_the_safe_answer() {
-    let path = PathBuf::from("foo.ron");
+    let path = std::path::PathBuf::from("foo.ron");
     assert_eq!(Question::discard("a".into(), AfterDiscard::New).model().primary, "save");
     let replace = Question::replace(crate::saving::Target::known(path), None).model();
     assert_eq!(replace.primary, "cancel");
@@ -691,4 +697,16 @@ fn a_question_holds_presses_on_the_toolbar_and_the_canvas() {
     ui.press();
     ui.release();
     assert_eq!(ui.app().ui_snapshot().selection, vec![module], "the tile selects now");
+}
+
+/// A name with a quote in it cannot read as a sentence of the title.
+#[test]
+fn names_in_the_title_stand_in_quotes() {
+    let next = AfterDiscard::Open {
+        id: 1,
+        name: "b\" before opening \"c".to_string(),
+        what: Opened::Patch,
+    };
+    let title = Question::discard("a\"".to_string(), next).model().title;
+    assert_eq!(title, "Save changes to \"a'\" before opening \"b' before opening 'c\"?");
 }

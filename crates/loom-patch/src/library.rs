@@ -48,11 +48,18 @@ pub enum LibraryError {
     Missing,
     /// The file is there but is not a patch this build loads.
     Unreadable(String),
+    /// It was not read: a patch links too many items, or they are too large.
+    NotRead,
 }
 
 /// Tells whether the audio file that a patch in a folder names is there and
 /// whole.
 pub type IsWholeAudio = dyn FnMut(&Path, &str) -> bool;
+
+/// Tells whether a patch has room for the audio of a library item, the second, in
+/// place of the first: its stored copy, without the nested definitions that others
+/// use too.
+pub type HasRoom = dyn FnMut(&mut Patch, &mut Patch) -> bool;
 
 /// Where linked library items are read from (flattening rule 7). A path is
 /// relative to the library folder, with `/` between its parts, as the
@@ -61,10 +68,23 @@ pub trait Library {
     /// The patch file at `path`.
     fn read(&self, path: &str) -> Result<Patch, LibraryError>;
 
+    /// [`Library::read`], when the file has at most `most` bytes of text, and else
+    /// [`LibraryError::NotRead`]. Also how many bytes were read, when that is known.
+    fn read_within(&self, path: &str, _most: u64) -> (Result<Patch, LibraryError>, u64) {
+        (self.read(path), 0)
+    }
+
     /// Tells whether an audio file, named by a patch in a folder, is there and
     /// whole. One check serves all of one refresh, so it can limit what it reads.
     /// Only what the library read is asked about.
     fn audio_check(&self) -> Box<IsWholeAudio> {
+        Box::new(|_, _| true)
+    }
+
+    /// Tells whether the patch has room for an item in place of its stored copy. Asked
+    /// in the order in which the patch lists the items, of those that the patch links
+    /// itself and that have data.
+    fn room(&self) -> Box<HasRoom> {
         Box::new(|_, _| true)
     }
 }
@@ -434,16 +454,16 @@ impl Patch {
     pub fn refresh_linked(&mut self, library: &dyn Library, registry: &Registry) -> Vec<LoadWarning> {
         let mut notes = Vec::new();
         let mut refreshed = Vec::new();
-        let mut check = library.audio_check();
-        refresh_table(
-            self,
+        let mut ask = Ask {
             library,
             registry,
-            &mut check,
-            &mut Vec::new(),
-            &mut notes,
-            &mut refreshed,
-        );
+            is_whole: library.audio_check(),
+            has_room: library.room(),
+            users: Users::of(self),
+            not_read: Vec::new(),
+        };
+        refresh_table(self, &mut ask, &mut Vec::new(), &mut notes, &mut refreshed);
+        notes.extend(LoadWarning::not_read(ask.not_read));
         if !refreshed.is_empty() {
             notes.push(LoadWarning::LibraryRefreshed { names: refreshed });
         }
@@ -456,39 +476,45 @@ impl Patch {
     }
 }
 
+/// What one refresh asks.
+struct Ask<'a> {
+    library: &'a dyn Library,
+    registry: &'a Registry,
+    is_whole: Box<IsWholeAudio>,
+    has_room: Box<HasRoom>,
+    /// Who used what before the refresh.
+    users: Users,
+    /// The items that were not read, by their paths, with the name of each, in the order
+    /// in which they were asked for.
+    not_read: Vec<(String, String)>,
+}
+
 /// Refreshes the linked definitions of `patch`'s table. `stack` holds the
 /// library paths being read, outermost first, with the name each is known
 /// by, for the loop check. `refreshed` collects the names of the
 /// definitions whose copy was replaced.
 fn refresh_table(
     patch: &mut Patch,
-    library: &dyn Library,
-    registry: &Registry,
-    check: &mut IsWholeAudio,
+    ask: &mut Ask<'_>,
     stack: &mut Vec<(String, String)>,
     notes: &mut Vec<LoadWarning>,
     refreshed: &mut Vec<String>,
 ) {
+    let Ask { library, registry, .. } = *ask;
+    // Both are kept as the table changes. A patch can link an item very often, so no
+    // step may look at all of it again.
+    let mut users = Users::of(patch);
+    let mut names = FreeNames::default();
+    // What came in with an item was refreshed with it.
     let mut done: BTreeSet<String> = BTreeSet::new();
-    loop {
-        // The next linked definition not yet handled, in key order. The
-        // table changes under a replacement, so it is looked up each time.
-        let next = patch
-            .subpatches
-            .iter()
-            .filter(|(key, definition)| !done.contains(*key) && definition.library.is_some())
-            .map(|(key, definition)| {
-                (
-                    key.clone(),
-                    definition.library.clone().unwrap_or_default(),
-                    definition.metadata.name.clone(),
-                )
-            })
-            .next();
-        let Some((key, path, name)) = next else {
-            return;
+    let linked = patch.subpatches.iter().filter(|(_, d)| d.library.is_some());
+    let linked: Vec<String> = linked.map(|(key, _)| key.clone()).collect();
+    for key in linked {
+        // The table changes under a replacement.
+        let definition = patch.subpatches.get(&key).filter(|_| !done.contains(&key));
+        let Some((path, name)) = definition.and_then(|d| Some((d.library.clone()?, d.metadata.name.clone()))) else {
+            continue;
         };
-        done.insert(key.clone());
         if let Some(start) = stack.iter().position(|(p, _)| *p == path) {
             let mut loop_path: Vec<String> = stack[start..].iter().map(|(_, n)| n.clone()).collect();
             loop_path.push(name.clone());
@@ -507,25 +533,47 @@ fn refresh_table(
                 notes.push(LoadWarning::LibraryUnreadable { name, path, reason });
                 continue;
             }
+            Err(LibraryError::NotRead) => {
+                ask.not_read.push((path, name));
+                continue;
+            }
         };
         // The file's own links first, so what comes in is current, and a
         // link back to a file on the way in is a loop.
         stack.push((path.clone(), name.clone()));
-        refresh_table(&mut file, library, registry, check, stack, notes, &mut Vec::new());
+        refresh_table(&mut file, ask, stack, notes, &mut Vec::new());
         stack.pop();
         // The stored copy has its audio; an item without its own would
         // lose it at the next save (module-data.md, Library items).
-        if let Some(missing) = missing_audio(&mut file, check) {
+        if let Some(missing) = missing_audio(&mut file, &mut ask.is_whole) {
             let reason = format!("its audio {missing} is missing or damaged, or there is too much audio to check");
             notes.push(LoadWarning::LibraryUnreadable { name, path, reason });
             continue;
+        }
+        // An item that grew must not keep the patch from opening.
+        let old = &patch.subpatches[&key];
+        if stack.is_empty() && file.has_data() {
+            // A definition that others used at the start is no part of a copy: any of
+            // them may need it.
+            let mut copy = Patch::from_definition(old, &BTreeMap::new());
+            for nested in own_keys(old, &patch.subpatches, &ask.users) {
+                copy.subpatches.extend(
+                    patch
+                        .subpatches
+                        .get_key_value(&nested)
+                        .map(|(k, d)| (k.clone(), d.clone())),
+                );
+            }
+            if !(ask.has_room)(&mut copy, &mut file) {
+                notes.push(LoadWarning::LibraryTooMuchAudio { name });
+                continue;
+            }
         }
         let cuts = cuts_of(&mut file, registry);
         let (mut fresh, left_out) = SubPatch::from_patch(&file, registry, Some(&path));
         // The stored copy was settled when the patch loaded, so the file's is
         // too before the two are compared.
         let repaired = fresh.settle_panel(&mut file.subpatches, registry);
-        let old = &patch.subpatches[&key];
         // Both as they play, or a file with more than its slots hold would be new
         // at every open.
         let new = fingerprint(&fresh, &file.subpatches);
@@ -540,24 +588,30 @@ fn refresh_table(
         if same && !file.has_data() {
             continue;
         }
-        // The old copy's nested definitions go with it; the fresh ones
-        // come in under keys the table does not use.
-        for nested in reachable_keys(old, &patch.subpatches) {
-            patch.subpatches.remove(&nested);
+        // The nested definitions that only the old copy uses go with it; the
+        // fresh ones come in under keys the table does not use.
+        let own = own_keys(old, &patch.subpatches, &users);
+        users.remove(&key, old);
+        for nested in own {
+            if let Some(definition) = patch.subpatches.remove(&nested) {
+                users.remove(&nested, &definition);
+                names.freed(&nested);
+            }
         }
         let mut nested = file.subpatches;
-        rekey(&mut fresh, &mut nested, |candidate| {
+        rekey(&mut fresh, &mut nested, &mut names, |candidate| {
             candidate == key || patch.subpatches.contains_key(candidate)
         });
         for (nested_key, definition) in nested {
-            // Refreshed with the file above: not to be read again.
             done.insert(nested_key.clone());
+            users.add(&nested_key, &definition);
             patch.subpatches.insert(nested_key, definition);
         }
         let fresh_name = fresh.metadata.name.clone();
         let surface = Surface::of(&fresh);
+        users.add(&key, &fresh);
         patch.subpatches.insert(key.clone(), fresh);
-        drop_stale_references(patch, &key, &surface, &fresh_name, notes);
+        drop_stale_references(patch, &users, &key, &surface, &fresh_name, notes);
         if same {
             continue;
         }
@@ -578,19 +632,24 @@ fn cuts_of(file: &mut Patch, registry: &Registry) -> Vec<DataIssue> {
 
 /// [`fingerprint`] of the definition `key`, with its data cut to its slots.
 fn fitted_fingerprint(patch: &Patch, key: &str, registry: &Registry) -> String {
-    let mut fitted = patch.clone();
+    let mut fitted = Patch::new("");
+    let nested = reachable_keys(&patch.subpatches[key], &patch.subpatches);
+    for key in nested.iter().map(String::as_str).chain([key]) {
+        let definition = patch.subpatches[key].clone();
+        fitted.subpatches.insert(key.to_string(), definition);
+    }
     fitted.fit_data(registry);
     fingerprint(&fitted.subpatches[key], &fitted.subpatches)
 }
 
 /// The first audio file `file` names that the library has not, or not whole.
-fn missing_audio(file: &mut Patch, check: &mut IsWholeAudio) -> Option<String> {
+fn missing_audio(file: &mut Patch, is_whole: &mut IsWholeAudio) -> Option<String> {
     let mut missing = None;
     if file.has_data() {
         file.each_data(|_, _, entry| {
             if let Some((name, Some(base))) = entry.file()
                 && missing.is_none()
-                && !check(&base, &name)
+                && !is_whole(&base, &name)
             {
                 missing = Some(name);
             }
@@ -649,6 +708,21 @@ struct LevelMut<'a> {
 }
 
 impl LevelMut<'_> {
+    /// Forgets the values and ranges of exposed names that are `gone` from the modules at
+    /// `places`. Their numbers.
+    fn drop_values(&mut self, places: &[usize], gone: &dyn Fn(&str) -> bool) -> BTreeSet<u32> {
+        let mut numbers = BTreeSet::new();
+        for &place in places {
+            let Some(module) = self.modules.get_mut(place) else {
+                continue;
+            };
+            module.params.retain(|name, _| !gone(name));
+            module.ranges.retain(|name, _| !gone(name));
+            numbers.insert(module.id);
+        }
+        numbers
+    }
+
     /// Forgets the spreads of exposed names that went: a definition that
     /// spreads a name it does not expose does not load.
     fn drop_spreads(&mut self, gone: &BTreeSet<String>) {
@@ -658,29 +732,29 @@ impl LevelMut<'_> {
     }
 }
 
-/// Every level of `patch`, the top first.
-fn levels_mut(patch: &mut Patch) -> Vec<LevelMut<'_>> {
-    let mut levels = vec![LevelMut {
-        key: None,
-        modules: &mut patch.modules,
-        cables: &mut patch.cables,
-        modulation: &mut patch.modulation,
-        midi: &mut patch.midi,
-        exposed: &mut patch.exposed,
-        spread: None,
-    }];
-    for (key, definition) in &mut patch.subpatches {
-        levels.push(LevelMut {
-            key: Some(key.clone()),
-            modules: &mut definition.modules,
-            cables: &mut definition.cables,
-            modulation: &mut definition.modulation,
-            midi: &mut definition.midi,
-            exposed: &mut definition.exposed,
-            spread: Some(&mut definition.spread),
+/// The level `key` of `patch`.
+fn level_mut<'a>(patch: &'a mut Patch, key: &Level) -> Option<LevelMut<'a>> {
+    let Some(name) = key else {
+        return Some(LevelMut {
+            key: None,
+            modules: &mut patch.modules,
+            cables: &mut patch.cables,
+            modulation: &mut patch.modulation,
+            midi: &mut patch.midi,
+            exposed: &mut patch.exposed,
+            spread: None,
         });
-    }
-    levels
+    };
+    let definition = patch.subpatches.get_mut(name)?;
+    Some(LevelMut {
+        key: key.clone(),
+        modules: &mut definition.modules,
+        cables: &mut definition.cables,
+        modulation: &mut definition.modulation,
+        midi: &mut definition.midi,
+        exposed: &mut definition.exposed,
+        spread: Some(&mut definition.spread),
+    })
 }
 
 /// What a note calls an exposed entry that went.
@@ -697,8 +771,15 @@ fn exposed_word(entry: &Exposed) -> &'static str {
 /// mapping, an instance's value or range, an enclosing definition's
 /// exposed entry, and the entries above that re-exposed it), with a note
 /// for each. *Why:* the file says what the surface is now, and a patch
-/// must still open (rule 5).
-fn drop_stale_references(patch: &mut Patch, key: &str, surface: &Surface, name: &str, notes: &mut Vec<LoadWarning>) {
+/// must still open (rule 5). `users` is of the patch as it is.
+fn drop_stale_references(
+    patch: &mut Patch,
+    users: &Users,
+    key: &str,
+    surface: &Surface,
+    name: &str,
+    notes: &mut Vec<LoadWarning>,
+) {
     let note = |item: &str, what: &'static str| LoadWarning::LinkDropped {
         name: name.to_string(),
         item: item.to_string(),
@@ -707,20 +788,12 @@ fn drop_stale_references(patch: &mut Patch, key: &str, surface: &Surface, name: 
     // Exposed names gone from an enclosing definition, by its key (or the
     // top), still to follow up the levels.
     let mut pending: Vec<(Option<String>, BTreeSet<String>)> = Vec::new();
-    for mut level in levels_mut(patch) {
-        let instances: BTreeSet<u32> = level
-            .modules
-            .iter()
-            .filter(|m| m.subpatch.as_deref() == Some(key))
-            .map(|m| m.id)
-            .collect();
-        if instances.is_empty() {
+    for (level, places) in users.levels(key) {
+        step();
+        let Some(mut level) = level_mut(patch, level).filter(|_| !places.is_empty()) else {
             continue;
-        }
-        for module in level.modules.iter_mut().filter(|m| instances.contains(&m.id)) {
-            module.params.retain(|n, _| surface.has_param(n));
-            module.ranges.retain(|n, _| surface.has_param(n));
-        }
+        };
+        let instances = level.drop_values(places, &|name| !surface.has_param(name));
         let stale_input = |end: &(u32, String)| instances.contains(&end.0) && !surface.inputs.contains(&end.1);
         let stale_output = |end: &(u32, String)| instances.contains(&end.0) && !surface.outputs.contains(&end.1);
         let stale_exposed = |end: &(u32, String)| instances.contains(&end.0) && !surface.has_param(&end.1);
@@ -774,21 +847,13 @@ fn drop_stale_references(patch: &mut Patch, key: &str, surface: &Surface, name: 
     // instance of that definition, the value, the assignments and
     // mappings onto it, and the enclosing entries that re-exposed it.
     while let Some((Some(outer_key), names)) = pending.pop() {
-        for mut level in levels_mut(patch) {
-            let instances: BTreeSet<u32> = level
-                .modules
-                .iter()
-                .filter(|m| m.subpatch.as_deref() == Some(outer_key.as_str()))
-                .map(|m| m.id)
-                .collect();
-            if instances.is_empty() {
+        for (level, places) in users.levels(&outer_key) {
+            step();
+            let Some(mut level) = level_mut(patch, level).filter(|_| !places.is_empty()) else {
                 continue;
-            }
+            };
+            let instances = level.drop_values(places, &|name| names.contains(name));
             let stale = |end: &(u32, String)| instances.contains(&end.0) && names.contains(&end.1);
-            for module in level.modules.iter_mut().filter(|m| instances.contains(&m.id)) {
-                module.params.retain(|n, _| !names.contains(n));
-                module.ranges.retain(|n, _| !names.contains(n));
-            }
             level.modulation.retain(|a| {
                 let goes = stale(&a.target);
                 if goes {
@@ -830,27 +895,156 @@ pub fn live_definition_keys(root: &SubPatch, table: &BTreeMap<String, SubPatch>)
     definition_keys(root, table, false)
 }
 
+/// The definitions that a module names itself, with those of its held parts or without.
+fn used_by(module: &PatchModule, include_held: bool) -> impl Iterator<Item = &String> {
+    let slot = module.slot.iter().filter(move |_| include_held);
+    let held = slot.flat_map(|slot| slot.held.keys()).filter_map(|key| match key {
+        crate::PartKey::SubPatch(key) => Some(key),
+        crate::PartKey::Module(_) => None,
+    });
+    module.subpatch.iter().chain(held)
+}
+
+/// The definitions that `modules` name themselves.
+fn used_in(modules: &[PatchModule]) -> BTreeSet<&String> {
+    modules.iter().flat_map(|module| used_by(module, true)).collect()
+}
+
+/// A level of a patch: a definition by its key, or the top.
+type Level = Option<String>;
+
+/// The levels of a patch that use each definition, with where its instances are among
+/// the modules there. A held part is no instance.
+#[derive(Debug, Default)]
+struct Users(BTreeMap<String, BTreeMap<Level, Vec<usize>>>);
+
+impl Users {
+    /// Of `patch`.
+    fn of(patch: &Patch) -> Self {
+        let mut users = Self::default();
+        users.note(None, &patch.modules);
+        for (key, definition) in &patch.subpatches {
+            users.add(key, definition);
+        }
+        users
+    }
+
+    /// Notes what `modules` use, at `level`.
+    fn note(&mut self, level: Level, modules: &[PatchModule]) {
+        step();
+        for (index, module) in modules.iter().enumerate() {
+            for key in used_by(module, true) {
+                let levels = self.0.entry(key.clone()).or_default();
+                let instances = levels.entry(level.clone()).or_default();
+                if module.subpatch.as_ref() == Some(key) && instances.last() != Some(&index) {
+                    instances.push(index);
+                }
+            }
+        }
+    }
+
+    /// Notes what `definition` uses, which has `key`.
+    fn add(&mut self, key: &str, definition: &SubPatch) {
+        self.note(Some(key.to_string()), &definition.modules);
+    }
+
+    /// Forgets what `definition` used, which had `key`.
+    fn remove(&mut self, key: &str, definition: &SubPatch) {
+        step();
+        let level = Some(key.to_string());
+        for used in used_in(&definition.modules) {
+            if let Some(levels) = self.0.get_mut(used) {
+                levels.remove(&level);
+            }
+        }
+    }
+
+    /// The levels that use the definition `key`, the top first.
+    fn levels(&self, key: &str) -> impl Iterator<Item = (&Level, &Vec<usize>)> {
+        self.0.get(key).into_iter().flatten()
+    }
+}
+
+/// Counts a level that a refresh looks at, for tests.
+fn step() {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many levels a refresh looked at.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Finds free names in a table, without trying again those that are taken.
+#[derive(Debug, Default)]
+pub(crate) struct FreeNames(BTreeMap<String, usize>);
+
+impl FreeNames {
+    /// [`unique_name`].
+    fn unique(&mut self, base: &str, taken: impl Fn(&str) -> bool) -> String {
+        if !taken(base) {
+            return base.to_string();
+        }
+        let next = self.0.entry(base.to_string()).or_insert(2);
+        loop {
+            step();
+            let name = format!("{base} {next}");
+            if !taken(&name) {
+                return name;
+            }
+            *next += 1;
+        }
+    }
+
+    /// The name `key` is free again.
+    fn freed(&mut self, key: &str) {
+        if let Some((base, number)) = key.rsplit_once(' ')
+            && let Ok(number) = number.parse::<usize>()
+            && let Some(next) = self.0.get_mut(base)
+            && number >= 2
+        {
+            *next = number.min(*next);
+        }
+    }
+}
+
+/// The nested definitions that only `root` uses, at any depth, and that so go with
+/// it. `users` is of the patch they are in.
+fn own_keys(root: &SubPatch, table: &BTreeMap<String, SubPatch>, users: &Users) -> Vec<String> {
+    let mut found: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut own = Vec::new();
+    let mut pending = vec![root];
+    while let Some(definition) = pending.pop() {
+        step();
+        for key in used_in(&definition.modules) {
+            let found = found.entry(key).or_default();
+            *found += 1;
+            if users.0.get(key).map(BTreeMap::len) == Some(*found)
+                && let Some(nested) = table.get(key)
+            {
+                own.push(key.clone());
+                pending.push(nested);
+            }
+        }
+    }
+    own
+}
+
 /// Walks the definition table, visiting a key at most once.
 fn definition_keys(root: &SubPatch, table: &BTreeMap<String, SubPatch>, include_held: bool) -> Vec<String> {
     let mut found = Vec::new();
+    let mut known = BTreeSet::new();
     let mut pending: Vec<&SubPatch> = vec![root];
     while let Some(definition) = pending.pop() {
         let mut instances: Vec<&PatchModule> = definition.modules.iter().collect();
         instances.sort_by_key(|m| m.id);
         // Depth first: the last pushed is visited next.
         for module in instances.iter().rev() {
-            let held = module
-                .slot
-                .iter()
-                .filter(|_| include_held)
-                .flat_map(|slot| slot.held.keys())
-                .filter_map(|key| match key {
-                    crate::PartKey::SubPatch(key) => Some(key),
-                    crate::PartKey::Module(_) => None,
-                });
-            for key in module.subpatch.iter().chain(held) {
-                if !found.contains(key)
-                    && let Some(nested) = table.get(key)
+            for key in used_by(module, include_held) {
+                if let Some(nested) = table.get(key)
+                    && known.insert(key)
                 {
                     found.push(key.clone());
                     pending.push(nested);
@@ -894,23 +1088,51 @@ pub(crate) fn fingerprint(root: &SubPatch, table: &BTreeMap<String, SubPatch>) -
 /// Gives every definition in `nested` a key that `taken` does not report
 /// and no other entry has, renaming the references in `root` and in the
 /// nested definitions to match.
-pub(crate) fn rekey(root: &mut SubPatch, nested: &mut BTreeMap<String, SubPatch>, taken: impl Fn(&str) -> bool) {
+pub(crate) fn rekey(
+    root: &mut SubPatch,
+    nested: &mut BTreeMap<String, SubPatch>,
+    names: &mut FreeNames,
+    taken: impl Fn(&str) -> bool,
+) {
+    let renamed = new_keys(nested, names, taken);
+    rename_keys(root, nested, &renamed);
+}
+
+/// The new key of each definition in `nested` whose key `taken` reports: one that it
+/// does not report, and that no other entry has.
+pub(crate) fn new_keys(
+    nested: &BTreeMap<String, SubPatch>,
+    names: &mut FreeNames,
+    taken: impl Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
     let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    let mut new: BTreeSet<String> = BTreeSet::new();
     for key in nested.keys() {
         if taken(key) {
-            let new = unique_name(key, |candidate| {
-                taken(candidate) || nested.contains_key(candidate) || renamed.values().any(|v| v == candidate)
+            let name = names.unique(key, |candidate| {
+                taken(candidate) || nested.contains_key(candidate) || new.contains(candidate)
             });
-            renamed.insert(key.clone(), new);
+            new.insert(name.clone());
+            renamed.insert(key.clone(), name);
         }
     }
+    renamed
+}
+
+/// Gives the definitions in `nested` the keys in `renamed`, and the references in
+/// `root` and in the nested definitions too.
+pub(crate) fn rename_keys(
+    root: &mut SubPatch,
+    nested: &mut BTreeMap<String, SubPatch>,
+    renamed: &BTreeMap<String, String>,
+) {
     if renamed.is_empty() {
         return;
     }
-    rename_module_keys(&mut root.modules, &renamed);
+    rename_module_keys(&mut root.modules, renamed);
     let table = std::mem::take(nested);
     for (key, mut definition) in table {
-        rename_module_keys(&mut definition.modules, &renamed);
+        rename_module_keys(&mut definition.modules, renamed);
         nested.insert(renamed.get(&key).cloned().unwrap_or(key), definition);
     }
 }

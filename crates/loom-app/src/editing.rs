@@ -3,6 +3,7 @@
 
 use crate::{App, Message, RightTab, alerts, browser, clipboard, undo};
 use loom_core::{LoomError, ModuleId};
+use loom_host_desktop::audio_file::{Amounts, Place};
 use loom_ui_core::{Point, UiId};
 use std::collections::BTreeSet;
 
@@ -474,6 +475,7 @@ impl App {
                 return;
             }
         };
+        step.keep_held(forward, &self.session.hierarchy);
         let room = match undo::check(&step, forward, &self.session.controller, &self.session.hierarchy) {
             Ok(room) => room,
             Err(why) => {
@@ -506,11 +508,8 @@ impl App {
                     self.session.edits.history.undone();
                 }
                 let done = format!("{verb}: {}", step.name());
-                // Audio that a file holds too: a save may not be able to copy it.
                 let short = left_out.is_some();
-                let left_out = left_out
-                    .and_then(|left_out| left_out.text())
-                    .map(|left_out| format!("{done}, {left_out}"));
+                let left_out = left_out.map(|left_out| format!("{done}, {}", left_out.text()));
                 let lost = match (left_out, step.lost_text(forward)) {
                     (Some(left_out), Some(lost)) => Some(format!("{left_out}. {lost}")),
                     (left_out, lost) => left_out.or(lost),
@@ -1022,10 +1021,14 @@ impl App {
             }
             loom_ui::ClipboardText::Refused => return,
         };
-        let registry = self.session.controller.registry();
-        if let Some(copied) = &mut self.copied.audio {
-            copied.share_with(self.session.controller.graph(), registry);
+        // No patch file is larger, and parsing more would hold up the window.
+        let most = loom_host_desktop::patch_file::MAX_PATCH_BYTES;
+        if text.len() as u64 > most {
+            self.alerts
+                .warn(format!("Cannot paste: the text is larger than {} MB.", most >> 20));
+            return;
         }
+        let registry = self.session.controller.registry();
         match clipboard::Group::from_text(&text, registry, self.copied.audio.as_ref()) {
             Ok(group) => {
                 let at = browser::snap(world);
@@ -1059,6 +1062,15 @@ impl App {
             .then_some("the patch would hold more than 4 MB of data that this version does not know")
     }
 
+    /// Why the patch has no room for `adds` more bytes of module data that this version
+    /// does not know, and for this audio, if it has none.
+    pub(crate) fn added_refusal(&self, adds: usize, audio: &[Place]) -> Option<String> {
+        let amounts = audio.iter().map(|place| place.audio.amounts());
+        let audio = || self.added_audio_past(amounts.fold(Amounts::default(), Amounts::plus));
+        let data = self.data_refusal(adds).map(str::to_string);
+        data.or_else(|| audio().map(|limit| limit.to_string()))
+    }
+
     /// Adds a group as one step and selects it, or changes nothing and says
     /// why. A sub-patch tile in it gets a definition of its own. Patch-wide
     /// modules the text held are left out, and the status bar says so
@@ -1068,11 +1080,10 @@ impl App {
             self.alerts.warn(format!("Cannot {verb}: {why}"));
             return;
         }
-        if let Some(why) = self.data_refusal(group.data_len()) {
-            self.alerts.warn(format!("Cannot {verb}: {why}"));
-            return;
-        }
-        if let Some(why) = self.audio_overfills(&group.audio()) {
+        let controller = &self.session.controller;
+        let rate = controller.config().sample_rate;
+        let audio = group.audio(controller.registry(), &self.session.audio.store, rate);
+        if let Some(why) = self.added_refusal(group.data_len(), &audio) {
             self.alerts.warn(format!("Cannot {verb}: {why}"));
             return;
         }

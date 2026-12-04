@@ -10,25 +10,39 @@
 use crate::files;
 use crate::saving::Target;
 use loom_patch::Patch;
+use loom_patch::data::name::quoted;
 use serde::Serialize;
-use std::path::PathBuf;
 
 /// What to do once unsaved changes are dealt with.
 #[derive(Debug, Clone)]
 pub enum AfterDiscard {
     /// Start an empty patch.
     New,
-    /// Ask for a patch file and open it.
-    OpenDialog,
-    /// Open this patch file.
-    OpenPath(PathBuf),
-    /// Open this patch file, dropped on the window. `several` says other
-    /// files came with it.
-    OpenDropped { path: PathBuf, several: bool },
+    /// Open the patch that waits for the answer, by its number and its name.
+    Open { id: u64, name: String, what: Opened },
     /// Quit.
     Close,
-    /// Open this patch from module help, as an untitled copy.
-    Example(Box<Patch>),
+}
+
+/// What opens, as messages name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// A patch file.
+    Patch,
+    /// An example from module help.
+    Example,
+    /// A recovery copy.
+    Copy,
+}
+
+impl Opened {
+    /// What is said of `name`, when the player does not open it or something stops that.
+    pub(crate) fn not_opened(self, name: &str) -> String {
+        match self {
+            Self::Patch | Self::Example => format!("{} was not opened.", quoted(name)),
+            Self::Copy => "The unsaved changes were not restored yet.".to_string(),
+        }
+    }
 }
 
 /// One button of a question.
@@ -206,6 +220,15 @@ impl Question {
         &self.kind
     }
 
+    /// What goes on after the answer.
+    pub(crate) fn next(&self) -> Option<&AfterDiscard> {
+        match &self.kind {
+            Kind::Discard { next, .. } => Some(next),
+            Kind::Replace { next, .. } => next.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The target of the save that the answer allows.
     pub(crate) fn target_mut(&mut self) -> Option<&mut Target> {
         match &mut self.kind {
@@ -221,6 +244,11 @@ impl Question {
         }
     }
 
+    /// The words on the button `answer`.
+    pub(crate) fn label(&self, answer: Answer) -> &'static str {
+        answer.label()
+    }
+
     /// What is being asked, which is then the caller's to act on.
     pub fn into_kind(self) -> Kind {
         self.kind
@@ -229,8 +257,17 @@ impl Question {
     /// The title and the sentence under it.
     fn words(&self) -> (String, String) {
         match &self.kind {
-            Kind::Discard { name, .. } => (
-                format!("Save changes to \"{name}\"?"),
+            Kind::Discard { name, next } => (
+                match next {
+                    AfterDiscard::Open { name: opens, what, .. } => {
+                        let doing = match what {
+                            Opened::Patch | Opened::Example => "opening",
+                            Opened::Copy => "restoring",
+                        };
+                        format!("Save changes to {} before {doing} {}?", quoted(name), quoted(opens))
+                    }
+                    AfterDiscard::New | AfterDiscard::Close => format!("Save changes to {}?", quoted(name)),
+                },
                 "Your changes will be lost if you do not save them.".to_string(),
             ),
             Kind::Replace { target, .. } | Kind::ReplaceLibrary { target, .. } => {

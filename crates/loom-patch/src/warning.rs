@@ -6,8 +6,9 @@
 
 use crate::DataIssue;
 use crate::PanelRepair;
-use crate::data::name::{shown, visible};
+use crate::data::name::{quoted, shown, visible};
 use loom_core::ParamRange;
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// How serious a [`LoadWarning`] is.
@@ -139,6 +140,20 @@ pub enum LoadWarning {
         /// Why the file does not load.
         reason: String,
     },
+    /// Linked library items that were not read, as the patch links too many, or they
+    /// are too large. Their stored copies are used.
+    LibraryNotRead {
+        /// The name of the first one.
+        name: String,
+        /// How many more there are.
+        more: usize,
+    },
+    /// A linked sub-patch's library file has more audio than the patch has room
+    /// for, so its stored copy is used.
+    LibraryTooMuchAudio {
+        /// The sub-patch's name.
+        name: String,
+    },
     /// A refreshed library file no longer has a port or an exposed
     /// parameter the patch used, so what named it was removed
     /// (sub-patches.md, Linked library items).
@@ -228,6 +243,15 @@ impl LoadWarning {
     /// loses what was cut, because no other file has it.
     pub fn data(issues: Vec<DataIssue>, lost: bool) -> Option<Self> {
         (!issues.is_empty()).then_some(Self::Data { issues, lost })
+    }
+
+    /// The warning about library items that were not read, if there are any: the path of
+    /// each in the library, and its name.
+    pub fn not_read(items: Vec<(String, String)>) -> Option<Self> {
+        let paths: BTreeSet<&String> = items.iter().map(|(path, _)| path).collect();
+        let more = paths.len().checked_sub(1)?;
+        let name = items.into_iter().next()?.1;
+        Some(Self::LibraryNotRead { name, more })
     }
 
     /// How serious it is.
@@ -362,6 +386,20 @@ impl fmt::Display for Text<'_> {
                     "{name}: the library file \"{path}\" does not load ({reason}), so its stored copy is used."
                 )
             }
+            Warning::LibraryNotRead { name, more } => {
+                write!(f, "Not read: {}", quoted(name))?;
+                match more {
+                    0 => {}
+                    1 => f.write_str(" and 1 more library item")?,
+                    more => write!(f, " and {more} more library items")?,
+                }
+                f.write_str(". The patch links too many library items, or they are too large. Their stored copies are used.")
+            }
+            Warning::LibraryTooMuchAudio { name } => write!(
+                f,
+                "{} in the library now has too much audio for this patch, so the patch keeps its own copy.",
+                quoted(name)
+            ),
             Warning::LinkDropped { name, item, what } => {
                 let (name, item) = (shown(name), shown(item));
                 write!(

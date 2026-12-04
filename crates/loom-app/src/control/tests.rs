@@ -109,7 +109,7 @@ fn run(app: &mut App, line: &str) -> Answer {
 }
 
 /// Sends a command, whose answer comes later.
-fn start(app: &mut App, line: &str) -> std::sync::mpsc::Receiver<Answer> {
+pub(crate) fn start(app: &mut App, line: &str) -> std::sync::mpsc::Receiver<Answer> {
     let command: Command = serde_json::from_str(line).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let call = Call {
@@ -1124,6 +1124,7 @@ fn the_open_command_answers_after_the_check() {
     let mut app = empty_app(&dir);
     let path = dir.join("Linked.ron");
     let line = serde_json::json!({ "cmd": "open", "path": path }).to_string();
+    let loud = crate::audio_data::tests::saved_song(&dir, "Loud.ron");
     let held = crate::dialogs::fake::hold_work();
     let first = start(&mut app, &line);
     let second = start(&mut app, &line);
@@ -1132,18 +1133,42 @@ fn the_open_command_answers_after_the_check() {
         Ok(Err("the open was dropped for something newer".to_string())),
         "a newer one"
     );
-    assert!(app.run_held_work(1));
+    assert!(app.run_held_work(0), "the first one's look");
+    assert!(app.run_held_work(0), "the second one's");
+    assert!(app.run_held_work(0), "its check");
     drawn(&mut app, &second).unwrap();
     assert_eq!(app.session.document.file(), Some(&*path));
 
-    // A patch that does not load by then.
+    // One that the player cancels fails.
+    let cancelled = start(&mut app, &line);
+    assert!(cancelled.try_recv().is_err(), "not yet");
+    app.cancel_waiting();
+    assert_eq!(cancelled.try_recv(), Ok(Err("the open was cancelled".to_string())));
+    while app.run_held_work(0) {}
+
+    // It opens as it was read, whatever its file is by then.
     while app.run_held_work(0) {}
     let third = start(&mut app, &line);
     std::fs::write(&path, "Patch(").unwrap();
     assert!(third.try_recv().is_err(), "not yet");
-    assert!(app.run_held_work(0));
-    let why = drawn(&mut app, &third).unwrap_err();
-    assert!(why.starts_with("Could not open the patch"), "{why}");
+    while app.run_held_work(0) {}
+    drawn(&mut app, &third).unwrap();
+
+    // One with too much audio does not open.
+    let open_loud = serde_json::json!({ "cmd": "open", "path": loud }).to_string();
+    app.session.audio.store.limits.originals = 1;
+    let refused = start(&mut app, &open_loud);
+    assert!(refused.try_recv().is_err(), "not yet");
+    while app.run_held_work(0) {}
+    let why = drawn(&mut app, &refused).unwrap_err();
+    let memory = loom_host_desktop::audio_file::Limit::Memory.of_opened();
+    let said = format!("Could not open \"Loud.ron\": {memory}. The current patch is unchanged.");
+    assert_eq!(why, said);
+    app.session.audio.store.limits = Default::default();
+    // The refusal is a question, as no channel is on in this test. An open
+    // is refused while a question is open, so the question is answered first.
+    run(&mut app, r#"{"cmd": "toolbar", "button": "ok"}"#).unwrap();
+    std::fs::write(&path, "Patch(").unwrap();
 
     // An item that waits is not this command's. So one that fails answers at once.
     let item = crate::browser::LibraryItem {
@@ -1155,11 +1180,13 @@ fn the_open_command_answers_after_the_check() {
     let place = loom_canvas::BrowserPlacement::Pointer(loom_ui_core::Point::new(0.0, 0.0));
     app.insert_library_item(&item, false, place);
     let _ = app.send(Message::Tick);
-    assert_eq!(held.len(), 1, "the item's check");
+    assert_eq!(held.len(), 1, "the item's look");
     let failed = start(&mut app, &line);
     let why = drawn(&mut app, &failed).unwrap_err();
     assert!(why.starts_with("Could not open the patch"), "{why}");
     while app.run_held_work(0) {}
+    // The error is a question, as no channel is on in this test.
+    run(&mut app, r#"{"cmd": "toolbar", "button": "ok"}"#).unwrap();
 
     // New takes its place too.
     std::fs::write(&path, crate::audio_data::tests::sampler_host(true, 1)).unwrap();
@@ -1180,7 +1207,7 @@ fn app_with_audio(dir: &TempDir) -> (App, crate::dialogs::fake::HeldWork, String
 }
 
 /// Shows the frames that an answer waits for. Nothing here waits for the engine.
-fn show_frames(app: &mut App) {
+pub(crate) fn show_frames(app: &mut App) {
     for _ in 0..FRAMES_BEFORE_ANSWER {
         let _ = app.send(Message::ControlFrame(Instant::now()));
     }
@@ -1243,6 +1270,107 @@ fn the_save_command_fails_during_a_drag() {
     assert!(app.run_held_work(0));
     show_frames(&mut app);
     assert!(saved.try_recv().unwrap().is_ok());
+}
+
+/// So does `open`, which would wait for the drag.
+#[test]
+fn the_open_command_fails_during_a_drag() {
+    use loom_canvas::CanvasEvent;
+    let dir = TempDir::new("control-open-drag");
+    let path = crate::audio_data::tests::saved_song(&dir, "Song.ron");
+    let line = serde_json::json!({ "cmd": "open", "path": path }).to_string();
+    let mut app = crate::audio_data::tests::app_with_module().0;
+    let _ = app.send(Message::Canvas(CanvasEvent::GestureStart));
+    let refused = start(&mut app, &line);
+    assert_eq!(refused.try_recv(), Ok(Err("cannot open during a drag".to_string())));
+    assert!(!app.checks.open_waits());
+
+    let _ = app.send(Message::Canvas(CanvasEvent::GestureEnd));
+    let opened = start(&mut app, &line);
+    let _ = app.send(Message::Tick);
+    show_frames(&mut app);
+    assert!(opened.try_recv().unwrap().is_ok());
+    assert_eq!(app.session.document.file(), Some(&*path));
+}
+
+/// A question of the player's refuses `open`, as it does other commands: the script must
+/// answer it first.
+#[test]
+fn the_open_command_fails_while_a_question_is_open() {
+    let dir = TempDir::new("control-open-question");
+    let plain = dir.join("Plain.ron");
+    std::fs::write(&plain, "Patch(version: 1)").unwrap();
+    let song = crate::audio_data::tests::saved_song(&dir, "Song.ron");
+    for path in [plain, song] {
+        let mut app = crate::audio_data::tests::app_with_module().0;
+        let question = crate::question::Question::discard("Mine".to_string(), crate::question::AfterDiscard::New);
+        let error = question_open_error(&question);
+        app.overlays.ask(question);
+        let refused = run(
+            &mut app,
+            &serde_json::json!({ "cmd": "open", "path": path }).to_string(),
+        );
+        assert_eq!(refused, Err(error));
+        assert!(!app.checks.open_waits());
+        run(&mut app, r#"{"cmd": "toolbar", "button": "cancel"}"#).unwrap();
+        let opened = start(
+            &mut app,
+            &serde_json::json!({ "cmd": "open", "path": path }).to_string(),
+        );
+        let _ = app.send(Message::Tick);
+        show_frames(&mut app);
+        let answer = opened.try_recv().unwrap().unwrap();
+        assert_eq!(answer, fields(serde_json::json!({ "opened": true })));
+        assert_eq!(app.session.document.file(), Some(&*path));
+    }
+}
+
+/// `open` of a patch past a limit fails with the words for opening, asks nothing, and
+/// leaves the old patch.
+#[test]
+fn the_open_command_refuses_too_much_audio() {
+    let dir = TempDir::new("control-open-refuses");
+    let path = crate::audio_data::tests::saved_song(&dir, "Song.ron");
+    let line = serde_json::json!({ "cmd": "open", "path": path }).to_string();
+    let (mut app, _) = crate::audio_data::tests::app_with_module();
+    app.control.push(Listener::Script(PathBuf::from("unused")));
+    app.session.audio.store.limits.files = 1;
+    let before = app.session.id;
+    let asked = start(&mut app, &line);
+    let _ = app.send(Message::Tick);
+    show_frames(&mut app);
+    let refused = asked.try_recv().unwrap().unwrap_err();
+    let why = loom_host_desktop::audio_file::Limit::Files.of_opened();
+    assert_eq!(
+        refused,
+        format!("Could not open \"Song.ron\": {why}. The current patch is unchanged.")
+    );
+    assert!(app.overlays.question.is_none());
+    assert_eq!(app.session.id, before);
+}
+
+/// `open` waits longer for the app than other commands do, and ends at its own limit.
+#[test]
+fn commands_that_open_wait_longer() {
+    let commands = [
+        (r#"{"cmd": "open", "path": "a.ron"}"#, 90),
+        (r#"{"cmd": "toolbar", "button": "cancel"}"#, 60),
+        (r#"{"cmd": "snapshot"}"#, 60),
+    ];
+    let (outlet, inlet) = crate::watcher::channel::<Call>(8);
+    let small = Waits {
+        open: Duration::from_millis(1),
+        other: Duration::from_secs(600),
+    };
+    for (line, seconds) in commands {
+        let command: Command = serde_json::from_str(line).unwrap();
+        assert_eq!(Waits::REAL.of(&command).as_secs(), seconds, "{line}");
+        if seconds == 90 {
+            let answer = send(command, &outlet, small);
+            assert_eq!(answer, Err("the app did not answer".to_string()), "{line}");
+        }
+    }
+    drop(inlet);
 }
 
 /// `new`, `open`, and `quit` stop a save that a button started, and leave nothing of
@@ -2410,6 +2538,26 @@ fn socket_serves_clients_and_cleans_up() {
     assert!(!path.exists(), "the socket is removed when the app closes");
 }
 
+/// A socket that answers belongs to an app that is running, and is left alone: `listen`
+/// returns, and that app keeps its socket (rule 13). One that does not answer is
+/// replaced (`socket_serves_clients_and_cleans_up`).
+#[cfg(unix)]
+#[test]
+fn a_live_socket_is_left_alone() {
+    let dir = socket_dir("live");
+    let path = dir.join("s");
+    let running = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (outlet, _inlet) = crate::watcher::channel::<Call>(1);
+    listen(&path, &outlet);
+    let _ = running
+        .accept()
+        .expect("the check's connection reached the running app");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&path).is_ok(),
+        "it still answers"
+    );
+}
+
 /// A regular file at the socket path is never touched (rule 13).
 #[cfg(unix)]
 #[test]
@@ -2432,6 +2580,76 @@ fn socket_refuses_a_path_that_is_too_long() {
     let (outlet, _inlet) = crate::watcher::channel::<Call>(1);
     listen(&path, &outlet);
     assert!(!path.exists());
+}
+
+/// The socket has mode 0600 right after the bind, also with a umask that would leave it
+/// open to everyone, and the private folder it was bound in is gone (rule 15).
+#[cfg(unix)]
+#[test]
+fn the_socket_is_only_for_its_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = socket_dir("mode");
+    let path = dir.join("s");
+    // The mask is the whole process's, so it is made loose only when this test has a
+    // process of its own, as under nextest. Elsewhere the test runs with the mask it has.
+    let alone = std::env::var("NEXTEST_EXECUTION_MODE").is_ok_and(|mode| mode == "process-per-test");
+    let loose = if alone { 0 } else { 0o022 };
+    // SAFETY: `umask` only sets the process's file mode mask and cannot fail. The old
+    // mask is put back below, also when the bind fails, as `bound` is only unwrapped
+    // after that, and nothing between the two calls can panic.
+    let old = unsafe { libc::umask(loose) };
+    let bound = bind_private(&path);
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    let listener = bound.unwrap();
+    let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from("s")], "no private folder is left");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&path).is_ok(),
+        "it listens at the path"
+    );
+    drop(listener);
+}
+
+/// A file at the path is kept, also when it is put there after `listen` looked, and
+/// the bind fails (rules 13 and 15).
+#[cfg(unix)]
+#[test]
+fn the_socket_never_replaces_a_file() {
+    let dir = socket_dir("kept");
+    let path = dir.join("s");
+    std::fs::write(&path, "precious").unwrap();
+    let error = bind_private(&path).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+    let left = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(left, 1, "no private folder is left");
+}
+
+/// A path that fits a socket only without the private folder is refused before the
+/// folder is made, so nothing is left (rule 13).
+#[cfg(unix)]
+#[test]
+fn a_path_near_the_limit_is_refused_cleanly() {
+    let dir = socket_dir("near");
+    // The path is 103 bytes, the most macOS takes (Linux takes 107). The private
+    // folder adds "/.l", the process number, "-", and the count: at least 6 bytes,
+    // so its path is past both, whatever the process number.
+    let room = 100 - dir.path().as_os_str().len();
+    let deep = dir.join("d".repeat(room));
+    std::fs::create_dir(&deep).unwrap();
+    let path = deep.join("s");
+    assert!(
+        std::os::unix::net::SocketAddr::from_pathname(&path).is_ok(),
+        "it fits alone"
+    );
+    assert!(bind_private(&path).is_err());
+    assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0, "no folder is left");
 }
 
 /// `open` on a file that does not load, and `save` where nothing can be

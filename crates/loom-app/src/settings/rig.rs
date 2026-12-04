@@ -33,6 +33,13 @@ impl loom_patch::Library for RigLibrary {
         }
     }
 
+    fn read_within(&self, path: &str, most: u64) -> (Result<loom_patch::Patch, loom_patch::LibraryError>, u64) {
+        match self {
+            Self::Folder(folder) => folder.read_within(path, most),
+            Self::None => loom_patch::NoLibrary.read_within(path, most),
+        }
+    }
+
     fn audio_check(&self) -> Box<loom_patch::IsWholeAudio> {
         Box::new(|_, _| false)
     }

@@ -1,5 +1,6 @@
 //! Tests for `loom check`, run on the built binary.
 
+use loom_host_desktop::audio_file::{FILES, Limit};
 use loom_test::TempDir;
 use std::process::Command;
 
@@ -262,4 +263,54 @@ fn linked_parts_in_check_and_render_follow_the_selected_library() {
     assert_eq!(sample, 0.25);
     assert!(notes.contains("The library's changes could not be used"), "{notes}");
     assert!(!notes.contains("Updated from the library"), "{notes}");
+}
+
+/// A patch past the limit of files is refused, with exit code 1, by each command, and
+/// one at the limit opens. There is no way around it (module-data.md, Every way in).
+#[test]
+fn a_patch_past_a_limit_is_refused() {
+    let temp = TempDir::new("cli-large");
+    let dir = temp.path();
+    let path = dir.join("big.ron");
+    // Of a slot that this build does not know, so its size is what counts.
+    std::fs::write(
+        &path,
+        r#"Patch(version: 1, modules: [(id: 7, kind: "future.effect@1", data: {"audio": Buffer(file: "big.audio/a.flac")})])"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.join("big.audio")).unwrap();
+    let audio = std::fs::File::create(dir.join("big.audio/a.flac")).unwrap();
+    let run = |command: &str| {
+        let mut loom = Command::new(env!("CARGO_BIN_EXE_loom"));
+        loom.arg(command).arg(&path);
+        if command == "render" {
+            loom.arg("-o").arg(dir.join("out.wav")).args(["--seconds", "0.01"]);
+        }
+        if command == "stress" {
+            loom.args(["--offline", "--seconds", "0.1"]);
+        }
+        let out = loom.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let refused = format!("Could not open \"big.ron\": {}.", Limit::Files.of_opened());
+    for (size, is_past) in [(FILES, false), (FILES + 1, true)] {
+        audio.set_len(size).unwrap();
+        for command in ["check", "render", "stress"] {
+            let (code, _, text) = run(command);
+            assert_eq!(text.contains(&refused), is_past, "{command}: {text}");
+            if is_past {
+                assert_eq!(code, Some(1), "{command}");
+            }
+        }
+    }
+    // At the limit each command gets to its own work.
+    audio.set_len(FILES).unwrap();
+    let (code, out, text) = run("check");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(out.contains("unknown module #7: future.effect@1"), "{out}{text}");
+    let (_, out, text) = run("stress");
+    assert!(out.contains("simulated:"), "{out}{text}");
+    let (code, _, text) = run("render");
+    assert_eq!(code, Some(0), "{text}");
 }

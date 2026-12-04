@@ -1109,6 +1109,43 @@ fn a_refresh_settles_the_front_panel() {
     assert_eq!(names, ["Peak"]);
 }
 
+/// In a patch written by hand, two linked sub-patches can use one nested sub-patch. When
+/// one of them is replaced, the nested one stays for the other. When both are, it goes.
+#[test]
+fn a_refresh_leaves_what_another_sub_patch_uses() {
+    let copy = |name: &str, gain: f32| {
+        format!(
+            "\"{name}\": SubPatch(metadata: Metadata(name: \"{name}\"), library: Some(\"{name}.ron\"), modules: [\
+             (id: 1, kind: \"loom.struct.subpatch@1\", subpatch: Some(\"shared\")), \
+             (id: 2, kind: \"loom.math.mul@1\", params: {{\"gain\": {gain}}})])"
+        )
+    };
+    let text = format!(
+        "Patch(version: 1, subpatches: {{{}, {}, \"shared\": SubPatch(metadata: Metadata(name: \"Shared\"), \
+         modules: [(id: 1, kind: \"loom.osc.sine@1\")])}}, modules: [\
+         (id: 1, kind: \"loom.struct.subpatch@1\", subpatch: Some(\"a\")), \
+         (id: 2, kind: \"loom.struct.subpatch@1\", subpatch: Some(\"b\"))])",
+        copy("a", 0.5),
+        copy("b", 0.5)
+    );
+    let item = |name: &str| {
+        format!(
+            "Patch(version: 1, metadata: Metadata(name: \"{name}\"), modules: [\
+             (id: 2, kind: \"loom.math.mul@1\", params: {{\"gain\": 0.25}})])"
+        )
+    };
+    let refreshed = |names: &[&str]| {
+        let mut linked = patch(&text);
+        let items: Vec<(String, String)> = names.iter().map(|name| (format!("{name}.ron"), item(name))).collect();
+        let items: Vec<(&str, &str)> = items.iter().map(|(path, text)| (&**path, &**text)).collect();
+        linked.refresh_linked(&library(&items), &registry());
+        linked.subpatches.into_keys().collect::<Vec<String>>()
+    };
+    assert_eq!(refreshed(&["a"]), ["a", "b", "shared"]);
+    assert_eq!(refreshed(&["b"]), ["a", "b", "shared"]);
+    assert_eq!(refreshed(&["a", "b"]), ["a", "b"]);
+}
+
 /// A library whose items have audio files, of which some are there.
 struct WithAudio(BTreeMap<String, Patch>, bool);
 
@@ -1178,6 +1215,67 @@ fn an_item_without_its_audio_keeps_the_stored_copy() {
     assert!(matches!(&notes[..], [LoadWarning::LibraryUnreadable { reason, .. }]
             if reason == "its audio Voice.audio/a-1-table.2.flac is missing or damaged, or there is too much audio to check"));
     assert_eq!(linked, before);
+}
+
+/// A library that has room for the items whose audio is in one of these folders, and
+/// notes what it was asked: the folder of the stored copy's audio, and of the item's.
+struct WithRoom<'a> {
+    library: &'a WithAudio,
+    fits: &'static [&'static str],
+    asked: std::rc::Rc<std::cell::RefCell<Vec<[String; 2]>>>,
+}
+
+impl Library for WithRoom<'_> {
+    fn read(&self, path: &str) -> Result<Patch, LibraryError> {
+        self.library.read(path)
+    }
+
+    fn room(&self) -> Box<HasRoom> {
+        let (fits, asked) = (self.fits, std::rc::Rc::clone(&self.asked));
+        Box::new(move |copy, item| {
+            let folders = [copy, item].map(|patch| {
+                let mut folder = String::new();
+                patch.each_data(|_, _, entry| {
+                    let base = entry.file().unwrap().1.unwrap();
+                    folder = base.to_string_lossy().into_owned();
+                });
+                folder
+            });
+            let has_room = fits.contains(&folders[1].as_str());
+            asked.borrow_mut().push(folders);
+            has_room
+        })
+    }
+}
+
+/// An item with more audio than the patch has room for leaves the stored copy, and
+/// says so. Both are given to tell.
+#[test]
+fn an_item_without_room_keeps_the_stored_copy() {
+    for fits in [&[][..], &["/library/Voices"]] {
+        let (mut linked, library) = voice_with_audio(true);
+        let before = linked.clone();
+        let library = WithRoom {
+            library: &library,
+            fits,
+            asked: Default::default(),
+        };
+        let notes: Vec<String> = linked
+            .refresh_linked(&library, &registry())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(*library.asked.borrow(), [["/songs", "/library/Voices"]]);
+        if fits.is_empty() {
+            assert_eq!(linked, before);
+            let said =
+                "\"Voice\" in the library now has too much audio for this patch, so the patch keeps its own copy.";
+            assert_eq!(notes, [said]);
+        } else {
+            assert_ne!(linked, before);
+            assert_eq!(notes, [""; 0]);
+        }
+    }
 }
 
 /// An item with more than its slots hold is cut when it comes in, and says so
@@ -1266,5 +1364,50 @@ fn refresh_says_once_that_data_became_the_default() {
         assert!(!later.has_data(), "{later:?}");
         assert_eq!(told(&mut later), [""; 0], "a later open");
         assert_eq!(later.fit_data(&registry), [], "a later open");
+    }
+}
+
+/// A patch can link one item very often, with nested definitions that all want the same
+/// key. The refresh looks at each level a few times, however many there are, and gives
+/// the keys that a refresh of a few gives.
+#[test]
+fn a_refresh_of_many_links_takes_few_steps() {
+    const LINKS: u32 = 20_000;
+    let item = r#"Patch(version: 1, modules: [PatchModule(id: 1, kind: "loom.subpatch@1", subpatch: Some("core"))],
+        subpatches: {"core": SubPatch(metadata: Metadata(name: "Core"),
+            modules: [PatchModule(id: 1, kind: "loom.osc.sine@1")])})"#;
+    let items = library(&[("a.ron", item)]);
+    let mut linked = Patch::new("");
+    let definition = patch(
+        r#"Patch(version: 1, modules: [PatchModule(id: 1, kind: "loom.subpatch@1", subpatch: Some("d"))],
+            subpatches: {"d": SubPatch(library: Some("a.ron"), metadata: Metadata(name: "A"))})"#,
+    );
+    let (definition, module) = (&definition.subpatches["d"], &definition.modules);
+    for id in 1..=LINKS {
+        let key = format!("d{id:05}");
+        let subpatch = Some(key.clone());
+        linked.modules.push(PatchModule {
+            id,
+            subpatch,
+            ..module[0].clone()
+        });
+        linked.subpatches.insert(key, definition.clone());
+    }
+    for round in 0..2 {
+        STEPS.with(|steps| steps.set(0));
+        linked.refresh_linked(&items, &registry());
+        let steps = STEPS.with(std::cell::Cell::get);
+        assert!(steps <= 15 * LINKS as usize, "round {round}: {steps} steps");
+        assert_eq!(linked.subpatches.len(), 2 * LINKS as usize);
+        assert!(linked.subpatches.contains_key("core"));
+        assert!(linked.subpatches.contains_key("core 2"));
+        assert!(linked.subpatches.contains_key(&format!("core {LINKS}")));
+        // Each copy is an old one for the next round.
+        for definition in linked.subpatches.values_mut() {
+            definition
+                .modules
+                .iter_mut()
+                .for_each(|module| module.label = Some("Old".into()));
+        }
     }
 }

@@ -2,6 +2,7 @@ mod clipboard;
 mod drawn;
 mod encoded;
 mod messages;
+mod one_count;
 mod rate;
 mod undo;
 
@@ -11,6 +12,7 @@ use crate::files::fake;
 use crate::tests::app_args;
 use crate::ui_test::Ui;
 use crate::{Message as AppMessage, Source};
+use loom_host_desktop::audio_file::{Limit, Limits};
 use loom_test::TempDir;
 use loom_ui::Effect;
 use loom_ui_core::Key;
@@ -100,6 +102,39 @@ fn undo_name(app: &App) -> Option<String> {
     Some(app.session.edits.history.undo_step()?.name().to_string())
 }
 
+/// Sets how much memory the patch may take for its audio as it was loaded.
+pub(crate) fn hold_at_most(app: &mut App, bytes: u64) {
+    app.session.audio.store.limits.originals = bytes;
+}
+
+/// Bytes of memory that `seconds` of stereo audio at 48 kHz take, as the kick does.
+pub(crate) fn stereo_seconds(seconds: f64) -> u64 {
+    (seconds * 48_000.0) as u64 * 2 * 4
+}
+
+/// How many places of the patch hold `audio`.
+fn places_of(app: &App, audio: &Buffer) -> usize {
+    let places = places_now(app);
+    let held = places
+        .iter()
+        .filter(|place| place.sound == Sound::Memory(audio.source_id()));
+    held.count()
+}
+
+/// The places of the patch with audio, in their order.
+fn places_now(app: &App) -> Vec<Place> {
+    let controller = &app.session.controller;
+    let rate = controller.config().sample_rate;
+    let store = &app.session.audio.store;
+    in_order(store.places(app.current_patch(), controller.registry(), rate))
+}
+
+/// These places, in the order of the patch.
+fn in_order(mut places: Vec<Place>) -> Vec<Place> {
+    places.sort_by(|one, other| one.place.cmp(&other.place));
+    places
+}
+
 /// The inspector's rows for a module's audio.
 fn rows(app: &mut App, module: ModuleId) -> Vec<(String, bool)> {
     let node = app.session.controller.graph().node(module).unwrap();
@@ -125,7 +160,7 @@ fn a_load_is_one_step() {
     load(&mut app, module, 0, &kick(&dir));
     assert_eq!(
         app.alerts.status(),
-        "Loaded kick.wav into Test Data: 1.20 s, stereo, kept as 24 bits"
+        "Loaded \"kick.wav\" into \"Test Data\": 1.20 s, stereo, kept as 24 bits"
     );
     assert_eq!(undo_name(&app).unwrap(), "load audio file into Test Data");
     assert!(app.unsaved());
@@ -149,21 +184,21 @@ fn the_status_line_says_what_was_changed() {
     load(&mut app, module, 0, &long);
     assert_eq!(
         app.alerts.status(),
-        "Loaded long.wav into Test Data: kept the first 2.0 s of 3.0 s, kept as 24 bits"
+        "Loaded \"long.wav\" into \"Test Data\": kept the first 2.0 s of 3.0 s, kept as 24 bits"
     );
     let bad = dir.join("bad.wav");
     write_wav(&bad, 2, 48_000, 3, f32::NAN);
     load(&mut app, module, 0, &bad);
     assert_eq!(
         app.alerts.status(),
-        "Loaded bad.wav into Test Data: 0.00 s, stereo, 6 bad samples were silenced, kept as 24 bits"
+        "Loaded \"bad.wav\" into \"Test Data\": 0.00 s, stereo, 6 bad samples were silenced, kept as 24 bits"
     );
     let table = dir.join("table.wav");
     write_wav(&table, 2, 44_100, 40, 0.5);
     load(&mut app, module, 1, &table);
     assert_eq!(
         app.alerts.status(),
-        "Loaded table.wav into Test Data: 10 frames, mono, mixed to mono, kept as 24 bits"
+        "Loaded \"table.wav\" into \"Test Data\": 10 frames, mono, mixed to mono, kept as 24 bits"
     );
     assert_eq!(rows(&mut app, module)[1], ("10 frames, mono".to_string(), false));
 }
@@ -177,7 +212,7 @@ fn only_a_file_with_more_bits_is_kept_as_24() {
     let (mut app, module) = app_with_module();
     let flac = path.with_extension("audio").join("a-6-audio.1.flac");
     load(&mut app, module, 0, &flac);
-    let said = "Loaded a-6-audio.1.flac into Test Data: 1.20 s, stereo";
+    let said = "Loaded \"a-6-audio.1.flac\" into \"Test Data\": 1.20 s, stereo";
     assert_eq!(app.alerts.status(), said);
     load(&mut app, module, 0, &kick(&dir));
     assert!(app.alerts.status().ends_with(", kept as 24 bits"));
@@ -229,18 +264,18 @@ fn a_load_that_fails_changes_nothing() {
     load(&mut app, module, 0, &text);
     assert_eq!(
         app.alerts.status(),
-        "Could not load notes.wav: it is not an audio file LoomDSP can read; use FLAC, or WAV with 8 to 32 bits or 32-bit float"
+        "Could not load \"notes.wav\": it is not an audio file LoomDSP can read; use FLAC, or WAV with 8 to 32 bits or 32-bit float"
     );
     let short = dir.join("short.wav");
     write_wav(&short, 1, 48_000, 3, 0.5);
     load(&mut app, module, 1, &short);
     assert_eq!(
         app.alerts.status(),
-        "Could not load short.wav: it is shorter than one frame of 4 samples"
+        "Could not load \"short.wav\": it is shorter than one frame of 4 samples"
     );
     // A name cannot hide what the line says.
     load(&mut app, module, 0, &dir.join("a\u{202e}b.wav"));
-    assert_eq!(app.alerts.status(), "Could not load ab.wav: the file is missing");
+    assert_eq!(app.alerts.status(), "Could not load \"ab.wav\": the file is missing");
     assert_eq!(undo_name(&app), None);
     assert!(!app.unsaved());
     assert!(app.session.audio.is_idle());
@@ -253,7 +288,7 @@ fn edits_go_on_while_a_file_loads() {
     let dir = TempDir::new("audio-busy");
     let (mut app, module) = app_with_module();
     let jobs = start_load(&mut app, module, 0, &kick(&dir));
-    assert_eq!(app.alerts.status(), "Loading kick.wav");
+    assert_eq!(app.alerts.status(), "Loading \"kick.wav\"");
     assert_eq!(rows(&mut app, module)[0], ("Loading kick.wav".to_string(), true));
     fake::asked();
     load(&mut app, module, 0, &kick(&dir));
@@ -299,22 +334,41 @@ fn audio_for_a_deleted_module_is_dropped() {
         app.commit();
     });
     run(&mut app, jobs);
-    assert_eq!(app.alerts.status(), "kick.wav was not loaded: its module was deleted");
+    assert_eq!(
+        app.alerts.status(),
+        "\"kick.wav\" was not loaded: its module was deleted"
+    );
     assert_eq!(undo_name(&app).unwrap(), "delete Test Data");
 }
 
-/// A new patch drops what was loading for the old one, which gives up.
+/// New, Open, and Quit drop what was loading, which gives up at its next block.
 #[test]
 fn a_new_patch_drops_a_load() {
     let dir = TempDir::new("audio-new");
-    let (mut app, module) = app_with_module();
-    let jobs = start_load(&mut app, module, 0, &kick(&dir));
-    let stop = Arc::clone(&app.session.audio.stop);
-    assert!(app.replace(Source::Empty));
-    assert!(stop.load(Ordering::Relaxed));
-    run(&mut app, jobs);
-    assert!(app.session.audio.is_idle());
-    assert_eq!(undo_name(&app), None);
+    let plain = dir.join("Plain.ron");
+    std::fs::write(&plain, "Patch(version: 1)").unwrap();
+    for way in ["new", "open", "quit"] {
+        let (mut app, module) = app_with_module();
+        app.session.edits.history.mark_saved();
+        let jobs = start_load(&mut app, module, 0, &kick(&dir));
+        let stop = Arc::clone(&app.session.audio.stop);
+        match way {
+            "new" => assert!(app.replace_with_empty_patch()),
+            "open" => assert!(app.open_path(&plain)),
+            _ => {
+                let _ = app.send(AppMessage::File(crate::FileAction::Close));
+                assert!(app.quit);
+                // The window lets it go then.
+                drop(app);
+                assert!(stop.load(Ordering::Relaxed), "{way}");
+                continue;
+            }
+        }
+        assert!(stop.load(Ordering::Relaxed), "{way}");
+        run(&mut app, jobs);
+        assert!(app.session.audio.is_idle(), "{way}");
+        assert_eq!(undo_name(&app), None, "{way}");
+    }
 }
 
 /// A script cannot answer a dialog, so none is shown.
@@ -411,7 +465,7 @@ fn the_inspector_row_loads_audio() {
                 max_seconds: 1.0,
                 frame_length: None,
             },
-            room: Room::ALL,
+            memory: 0,
         },
         result: Err(LoadError::Stopped),
     }));
@@ -426,11 +480,11 @@ fn the_inspector_row_loads_audio() {
     assert_eq!(fake::asked(), []);
     ui.redraw();
     let first = spoken(&mut ui).expect("a press says what loads");
-    assert_eq!(first.0, "Loading snare.wav");
+    assert_eq!(first.0, "Loading \"snare.wav\"");
     ui.a11y_action(&button, accesskit::Action::Click);
     ui.redraw();
     let second = spoken(&mut ui).unwrap();
-    assert_eq!(second.0, "Loading snare.wav");
+    assert_eq!(second.0, "Loading \"snare.wav\"");
     assert_ne!(first.1, second.1, "a second press is spoken too");
 }
 
@@ -599,7 +653,7 @@ fn a_missing_file_is_said_and_its_name_is_kept() {
     let mut app = app();
     app.replace(Source::File(&path));
     let _ = app.send(AppMessage::Tick);
-    let missing = "Missing audio for \"Test Data\": Song.audio/a-6-audio.1.flac";
+    let missing = "Missing audio for \"Test Data\": \"Song.audio/a-6-audio.1.flac\"";
     assert!(app.alerts.status().ends_with(missing), "{}", app.alerts.status());
     let row = ("Missing: a-6-audio.1.flac".to_string(), false);
     assert_eq!(rows(&mut app, ModuleId(6))[0], row);
@@ -666,7 +720,7 @@ fn a_job_that_panics_does_not_stop_later_ones() {
     });
     let jobs = jobs.collect();
     run(&mut app, jobs);
-    assert_eq!(app.alerts.status(), "Could not load kick.wav: it could not be read");
+    assert_eq!(app.alerts.status(), "Could not load \"kick.wav\": it could not be read");
     load(&mut app, module, 0, &kick(&dir));
     assert!(buffer(&app, module, 0).is_some());
 }
@@ -769,24 +823,20 @@ fn audio_waits_for_room_in_the_command_queue() {
     assert!(app.session.audio.is_idle());
 }
 
-/// The seconds of a patch count each place that holds audio, and its memory
-/// counts each audio once.
+/// Audio counts for each place that holds it: its memory and its file.
 #[test]
-fn a_patch_s_audio_is_counted_by_place_and_by_buffer() {
+fn a_patch_s_audio_is_counted_by_place() {
     let dir = TempDir::new("audio-usage");
     let (mut app, module) = app_with_module();
     load(&mut app, module, 0, &kick(&dir));
     let audio = buffer(&app, module, 0).unwrap();
+    let one = app.audio_count().amounts;
+    assert_eq!((one.originals, one.places), (460_800, 1));
+    assert!(one.files > 0 && one.converted == 0);
     let other = app.session.controller.add_module("test.data").unwrap();
     let held = SlotData::Buffer(Arc::clone(&audio));
     app.session.controller.set_data(other, 0, held).unwrap();
-    let mut usage = Usage::of(app.current_patch());
-    assert!((usage.seconds - 2.4).abs() < 1e-9);
-    assert_eq!(usage.room(Room::ALL).bytes, Room::ALL.bytes - audio.bytes());
-    usage.take_away(&audio);
-    assert_eq!(usage.room(Room::ALL).bytes, Room::ALL.bytes - audio.bytes());
-    usage.take_away(&audio);
-    assert_eq!(usage.room(Room::ALL), Room::ALL);
+    assert_eq!(app.audio_count().amounts, one.plus(one));
 }
 
 /// A patch with no room left refuses a file, and one in a full slot's place
@@ -794,56 +844,63 @@ fn a_patch_s_audio_is_counted_by_place_and_by_buffer() {
 #[test]
 fn a_full_patch_refuses_more_audio() {
     let dir = TempDir::new("audio-full");
-    let (app, module) = app_with_module();
-    // 30 minutes less 1 s, in a slot this test says holds that much.
-    let long = Buffer::new(vec![vec![0.0; 8_000 * 2]], 8_000.0);
-    let long = Arc::new(long);
-    let mut patch = app.current_patch();
-    let one = patch.modules.iter().find(|m| m.id == module.0).unwrap().clone();
-    for id in 100..999 {
-        let mut copy = one.clone();
-        copy.id = id;
-        copy.data.insert(
-            "audio".into(),
-            PatchData::Buffer(PatchBuffer {
-                audio: Some(Arc::clone(&long)),
-                saved: true,
-                ..PatchBuffer::default()
-            }),
-        );
-        patch.modules.push(copy);
+    let (mut app, module) = app_with_module();
+    let other = app.session.controller.add_module("test.data").unwrap();
+    app.commit();
+    load(&mut app, module, 0, &kick(&dir));
+    let bytes = app.audio_count().amounts.files;
+    let before = app.session.audio.store.limits;
+    // The patch has no room left for a second kick, so its encoding stops at once.
+    let too_large = loom_host_desktop::audio_file::file_too_large(None, 0);
+    let small = [
+        (
+            Limit::Memory.to_string(),
+            Limits {
+                originals: 460_800,
+                ..before
+            },
+        ),
+        (too_large, Limits { files: bytes, ..before }),
+        (Limit::Places.to_string(), Limits { places: 1, ..before }),
+    ];
+    for (why, limits) in small {
+        app.session.audio.store.limits = limits;
+        load(&mut app, other, 0, &kick(&dir));
+        assert_eq!(app.alerts.status(), format!("Could not load \"kick.wav\": {why}"));
+        assert_eq!(buffer(&app, other, 0), None);
+        load(&mut app, module, 0, &kick(&dir));
+        assert!(app.alerts.status().starts_with("Loaded"), "{}", app.alerts.status());
     }
-    let usage = Usage::of(patch);
-    let room = usage.room(Room::ALL);
-    assert!((room.seconds - 2.0).abs() < 1e-6);
-    let load = Load {
-        limits: BufferSpec {
-            channels: 2,
-            max_seconds: 10.0,
-            frame_length: None,
-        },
-        sample_rate: 48_000.0,
-        room,
-        slots: 2,
-        slices: Vec::new(),
-        stop: &|| false,
-    };
-    let refused = audio_file::load_chosen(&kick(&dir), &load).unwrap_err();
-    assert_eq!(refused, LoadError::PatchFull);
-    assert!(audio_file::load_chosen(&kick(&dir), &Load { slots: 1, ..load }).is_ok());
 }
 
-/// A patch filled up to its limit saves and opens whole, and takes no more.
+/// A file that is larger on disk than the limit of files still loads. It counts as the
+/// FLAC file that a save writes for it, so its size on disk never refuses it.
+#[test]
+fn a_file_larger_on_disk_than_the_limit_counts_as_its_flac() {
+    use loom_host_desktop::audio_file::FILES;
+    let dir = TempDir::new("audio-large-wav");
+    let (mut app, module) = app_with_module();
+    let wav = dir.join("long.wav");
+    // Stereo samples of 32 bits at 48 kHz take 384,000 bytes a second.
+    let seconds = FILES / 384_000 + 1;
+    write_wav(&wav, 2, 48_000, (seconds * 48_000) as usize, 0.25);
+    assert!(std::fs::metadata(&wav).unwrap().len() > FILES);
+    load(&mut app, module, 0, &wav);
+    assert!(app.alerts.status().starts_with("Loaded"), "{}", app.alerts.status());
+    let held = buffer(&app, module, 0).unwrap();
+    let flac = app.session.audio.store.encoded().size_of(&held) as u64;
+    assert!(flac > 0 && flac < FILES / 100, "{flac} bytes");
+    assert_eq!(app.audio_count().amounts.files, flac);
+}
+
+/// A patch filled up to its limit saves and opens whole, and takes no more. With less
+/// room it does not open, and the open patch stays.
 #[test]
 fn a_patch_saved_at_its_limit_opens_whole() {
     let dir = TempDir::new("audio-at-limit");
     let path = dir.join("Full.ron");
-    let most = Room {
-        seconds: 2.4,
-        bytes: 2 * 57_600 * 2 * 4,
-    };
     let mut app = app();
-    app.session.audio.most = most;
+    hold_at_most(&mut app, 2 * 460_800);
     let modules: Vec<ModuleId> = (0..3)
         .map(|_| app.session.controller.add_module("test.data").unwrap())
         .collect();
@@ -853,50 +910,58 @@ fn a_patch_saved_at_its_limit_opens_whole() {
     }
     assert_eq!(
         app.alerts.status(),
-        "Could not load kick.wav: the patch would hold more than 30 minutes of audio"
+        format!("Could not load \"kick.wav\": {}", Limit::Memory)
     );
     assert!(app.write_to(path.clone()), "{}", app.alerts.status());
+    let files = app.audio_count().amounts.files;
+    app.session.audio.store.limits.files = files;
     let frames = |app: &App| -> Vec<Option<usize>> {
         let frames = |&module: &ModuleId| Some(buffer(app, module, 0)?.frames());
         modules.iter().map(frames).collect()
     };
+    let limits = app.session.audio.store.limits;
     let mut opened = self::app();
-    opened.replace(Source::File(&path));
-    opened.session.audio.most = most;
+    opened.session.audio.store.limits = limits;
+    opened.open_path(&path);
     let _ = opened.send(AppMessage::Tick);
     assert_eq!(frames(&opened), [Some(57_600), Some(57_600), None]);
     let warned = opened.alerts.severity() == crate::alerts::Severity::Warning;
     assert!(!warned, "{}", opened.alerts.status());
-    // With less room, what does not fit is not loaded and keeps its name.
-    let mut opened = self::app();
-    opened.replace(Source::File(&path));
-    opened.session.audio.most.seconds = 2.3;
-    let _ = opened.send(AppMessage::Tick);
-    assert_eq!(frames(&opened), [Some(57_600), None, None]);
-    let full = "(the patch would hold more than 30 minutes of audio)";
-    let status = opened.alerts.status().to_string();
-    assert!(
-        status.contains("Audio not loaded for ") && status.ends_with(full),
-        "{status}"
-    );
-    let row = rows(&mut opened, modules[1])[0].0.clone();
-    assert!(row.starts_with("Not loaded: a-"), "{row}");
-    assert!(opened.save());
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text.matches("Full.audio/").count(), 2, "{text}");
-    // An edit that frees no room tries nothing again. One that does loads it.
-    opened.session.controller.add_module("test.data").unwrap();
-    opened.commit();
-    assert!(held_work(&mut opened, AppMessage::Tick).is_empty());
-    opened.edit(|app| {
-        app.delete_modules(&[modules[0].0]);
-    });
-    let _ = opened.send(AppMessage::Tick);
-    assert_eq!(frames(&opened), [None, Some(57_600), None]);
+    assert_eq!(opened.audio_count(), app.audio_count());
+    let small = [
+        (
+            Limit::Memory,
+            Limits {
+                originals: limits.originals - 1,
+                ..limits
+            },
+        ),
+        (
+            Limit::Files,
+            Limits {
+                files: files - 1,
+                ..limits
+            },
+        ),
+        (Limit::Places, Limits { places: 1, ..limits }),
+    ];
+    for (limit, limits) in small {
+        let why = limit.of_opened();
+        let mut refused = self::app();
+        refused.session.audio.store.limits = limits;
+        refused.open_path(&path);
+        let _ = refused.send(AppMessage::Tick);
+        assert_eq!(refused.session.document.file(), None);
+        let said = refused.alerts.status();
+        assert_eq!(
+            said,
+            format!("Could not open \"Full.ron\": {why}. The current patch is unchanged.")
+        );
+    }
 }
 
 /// A patch at `name` in `dir`, whose module 6 has 1.2 s of audio.
-fn saved_song(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn saved_song(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     let mut app = app();
     app.session
@@ -994,6 +1059,84 @@ fn every_copy_in_a_stack_shares_the_audio() {
     app.undo();
     for id in copies.iter().map(|(id, _)| *id).chain([module]) {
         assert_eq!(buffer(&app, id, 0), None);
+    }
+}
+
+/// **Add member** copies the audio of the last member, so it is refused past each hard
+/// limit, and past the room for converted audio. Then nothing changes, and the patch
+/// saves and opens.
+#[test]
+fn a_member_that_does_not_fit_is_not_added() {
+    for case in 0..4 {
+        let dir = TempDir::new("audio-member");
+        let mut app = app_with_library(&sampler_host(false, 1), &dir.0);
+        let module = sampler(&app);
+        let _ = app.send(AppMessage::Mode(crate::modes::Message::SetMode {
+            tile: 2,
+            mode: loom_patch::Mode::Layer,
+        }));
+        let slow = dir.join("slow.wav");
+        write_wav(&slow, 2, 24_000, 24_000, 0.25);
+        load(&mut app, module, 0, &slow);
+        let add = |app: &mut App| app.send(AppMessage::Mode(crate::modes::Message::AddMember(2)));
+        let members = |app: &App| app.session.hierarchy.members_of(ModuleId(2)).len();
+        let _ = add(&mut app);
+        assert_eq!(members(&app), 2, "{}", app.alerts.status());
+
+        let now = app.audio_count().amounts;
+        assert_eq!(now.places, 2);
+        let room = app.session.audio.store.limits;
+        let (why, limits) = [
+            (
+                Limit::Files,
+                Limits {
+                    files: now.files,
+                    ..room
+                },
+            ),
+            (
+                Limit::Memory,
+                Limits {
+                    originals: now.originals,
+                    ..room
+                },
+            ),
+            (
+                Limit::Places,
+                Limits {
+                    places: now.places,
+                    ..room
+                },
+            ),
+            (
+                Limit::Rate(48_000),
+                Limits {
+                    converted: now.converted,
+                    ..room
+                },
+            ),
+        ][case];
+        app.session.audio.store.limits = limits;
+        let before = app.current_patch();
+        let steps = app.session.edits.history.len();
+        let _ = add(&mut app);
+        assert_eq!(app.alerts.status(), format!("Cannot add member: {why}"));
+        assert!(app.current_patch() == before);
+        assert_eq!(app.session.edits.history.len(), steps);
+
+        let song = dir.join("Song.ron");
+        assert!(app.write_to(song.clone()), "{}", app.alerts.status());
+        let mut opened = self::app();
+        opened.session.audio.store.limits = limits;
+        opened.open_path(&song);
+        let _ = opened.send(AppMessage::Tick);
+        assert_eq!(
+            opened.session.document.file(),
+            Some(&*song),
+            "{}",
+            opened.alerts.status()
+        );
+        assert_eq!(opened.audio_count().amounts, now);
     }
 }
 

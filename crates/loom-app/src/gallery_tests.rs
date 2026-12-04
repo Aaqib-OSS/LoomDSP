@@ -1017,7 +1017,31 @@ fn views() -> Vec<View> {
             build: pressed.1,
         });
     }
+    views.push(View {
+        name: "question-restore-smallest",
+        shows: &["a question in the smallest window"],
+        patch: None,
+        test_modules: false,
+        reduced: false,
+        build: |g| restore_question(g, crate::style::WINDOW_MIN),
+    });
     views
+}
+
+/// Asks the question about unsaved changes before a recovery copy is restored, in a
+/// window of `size` (module-data.md, Words when opening).
+fn restore_question(g: &mut Gallery, size: loom_ui_core::Size) -> Recording {
+    let next = crate::question::AfterDiscard::Open {
+        id: 1,
+        name: "Untitled".to_string(),
+        what: crate::question::Opened::Copy,
+    };
+    g.ui.resize(size.width, size.height);
+    g.ui.app_mut()
+        .overlays
+        .ask(crate::question::Question::discard("Song.ron".to_string(), next));
+    let _ = g.ui.redraw();
+    record(g)
 }
 
 /// Builds and records `view`.

@@ -3,12 +3,16 @@
 use super::*;
 use crate::saving::{Target, Written};
 
+/// What the reply of an `open` that opened its patch says.
+fn opened_fields() -> Map<String, Value> {
+    fields(json!({ "opened": true }))
+}
+
 /// True for a command that works through what an open question blocks. It is
 /// refused with an error, because its reply would otherwise say it worked
-/// when nothing happened (rule 9).
+/// when nothing happened, or wait for an answer that cannot come (rule 9).
 ///
-/// No wildcard, on purpose: a new command must choose a side. `new`, `open`,
-/// and `save` act directly, and a pointer goes through the view, where the
+/// No wildcard, on purpose: a new command must choose a side. `new` and `save` act directly, and a pointer goes through the view, where the
 /// question's scrim takes it as it would a real pointer.
 fn blocked_by_question(command: &Command) -> bool {
     match command {
@@ -26,10 +30,10 @@ fn blocked_by_question(command: &Command) -> bool {
         | Command::Type { .. }
         | Command::OutputSafety { .. }
         | Command::Audio { .. }
+        | Command::Open { .. }
         | Command::Midi { .. } => true,
         Command::Snapshot
         | Command::Panic
-        | Command::Open { .. }
         | Command::Save { .. }
         | Command::Note { .. }
         | Command::Cc { .. }
@@ -201,7 +205,7 @@ impl App {
     /// Answers the `open` that `call` is, which has ended.
     pub(crate) fn answer_opened(&mut self, call: Call, opened: bool) {
         let then = if opened {
-            Then::AfterDraw(Step::Answer(Ok(Map::new())))
+            Then::AfterDraw(Step::Answer(Ok(opened_fields())))
         } else {
             Then::Now(Err(self.alerts.status().to_string()))
         };
@@ -409,12 +413,18 @@ impl App {
                 Ok(Map::new())
             }
             Command::Open { path, .. } => {
+                if self.is_dragging() {
+                    // It waits for the drag, whose end could not come before the answer.
+                    return (Then::Now(Err("cannot open during a drag".to_string())), sent);
+                }
                 self.stop_save();
-                let opened = self.open_path(&path);
+                let opened = self.open_for_command(&path);
                 if self.checks.open_waits() {
                     return (Then::AfterCheck, sent);
                 }
-                opened.then(Map::new).ok_or_else(|| self.alerts.status().to_string())
+                opened
+                    .then(opened_fields)
+                    .ok_or_else(|| self.alerts.status().to_string())
             }
             Command::Save { path, .. } => {
                 if self.is_dragging() {

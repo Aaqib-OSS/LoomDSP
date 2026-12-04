@@ -122,7 +122,7 @@ The clipboard's text holds no audio. The app keeps the [audio](module-data.md#co
 - **The copied text ends in a RON comment with a token**, which no other copy has. The audio goes back only when the text has the token of the last copy that the clipboard took, and only into a module with the same ID and type. *Why:* the clipboard can hold another copy, one from another app, or text that was edited.
 - **A copy keeps at most 256 MB of audio in memory,** with the encoded bytes that no file has. A copy with more keeps none. Duplicate has no such limit. *Why:* that memory stays taken until the next copy.
 - **Audio that is left out is said**, each time, as a warning, so a screen reader hears it: **Copied Wavetable without its audio**, and the same after **Cut**, **Pasted**, and **Duplicated**. For several modules it says **without their audio**. The module gets empty slots. A copy past 256 MB says why: **Copied 2 modules without their audio: it is more than 256 MB**. Audio is left out of a paste in another app or after a later copy, and of a copy past 256 MB. So is audio that is not in memory, such as that of a missing file. The copied text ends in a RON comment that says so, so a paste can say it too.
-- **A paste or a duplicate that would take the patch past [30 minutes or 1 GB](module-data.md#limits) of audio is refused**, with a message, and changes nothing: **Cannot paste: the patch would hold more than 30 minutes of audio**. Minutes count once for each place, and memory once for each audio, as for a load.
+- **A paste or a duplicate that would take the patch past a [limit](module-data.md#limits) of audio is refused**, with a message, and changes nothing: **Cannot paste: the patch would hold more than 10 MB of audio**. Each amount counts [once for each place](module-data.md#one-count), as for a load.
 - **A paste never takes the name of an audio file.** Text that holds one, such as a whole patch file, loses it. *Why:* the file is beside another patch, or belongs to another module.
 - Other data goes with the module, in the text. What a data slot has no room for is cut, and the status bar says what: **Pasted Step sequencer. "pattern": 3 steps were left out**.
 - A paste or a duplicate that would take the patch past the limit of [4 MB](module-data.md#in-the-patch-file) for data that this version does not know is refused, with a message, and changes nothing.
@@ -138,6 +138,7 @@ Nothing is added, no undo step is made, and the status bar says why, in these ca
 | A parameter, port, module id, or sub-patch definition that the text refers to does not exist | **Cannot paste:** and the reason |
 | Only a patch-wide module (the Transport) was copied | **Cannot paste: only the Transport was copied, and a patch has one, at the top level** |
 | Not enough free module slots | **Cannot paste: the patch has room for N more modules** |
+| The text is larger than the largest patch file (64 MB, `MAX_PATCH_BYTES`) | **Cannot paste: the text is larger than 64 MB.** The text is not parsed. *Why:* parsing that much would hold up the window, and no patch is that large |
 
 *Why the whole paste or nothing:* half a group, with some cables missing, is worse than none, and it would make a step that undo cannot describe. This is the same rule as undo ([undo](undo.md#rules), rule 10).
 
@@ -187,6 +188,7 @@ A write to the system clipboard can fail: another app may hold it, or there may 
 - [x] Paste of a whole patch file adds its modules and cables and ignores its MIDI mappings.
 - [x] Paste of hand-edited text with a changed parameter value uses the new value.
 - [x] Paste of text that is not a patch, of an unknown parameter on a known module, or of too many modules adds nothing, adds no undo step, and says why in the status bar.
+- [x] Paste of text larger than any patch file is refused before it is parsed (`audio_data/tests/clipboard.rs`: `a_paste_of_too_much_text_is_refused`).
 - [ ] Ctrl/Cmd+C, X, V, and D act on the text, not the patch, while the module browser's search field is open. (manual)
 - [ ] Copy, paste, and duplicate work while a panel control has focus. (manual)
 - [x] Paste and duplicate do not allocate or lock on the audio thread (`tests/no_alloc.rs` still passes).

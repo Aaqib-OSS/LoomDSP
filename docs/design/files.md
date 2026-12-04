@@ -63,6 +63,8 @@ New, Open, closing the window, and quitting from the OS menu all ask when there 
 > Your changes will be lost if you do not save them.
 > **[Save]  [Don't Save]  [Cancel]**
 
+**Open asks last.** The player chooses the file first. The app reads it, [looks at its audio](module-data.md#before-a-patch-opens), and refuses it past a limit. Only then, just before the patch is replaced, it asks **Save changes to "Song.ron" before opening "Choir.ron"?** A file that cannot open, and one the player does not open after all, never costs a save. This holds for Open, Recent, Your patches, an example, and a dropped file. New, closing the window, and quitting ask at once. *Why both names:* the player has just chosen a file, and a question about another one alone would surprise.
+
 - **Save:** saves (with Save As for an untitled patch), then continues. If the save fails or its dialog is cancelled, the app stays and nothing is lost.
 - **Don't Save:** continues without saving.
 - **Cancel:** stops the command.
@@ -86,6 +88,10 @@ The question is drawn inside the window, so it needs no other program. **Tab** a
 While a question is open, nothing behind it reacts: not typing, not the shortcuts, not a second close request. Audio keeps playing, and MIDI controllers keep working. The Panic key and MIDI trigger still work. The Panic button is behind the question's scrim, as with other overlays. *Why:* a native dialog stopped the app while it was open. An in-app one does not, so the app has to block input on purpose, and it must not block the music.
 
 Quit from the OS menu is the same as closing the window. The app handles the window's close request. A quit that does not reach the app as a close request (for example Cmd+Q on macOS, if the window system skips it) cannot ask: check this by hand. A crash or a forced kill cannot ask; [autosave and crash recovery](autosave.md) cover that case.
+
+### A patch with too much audio
+
+Open looks at the audio of the new patch before it lets go of the open one. A patch past a [limit](module-data.md#limits) is refused, and the open patch stays. The app never makes such a patch, so it came from somewhere else. The words and every way in are in [module data](module-data.md#before-a-patch-opens). There is no question and no override.
 
 ### Open replaces the patch
 
@@ -121,10 +127,12 @@ Failures show in a message inside the window with the reason and one **OK** butt
 | Open: does not parse or does not load | Could not open "<name>": <the patch error, with line when known>. The current patch is unchanged. |
 | Open: larger than 64 MB | Could not open the patch: <path>: the file is larger than 64 MB. The current patch is unchanged. *Why a limit:* audio is in files of its own, so a patch is text only. |
 | Open: opens, but would be larger than 64 MB when saved | The patch opens, and a warning says: the patch is too large to save, because its file would be larger than 64 MB. Make it smaller to save your changes. *Why it can happen:* a file can be written shorter than the app writes it. |
+| Open: audio past a hard limit, or a look at it that takes more than 30 seconds | Could not open "<name>": <the reason>. The current patch is unchanged. The reasons are in [module data](module-data.md#limits). |
+| Save: audio files past their [limit](module-data.md#limits) | Could not save "<name>": its audio files would be larger than 10 MB. Your changes are not saved. Remove some audio, then save again. [Module data](module-data.md#limits) says when. |
 | Save: larger than 64 MB | Could not save "<name>": its file would be larger than 64 MB. Your changes are not saved. The size is checked before any audio is written. Autosave has [its own message](autosave.md#when-a-write-fails). *Why:* what is saved must open again. |
 | Save: cannot write | Could not save "<name>": <system reason>. Your changes are not saved. |
 
-**Audio.** A patch with audio saves it in a folder beside it, before the patch itself ([module data](module-data.md#saving)). When that fails, the save fails: `Could not save "<name>": could not save audio to Song.audio: <reason>.` Nothing of the save is left, and the earlier patch keeps its audio. A save that has to write audio goes on while the player plays and edits. [Module data](module-data.md#a-save-that-waits) says what it does, and what New, Open, and Quit do meanwhile. A file that could not be read and could not be copied along does not fail the save. The status bar says so: `saved /home/ana/Song.ron. Old.audio/a-6-table.1.flac was not copied: <reason>`.
+**Audio.** A patch with audio saves it in a folder beside it, before the patch itself ([module data](module-data.md#saving)). When that fails, the save fails: `Could not save "<name>": could not save audio to Song.audio: <reason>.` Nothing of the save is left, and the earlier patch keeps its audio. A save that has to write audio goes on while the player plays and edits. [Module data](module-data.md#a-save-that-waits) says what it does, and what New, Open, and Quit do meanwhile. A file that could not be read and could not be copied along does not fail the save. The status bar says so: `saved /home/ana/Song.ron. "Old.audio/a-6-table.1.flac" was not copied: <reason>`.
 
 A failed save keeps the unsaved mark. A save writes to a temporary file in the same folder and renames it, so a full disk cannot leave a half-written patch. *Why:* a user's only copy must survive a failed save.
 
@@ -145,6 +153,7 @@ A failed save keeps the unsaved mark. A save writes to a temporary file in the s
 - [ ] Given a clean patch, when a knob turns, then the title shows the mark; when saved, it clears.
 - [ ] Given a saved patch, when an edit is made and undone, then the mark clears.
 - [ ] Given unsaved changes, when New, Open, or window close is chosen, then the question appears; Cancel keeps everything.
+- [x] Given unsaved changes, when a patch is opened, then the question comes after the file is chosen and names both patches. When the file does not open, no question comes (`whole_audio/tests/asked_last.rs`: `each_way_in_asks_last`, `a_patch_that_cannot_open_asks_nothing`).
 - [ ] Given a file that does not parse, when opened, then the message appears and the current patch is unchanged.
 - [ ] Given a read-only target, when saved, then the message appears and the mark stays.
 - [ ] After Open, undo is disabled, and the lights and meters show the new patch (manual check).

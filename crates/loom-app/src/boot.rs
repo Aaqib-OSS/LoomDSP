@@ -2,29 +2,44 @@
 //! and loaded patch for each patch it opens (`docs/design/files.md`,
 //! `docs/design/autosave.md`).
 
+use crate::opening::{Read, Start};
 use crate::session::{self, Started};
-use crate::whole_audio::CheckedLibrary;
 use crate::{
     App, Args, Loaded, Source, alerts, bench, devices, document, files, layout, matrix, pointer, recovery, registry,
     settings, stream,
 };
 use loom_core::{EngineConfig, EngineParts, create_engine};
 use loom_host_desktop::AudioOutput;
-use loom_host_desktop::audio_folder::EncodedAudio;
+use loom_host_desktop::audio_folder::{AudioStore, EncodedAudio};
 use loom_patch::{Hierarchy, Library, Metadata, ModulePath};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 impl App {
     /// Starts the app on the real devices. Tests get the real audio but no
-    /// MIDI inputs, so connected hardware cannot change their results.
-    pub(crate) fn new(args: Args) -> Self {
+    /// MIDI inputs, so connected hardware cannot change their results. It does not
+    /// start to measure a patch that does not open.
+    pub(crate) fn start(args: Args) -> Result<Self, String> {
         #[cfg(test)]
         let host: Rc<dyn devices::Host> = Rc::new(devices::fake::NoMidi);
         #[cfg(not(test))]
         let host: Rc<dyn devices::Host> = Rc::new(devices::System);
-        Self::boot_with(args, host)
+        Self::start_with(args, host)
+    }
+
+    /// [`App::start`], for a run that starts.
+    #[cfg(test)]
+    pub(crate) fn new(args: Args) -> Self {
+        Self::start(args).expect("it starts")
+    }
+
+    /// [`App::start_with`], for a run that starts.
+    #[cfg(test)]
+    pub(crate) fn boot_with(args: Args, host: Rc<dyn devices::Host>) -> Self {
+        Self::start_with(args, host).expect("it starts")
     }
 
     /// Starts as [`App::new`] does, then answers the crash recovery
@@ -41,7 +56,7 @@ impl App {
     /// folder, keeps a copy left by a crash to offer once the window is
     /// open, then opens the patch and the devices (`docs/design/autosave.md`,
     /// `docs/design/preferences.md`).
-    pub(crate) fn boot_with(args: Args, host: Rc<dyn devices::Host>) -> Self {
+    pub(crate) fn start_with(args: Args, host: Rc<dyn devices::Host>) -> Result<Self, String> {
         let (store, mut notes) = settings::open_store(&args.devices);
         let (recent, recent_note) = crate::recent::RecentList::open(store.path());
         notes.extend(recent_note);
@@ -89,34 +104,40 @@ impl App {
             output_safety: args.output_safety.unwrap_or(rig.store.saved().output_safety),
             ..EngineConfig::with_sample_rate(sample_rate)
         };
-        let library = CheckedLibrary::new(rig.library(), None);
-        let empty =
-            || Loaded::read(config, args.test_modules, Source::Empty, &library).expect("an empty patch always loads");
-        let mut loaded = Loaded::read(config, args.test_modules, source, &library).unwrap_or_else(|e| {
-            status = e;
-            empty()
-        });
-        let mut checks = None;
-        if library.needs_check()
-            && let Some(path) = &args.patch
-        {
-            if args.is_unattended() {
-                // Its first command or frame must find the patch.
-                let found = crate::whole_audio::check_now(path, rig.library(), args.test_modules);
-                let library = CheckedLibrary::new(rig.library(), Some(found));
-                let read = Loaded::read(config, args.test_modules, Source::File(path), &library);
-                status.clear();
-                loaded = read.unwrap_or_else(|e| {
-                    status = e;
-                    empty()
-                });
-            } else {
-                // It opens once the audio it links was checked.
-                checks = Some(path.clone());
-                loaded = empty();
-                status.clear();
+        let registry = registry(args.test_modules);
+        let mut first_open = None;
+        let start = match source.read(&rig.library(), args.test_modules) {
+            Ok(Read::Ready(start)) => Ok(start),
+            // Its first command or frame must find the patch.
+            Ok(Read::Patch(read)) if args.is_driven() || args.is_measured() || !read.names_audio() => {
+                let name = read.name();
+                let start = read.open_soon(&registry, sample_rate);
+                start.map_err(|refused| {
+                    let line = refused.line(&name);
+                    // A driven run goes on with an empty patch, so its terminal hears why.
+                    if args.is_driven() && !args.is_measured() {
+                        crate::terminal::line(&line);
+                    }
+                    line
+                })
             }
-        }
+            // It opens once its audio was looked at.
+            Ok(Read::Patch(_)) => {
+                first_open = args.patch.clone();
+                Ok(Start::Empty)
+            }
+            Err(error) => Err(error),
+        };
+        let loaded = start.and_then(|start| Loaded::load(config, args.test_modules, start));
+        let mut loaded = match loaded {
+            Ok(loaded) => loaded,
+            // An empty patch is not what is measured.
+            Err(error) if args.is_measured() => return Err(error),
+            Err(error) => {
+                status = error;
+                Loaded::load(config, args.test_modules, Start::Empty).expect("an empty patch always loads")
+            }
+        };
         loaded.log();
         loaded.audio_store = loaded.audio_store.with_encoded(encoded);
         let (mut app, buffer_note) = Self::assemble_with_startup_note(output, sample_rate, loaded, 1, &args, rig, true);
@@ -135,7 +156,6 @@ impl App {
             app.alerts.error(alerts::Cause::File, status);
         }
         app.run_files.start_autosave(session_folder);
-        let first_open = checks;
         if let Some(path) = &first_open {
             app.open_path(path);
         }
@@ -177,20 +197,27 @@ impl App {
             });
         }
         app.play_module_view(&args);
-        app
+        Ok(app)
     }
 
     /// Sets up a patch restored from a recovery copy (autosave.md, After a
     /// restore): marked unsaved, with its file only if that is unchanged.
-    pub(crate) fn restored(&mut self, state: recovery::FileState, orphan: recovery::Orphan, asked_for: &Source<'_>) {
+    /// `before` knows the audio files of that file as the player pressed Restore.
+    pub(crate) fn restored(
+        &mut self,
+        state: recovery::FileState,
+        orphan: recovery::Orphan,
+        asked_for: &Source<'_>,
+        before: Option<Box<AudioStore>>,
+    ) {
         // A save to the same file may delete what it no longer uses there, when
         // the copy has all of its audio. What it lacks may be in that file's folder only.
         let mut to_check = None;
-        if let recovery::FileState::Unchanged(path) = &state
+        if let recovery::FileState::Unchanged(_) = &state
             && let Some(files) = orphan.files_to_check()
-            && let Ok(patch) = crate::patch_file::load(path)
+            && let Some(before) = before
         {
-            self.session.audio.store.opened_unchecked(&patch, path);
+            self.session.audio.store.opened_unchecked(*before);
             to_check = Some(files);
         }
         self.session.document.restore(state);
@@ -200,7 +227,7 @@ impl App {
         self.alerts.say(match asked_for {
             Source::File(path) => format!(
                 "Restored unsaved changes from {when}. {} was not opened.",
-                files::display_name(Some(path))
+                loom_patch::data::name::quoted(&files::display_name(Some(path)))
             ),
             _ => format!("Restored unsaved changes from {when}."),
         });
@@ -404,44 +431,63 @@ impl Loaded {
         crate::file_commands::join_notes(&self.notes)
     }
 
-    /// Builds an engine and loads a patch into it. On failure nothing else
-    /// is touched, so a failed open leaves the running patch alone. Linked
-    /// sub-patches opened from a file follow the library. Recovery plays
-    /// the embedded copy so the saved sound and wiring survive.
+    /// [`Loaded::load`] of `source`, whose audio is looked at and checked here and
+    /// now: for a run with no window, with nobody to ask.
+    pub(crate) fn read_now(
+        config: EngineConfig,
+        test_modules: bool,
+        source: Source,
+        library: &dyn Library,
+    ) -> Result<Self, String> {
+        let read = match source.read(library, test_modules)? {
+            Read::Ready(start) => return Self::load(config, test_modules, start),
+            Read::Patch(read) => read,
+        };
+        let registry = registry(test_modules);
+        let name = read.name();
+        let start = read.open_now(&registry, config.sample_rate);
+        let start = start.map_err(|refused| refused.line(&name))?;
+        Self::load(config, test_modules, start)
+    }
+
+    /// [`Loaded::read_now`], for tests.
+    #[cfg(test)]
     pub(crate) fn read(
         config: EngineConfig,
         test_modules: bool,
         source: Source,
         library: &dyn Library,
     ) -> Result<Self, String> {
-        let fresh = matches!(source, Source::Empty);
-        let generated = match source {
-            Source::Generated(generate) => Some(generate),
+        Self::read_now(config, test_modules, source, library)
+    }
+
+    /// Builds an engine and loads a patch into it. On failure nothing else
+    /// is touched, so a failed open leaves the running patch alone. Linked
+    /// sub-patches opened from a file follow the library. Recovery plays
+    /// the embedded copy so the saved sound and wiring survive.
+    pub(crate) fn load(config: EngineConfig, test_modules: bool, start: Start) -> Result<Self, String> {
+        let fresh = matches!(start, Start::Empty);
+        let generated = match start {
+            Start::Generated(generate) => Some(generate),
             _ => None,
         };
-        let mut audio_store = loom_host_desktop::audio_folder::AudioStore::default();
-        let (stored, file, stamp) = match source {
-            Source::File(path) => {
-                // Stamp before reading, so a later change is detected.
-                let stamp = recovery::Stamp::of(path);
-                let patch = crate::patch_file::load(path).map_err(|e| e.to_string())?;
-                // As the file names them, before a library item changes that.
-                audio_store.opened(&patch, path);
-                (Some((patch, Some(library))), Some(path.to_path_buf()), stamp)
-            }
-            Source::Recovered(patch) => (Some((*patch, None)), None, None),
-            Source::Module(view) => {
-                let patch = view.patch(test_modules)?;
-                (patch.map(|patch| (patch, None)), None, None)
-            }
-            Source::Empty | Source::Generated(_) => (None, None, None),
-        };
         let registry = registry(test_modules);
+        let mut audio_store = AudioStore::default();
+        let (prepared, file, stamp) = match start {
+            Start::Opening(opening, stamp) => {
+                let file = opening.file().map(Path::to_path_buf);
+                let (prepared, store) = opening
+                    .prepare(Arc::clone(&registry), config)
+                    .map_err(|e| e.to_string())?;
+                audio_store = store;
+                (Some(prepared), file, stamp)
+            }
+            Start::Empty | Start::Generated(_) => (None, None, None),
+        };
         let mut positions = BTreeMap::new();
         let mut sizes = BTreeMap::new();
         let mut original_unknown_positions = BTreeMap::new();
-        let (parts, mut hierarchy, info, notes) = if let Some((patch, library)) = stored {
-            let mut prepared = patch.prepare(registry, config, library).map_err(|e| e.to_string())?;
+        let (parts, mut hierarchy, info, notes) = if let Some(mut prepared) = prepared {
             let size = crate::patch_file::check_size(&prepared.patch);
             if matches!(size, Err(crate::patch_file::PatchFileError::TooLargeToSave)) {
                 prepared.notes.push(loom_patch::LoadWarning::TooLargeToSave);

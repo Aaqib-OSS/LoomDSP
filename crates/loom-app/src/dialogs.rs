@@ -12,9 +12,12 @@
 //! request is dropped. The `winit` shell keeps the window running while one
 //! is open, so a second can be asked meanwhile (plan step 2.2).
 
+use crate::opening::Start;
 use crate::question::AfterDiscard;
 use crate::saving::Target;
+use crate::whole_audio::Opens;
 use crate::{App, Args, Message, Source, files, recovery};
+use loom_host_desktop::audio_folder::AudioStore;
 use loom_patch::Patch;
 use loom_ui::Effects;
 use loom_ui::effect::{Choice, FileRequest, Question};
@@ -194,7 +197,7 @@ impl App {
     /// replaced since: it would write the new patch where the old one was to
     /// go, or credit the wrong patch. Open and the recovery question are let
     /// through: what the player picked to open does not depend on the patch
-    /// that was showing (it still asks first about unsaved changes), and the
+    /// that was showing (unsaved changes are asked about before it opens), and the
     /// recovery answer is itself what replaces the patch.
     pub(crate) fn dialog_answered(&mut self, answer: DialogAnswer) {
         let Some(Pending { waiting, session }) = self.waiting.take() else {
@@ -210,13 +213,7 @@ impl App {
             (Waiting::Open, DialogAnswer::File(path)) => {
                 if let Some(path) = path {
                     self.used_folder_of(&path);
-                    if session == self.session.id && !self.saves.patch_waits() {
-                        self.open_path(&path);
-                    } else {
-                        // Another patch came while the dialog was open, or a
-                        // save that waits: it is asked about first.
-                        self.after_discard(AfterDiscard::OpenPath(path));
-                    }
+                    self.open_path(&path);
                 }
             }
             (Waiting::SaveAs { next }, DialogAnswer::File(path)) => {
@@ -278,27 +275,22 @@ impl App {
     /// The answer to the crash recovery question: the copy opens, or the
     /// patch the command line asked for does (autosave.md, Crash recovery).
     pub(crate) fn recovery_answered(&mut self, offer: RecoveryOffer, choice: recovery::Choice) {
-        let RecoveryOffer { orphan, start, .. } = offer;
+        let RecoveryOffer { orphan, start, found } = offer;
         match choice {
-            recovery::Choice::Restore => match orphan.load() {
-                Ok(patch) => {
-                    let state = orphan.file_state();
-                    // The file is checked after the answer: it can change
-                    // while the question is open.
-                    match self.try_replace(Source::Recovered(Box::new(patch))) {
-                        Ok(skipped_drop) => {
-                            self.restored(state, orphan, &start.source());
-                            if skipped_drop {
-                                self.warn_skipped_drop();
-                            }
-                        }
-                        // A copy that reads but does not load is a failed
-                        // restore too: the orphan is kept, not adopted.
-                        Err(e) => self.restore_failed(&e, &orphan),
-                    }
-                }
-                Err(e) => self.restore_failed(&e, &orphan),
-            },
+            recovery::Choice::Restore => {
+                // As they are now: one that changes while the copy waits is not this
+                // app's to delete.
+                let before = match orphan.file_state() {
+                    recovery::FileState::Unchanged(path) => crate::patch_file::load(&path).ok().map(|patch| {
+                        let mut store = AudioStore::default();
+                        store.opened(&patch, &path);
+                        Box::new(store)
+                    }),
+                    _ => None,
+                };
+                let offer = Box::new(RecoveryOffer { orphan, start, found });
+                self.begin_open(Opens::Copy { offer, before }, true);
+            }
             recovery::Choice::Discard => {
                 if let Err(e) = orphan.discard() {
                     self.alerts.warn(format!("Could not delete the recovery copy: {e}."));
@@ -306,6 +298,41 @@ impl App {
                 self.open_start(&start);
             }
             recovery::Choice::NotNow => self.open_start(&start),
+        }
+    }
+
+    /// Sets up the recovery copy that `offer` was for, in place of the open patch. When it
+    /// was not `replaced`, says why. `before` knows the audio files of the song then.
+    pub(crate) fn copy_opened(
+        &mut self,
+        offer: RecoveryOffer,
+        before: Option<Box<AudioStore>>,
+        replaced: Result<bool, String>,
+    ) -> bool {
+        let RecoveryOffer { orphan, start, .. } = offer;
+        match replaced {
+            Ok(skipped_drop) => {
+                // The file is looked at now: it can change while the copy waits.
+                self.restored(orphan.file_state(), orphan, &start.source(), before);
+                if skipped_drop {
+                    self.warn_skipped_drop();
+                }
+                true
+            }
+            // A copy that reads but does not load is a failed restore too: the orphan
+            // is kept, not adopted.
+            Err(error) => {
+                self.restore_failed(&error, &orphan);
+                false
+            }
+        }
+    }
+
+    /// What goes on after the save that a native dialog is for.
+    pub(crate) fn dialog_next(&self) -> Option<&AfterDiscard> {
+        match &self.waiting.as_ref()?.waiting {
+            Waiting::SaveAs { next } | Waiting::Credit { next, .. } => next.as_ref(),
+            _ => None,
         }
     }
 
@@ -328,8 +355,9 @@ impl App {
     fn open_start(&mut self, start: &StartPatch) {
         match start {
             StartPatch::Empty => {}
-            StartPatch::Generated(_) => {
-                self.replace(start.source());
+            StartPatch::Generated(generate) => {
+                let replaced = self.try_replace_with(Start::Generated(*generate));
+                self.report_replaced(replaced, |_| {});
             }
             StartPatch::File(path) => {
                 self.open_path(path);

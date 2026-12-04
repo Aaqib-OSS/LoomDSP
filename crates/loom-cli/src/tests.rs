@@ -137,13 +137,21 @@ fn a_previously_playing_stream_fails_the_live_rehearsal_when_it_stops() {
     );
 }
 
+/// The patch at `path` with no options.
+pub(crate) fn source(path: &Path) -> PatchArgs {
+    PatchArgs {
+        patch: path.to_path_buf(),
+        library: None,
+    }
+}
+
 /// A stress rehearsal needs a finite rate and enough time to render audio.
 #[test]
 fn an_empty_stress_rehearsal_is_rejected() {
     for (flag, value) in [("--seconds", "0"), ("--seconds", "NaN"), ("--rate", "inf")] {
         assert!(Cli::try_parse_from(["loom", "stress", "test.ron", flag, value]).is_err());
     }
-    let error = stress_offline(Path::new("test.ron"), 0.0001, 20.0, 60, OutputSafety::Off).unwrap_err();
+    let error = stress_offline(&source(Path::new("test.ron")), 0.0001, 20.0, 60, OutputSafety::Off).unwrap_err();
     assert!(error.to_string().contains("shorter than one audio buffer"));
 }
 
@@ -280,7 +288,7 @@ fn markdown_writes_then_checks() {
 #[test]
 fn live_midi_input_updates_a_mapping_in_the_played_patch() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/patches/subtractive.ron");
-    let mut parts = load_engine(&path, EngineConfig::default(), None).unwrap().parts;
+    let mut parts = load_engine(&source(&path), EngineConfig::default()).unwrap().parts;
     let target = ModuleId(4);
     let param = parts
         .controller
@@ -355,4 +363,39 @@ fn every_physical_midi_port_owns_its_notes() {
     assert_eq!(gate(), 1.0);
     keyboards[1].receive(&[0x80, 60, 0]);
     assert_eq!(gate(), 0.0);
+}
+
+/// A run says which modules are silent, as their audio has no room at its rate. It is not
+/// refused, as the rate is the run's and not the patch's (module-data.md, Every way in).
+#[test]
+fn a_run_says_what_is_silent() {
+    let temp = TempDir::new("cli-silent");
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("big.audio")).unwrap();
+    let format = loom_codecs::flac::Format {
+        sample_rate: 8_000,
+        channels: 2,
+        bits: 16,
+    };
+    let mut writer = loom_codecs::flac::Writer::new(format).unwrap();
+    writer.write(&[&[0; 16_000], &[0; 16_000]]).unwrap();
+    std::fs::write(dir.join("big.audio/a.flac"), writer.finish().unwrap()).unwrap();
+    // One file. At 192 kHz its two seconds take 3 MB in each place.
+    let module =
+        |id| format!("(id: {id}, kind: \"test.data@1\", data: {{\"audio\": Buffer(file: \"big.audio/a.flac\")}})");
+    let modules: Vec<String> = (1..=400).map(module).collect();
+    let path = dir.join("big.ron");
+    let text = format!("Patch(version: 1, modules: [{}])", modules.join(", "));
+    std::fs::write(&path, text).unwrap();
+    let registry = || {
+        let mut registry = loom_modules::registry();
+        let modules = Arc::get_mut(&mut registry).unwrap();
+        loom_modules::test_modules::register(modules).unwrap();
+        registry
+    };
+    let config = || EngineConfig::with_sample_rate(192_000.0);
+    let source = source(&path);
+    let (_, lines) = load_with(registry(), &source, config()).unwrap();
+    let silent = "warning: Could not convert the audio of \"Test Data\" for 192 kHz";
+    assert!(lines.iter().any(|line| line.starts_with(silent)), "{lines:?}");
 }

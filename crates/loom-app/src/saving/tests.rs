@@ -53,7 +53,7 @@ fn close(ui: &mut Ui) {
 
 /// Opens a file, as the recent list does.
 fn open(ui: &mut Ui, path: &Path) {
-    ui.app_mut().after_discard(AfterDiscard::OpenPath(path.to_path_buf()));
+    ui.app_mut().open_path(path);
     ui.send(Message::Tick);
 }
 
@@ -120,7 +120,7 @@ fn a_save_writes_the_patch_as_it_is_at_the_end() {
     let path = dir.join("Song.ron");
     let (mut ui, _, held) = song(&dir);
     save_as(&mut ui, Some(path.clone()));
-    assert_eq!(status(&ui), "Saving Song.ron");
+    assert_eq!(status(&ui), "Saving \"Song.ron\"");
     assert_eq!(held.len(), 1);
     edit(&mut ui);
     assert!(ui.app().unsaved() && file(&ui).is_none() && !path.exists());
@@ -175,7 +175,7 @@ fn a_drag_is_waited_for() {
     save_as(&mut ui, Some(path.clone()));
     ui.send(Message::Canvas(CanvasEvent::GestureStart));
     assert!(ui.run_held_work(0));
-    assert_eq!(status(&ui), "Saving Song.ron when the drag ends");
+    assert_eq!(status(&ui), "Saving \"Song.ron\" when the drag ends");
     ui.send(Message::Tick);
     assert!(!path.exists());
     ui.send(Message::Canvas(CanvasEvent::GestureEnd));
@@ -193,7 +193,7 @@ fn a_second_save_joins_the_first() {
     fake::no_dialogs();
     save(&mut ui);
     assert_eq!(held.len(), 1);
-    assert_eq!(status(&ui), "Saving Song.ron");
+    assert_eq!(status(&ui), "Saving \"Song.ron\"");
     finish(&mut ui);
     assert_eq!(file(&ui), Some(&*dir.join("Song.ron")));
 }
@@ -208,13 +208,13 @@ fn save_as_takes_the_place_of_the_first() {
     load_held(&mut ui, &held, &dir, module, 0.5);
     close(&mut ui);
     answer(&mut ui, Answer::Save);
-    assert_eq!(status(&ui), "Saving Song.ron, then quitting");
+    assert_eq!(status(&ui), "Saving \"Song.ron\", then quitting");
     save_as(&mut ui, None);
     assert_eq!(held.len(), 1);
     assert!(ui.app().saves.patch_waits());
 
     save_as(&mut ui, Some(dir.join("Copy.ron")));
-    assert_eq!(status(&ui), "Saving Copy.ron, then quitting");
+    assert_eq!(status(&ui), "Saving \"Copy.ron\", then quitting");
     assert_eq!(held.len(), 2);
     assert!(ui.run_held_work(0), "the first");
     assert_eq!(names(&dir.join("Song.audio")).len(), 1, "nothing of it is left");
@@ -258,10 +258,10 @@ fn cancel_takes_back_what_waited() {
     save_as(&mut ui, Some(dir.join("Song.ron")));
     close(&mut ui);
     answer(&mut ui, Answer::Save);
-    assert_eq!(status(&ui), "Saving Song.ron, then quitting");
+    assert_eq!(status(&ui), "Saving \"Song.ron\", then quitting");
     close(&mut ui);
     answer(&mut ui, Answer::Cancel);
-    assert_eq!(status(&ui), "Saving Song.ron");
+    assert_eq!(status(&ui), "Saving \"Song.ron\"");
     finish(&mut ui);
     assert!(!ui.exited());
 }
@@ -291,7 +291,7 @@ fn save_goes_on_after_the_wait() {
     save_as(&mut ui, Some(dir.join("Other.ron")));
     open(&mut ui, &dir.join("Choir.ron"));
     answer(&mut ui, Answer::Save);
-    assert_eq!(status(&ui), "Saving Other.ron, then opening \"Choir.ron\"");
+    assert_eq!(status(&ui), "Saving \"Other.ron\", then opening \"Choir.ron\"");
     finish(&mut ui);
     assert!(dir.join("Other.ron").is_file());
     assert_eq!(file(&ui), Some(&*dir.join("Choir.ron")));
@@ -301,7 +301,7 @@ fn save_goes_on_after_the_wait() {
     save_as(&mut ui, Some(dir.join("Third.ron")));
     ui.send(Message::File(FileAction::New));
     answer(&mut ui, Answer::Save);
-    assert_eq!(status(&ui), "Saving Third.ron, then opening a new patch");
+    assert_eq!(status(&ui), "Saving \"Third.ron\", then opening a new patch");
     finish(&mut ui);
     assert!(dir.join("Third.ron").is_file());
     assert_eq!(file(&ui), None);
@@ -413,33 +413,32 @@ fn a_save_that_fails_says_what_did_not_happen() {
     }
 }
 
-/// The Open dialog and an example wait for a save too, and the messages name them.
+/// An example, and a patch that has no file yet, wait for a save too, and the messages
+/// name them.
 #[test]
 fn what_has_no_file_waits_too() {
-    let example = || AfterDiscard::Example(Box::new(Patch::from_ron("Patch(version: 1)").unwrap()));
-    for (next, saving, failed_end) in [
-        (AfterDiscard::OpenDialog, "then opening a patch", "No patch was opened."),
-        (example(), "then opening an example", "The example was not opened."),
-    ] {
-        for fails in [false, true] {
-            let dir = TempDir::new("wait-no-file");
-            let (mut ui, _, _held) = song(&dir);
-            save_as(&mut ui, Some(dir.join("Song.ron")));
-            ui.app_mut().after_discard(next.clone());
-            ui.send(Message::Tick);
-            answer(&mut ui, Answer::Save);
-            assert_eq!(status(&ui), format!("Saving Song.ron, {saving}"));
-            if fails {
-                std::fs::write(dir.join("Song.audio"), "in the way").unwrap();
-                finish(&mut ui);
-                let said = failed(&mut ui);
-                assert!(said.ends_with(failed_end), "{said}");
-                assert!(ui.app().unsaved());
-            } else {
-                fake::answer_open(None);
-                finish(&mut ui);
-                assert!(dir.join("Song.ron").is_file());
-            }
+    for fails in [false, true] {
+        let dir = TempDir::new("wait-no-file");
+        let (mut ui, _, _held) = song(&dir);
+        save_as(&mut ui, Some(dir.join("Song.ron")));
+        let example = Patch::from_ron("Patch(version: 1, metadata: (name: \"Drone\"))").unwrap();
+        ui.app_mut()
+            .begin_open(crate::whole_audio::Opens::Example(Box::new(example)), true);
+        let asked = ui.app().overlays.question.as_ref().unwrap().model().title;
+        assert_eq!(asked, "Save changes to \"Untitled\" before opening \"Drone\"?");
+        ui.send(Message::Tick);
+        answer(&mut ui, Answer::Save);
+        assert_eq!(status(&ui), "Saving \"Song.ron\", then opening an example");
+        if fails {
+            std::fs::write(dir.join("Song.audio"), "in the way").unwrap();
+            finish(&mut ui);
+            let said = failed(&mut ui);
+            assert!(said.ends_with("\"Drone\" was not opened."), "{said}");
+            assert!(ui.app().unsaved());
+        } else {
+            finish(&mut ui);
+            assert!(dir.join("Song.ron").is_file());
+            assert_eq!(ui.app().session.document.name(), "Drone");
         }
     }
 }
@@ -528,12 +527,15 @@ fn lost_files_are_said() {
     let name = |number: u32| format!("a-{}-audio.{number}.flac", module.0);
     std::fs::remove_file(folder.join(name(1))).unwrap();
     save(&mut ui);
-    assert_eq!(status(&ui), "Saving Song.ron");
+    assert_eq!(status(&ui), "Saving \"Song.ron\"");
     assert_eq!(held.len(), 1);
     finish(&mut ui);
     assert_eq!(
         status(&ui),
-        format!("Saved Song.ron. {} was missing, so it was written again.", name(1))
+        format!(
+            "Saved \"Song.ron\". \"{}\" was missing, so it was written again.",
+            name(1)
+        )
     );
     assert_eq!(ui.app().alerts.severity(), alerts::Severity::Warning);
     assert_eq!(names(&folder), [name(1)]);
@@ -544,7 +546,7 @@ fn lost_files_are_said() {
     assert_eq!(
         status(&ui),
         format!(
-            "Saved Song.ron. Another program changed {}, so this patch keeps its audio in {}.",
+            "Saved \"Song.ron\". Another program changed \"{}\", so this patch keeps its audio in \"{}\".",
             name(1),
             name(2)
         )
@@ -692,7 +694,7 @@ fn saves_to_the_library_go_in_order() {
     let (mut ui, held) = with_subpatch(&dir);
     let (first, second) = (dir.join("First.ron"), dir.join("Second.ron"));
     to_library(&mut ui, first.clone());
-    assert_eq!(status(&ui), "Saving Sampler");
+    assert_eq!(status(&ui), "Saving \"Sampler\"");
     let module = sampler(ui.app());
     load_held(&mut ui, &held, &dir, module, 0.5);
     to_library(&mut ui, second.clone());
@@ -775,7 +777,7 @@ fn quit_waits_for_the_library() {
     finish(&mut ui);
     to_library(&mut ui, dir.join("First.ron"));
     close(&mut ui);
-    assert_eq!(status(&ui), "Saving Sampler, then quitting");
+    assert_eq!(status(&ui), "Saving \"Sampler\", then quitting");
     assert!(!ui.exited());
     close(&mut ui);
     let model = ui.app().overlays.question.as_ref().unwrap().model();
@@ -784,12 +786,12 @@ fn quit_waits_for_the_library() {
     assert_eq!(model.buttons, ["cancel", "quit-anyway"]);
     assert_eq!((model.highlight, model.primary), ("cancel", "cancel"));
     answer(&mut ui, Answer::Cancel);
-    assert_eq!(status(&ui), "Saving Sampler");
+    assert_eq!(status(&ui), "Saving \"Sampler\"");
     // Escape is Cancel.
     close(&mut ui);
     close(&mut ui);
     ui.send(Message::Question(QuestionMessage::Escape));
-    assert_eq!(status(&ui), "Saving Sampler");
+    assert_eq!(status(&ui), "Saving \"Sampler\"");
     assert!(!ui.exited());
 
     close(&mut ui);
@@ -894,8 +896,9 @@ fn loads_of_the_opened_patch_do_not_count() {
 
     let mut ui = Ui::with_app(app);
     let held = hold_work();
-    assert!(ui.app_mut().open_path(&path));
+    ui.app_mut().open_path(&path);
     ui.send(Message::Tick);
+    assert!(ui.run_held_work(0), "the look");
     assert_eq!(held.len(), 1, "one load at a time");
     let copy = dir.join("Copy.ron");
     save_as(&mut ui, Some(copy.clone()));
@@ -1250,7 +1253,7 @@ fn a_file_picked_during_a_save_asks() {
     ui.send(Message::Dialog(DialogAnswer::File(Some(choir.clone()))));
     assert!(ui.app().saves.patch_waits());
     answer(&mut ui, Answer::Save);
-    assert_eq!(status(&ui), "Saving Song.ron, then opening \"Choir.ron\"");
+    assert_eq!(status(&ui), "Saving \"Song.ron\", then opening \"Choir.ron\"");
     finish(&mut ui);
     assert!(dir.join("Song.ron").is_file());
     assert_eq!(file(&ui), Some(&*choir));
@@ -1275,4 +1278,29 @@ fn work_that_panics_fails_the_save() {
     finish(&mut ui);
     assert_eq!(status(&ui), format!("saved {}", path.display()));
     assert!(path.is_file());
+}
+
+/// A save whose files would be larger than those of one patch is refused, and
+/// says what helps. With less audio it works.
+#[test]
+fn a_save_of_too_much_audio_says_what_helps() {
+    let dir = TempDir::new("wait-too-much");
+    let path = dir.join("Song.ron");
+    let (mut ui, _, _held) = song(&dir);
+    let usual = std::mem::replace(&mut ui.app_mut().session.audio.store.limits.files, 1);
+    save_as(&mut ui, Some(path.clone()));
+    finish(&mut ui);
+    let most = loom_host_desktop::audio_file::size_text(loom_host_desktop::audio_file::FILES);
+    assert_eq!(
+        failed(&mut ui),
+        format!(
+            "Could not save \"Song.ron\": its audio files would be larger than {most}. \
+             Your changes are not saved. Remove some audio, then save again."
+        )
+    );
+    assert!(!path.exists() && !dir.join("Song.audio").exists());
+    ui.app_mut().session.audio.store.limits.files = usual;
+    save_as(&mut ui, Some(path.clone()));
+    finish(&mut ui);
+    assert_eq!(status(&ui), format!("saved {}", path.display()));
 }

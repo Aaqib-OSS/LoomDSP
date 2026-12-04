@@ -15,12 +15,13 @@ fn a_missing_file_does_not_hide_a_load_warning() {
     let refused = "modules: [PatchModule(id: 9, kind: \"test.data@1\", data: {\"audio\": Buffer(file: \"../x.wav\")}),";
     std::fs::write(&path, text.replacen("modules: [", refused, 1)).unwrap();
     let mut app = app();
-    assert!(app.open_path(&path), "{}", app.alerts.status());
+    app.open_path(&path);
     let _ = app.send(AppMessage::Tick);
+    assert_eq!(app.session.document.file(), Some(&*path), "{}", app.alerts.status());
     let status = app.alerts.status().to_string();
     assert!(status.contains("Saving the patch loses it"), "{status}");
     assert!(
-        status.ends_with("Missing audio for \"Test Data 6\": Song.audio/a-6-audio.1.flac"),
+        status.ends_with("Missing audio for \"Test Data 6\": \"Song.audio/a-6-audio.1.flac\""),
         "{status}"
     );
     assert_eq!(app.alerts.severity(), Severity::Warning);
@@ -36,12 +37,13 @@ fn slice_points_left_out_are_said_on_open() {
     assert!(text.contains(name), "{text}");
     std::fs::write(&path, text.replace(name, &format!("{name}, slices: [10, 9000000]"))).unwrap();
     let mut app = app();
-    assert!(app.open_path(&path), "{}", app.alerts.status());
+    app.open_path(&path);
     let _ = app.send(AppMessage::Tick);
+    assert_eq!(app.session.document.file(), Some(&*path), "{}", app.alerts.status());
     let opened = format!("opened {}", path.display());
     assert_eq!(
         app.alerts.status(),
-        format!("{opened}. Song.audio/a-6-audio.1.flac: 1 slice point was left out")
+        format!("{opened}. \"Song.audio/a-6-audio.1.flac\": 1 slice point was left out")
     );
     assert_eq!(app.alerts.severity(), Severity::Warning);
     assert_eq!(buffer(&app, ModuleId(6), 0).unwrap().source_slices(), [10]);
@@ -65,8 +67,12 @@ fn opening_says_when_the_audio_is_in() {
     let mut ui = Ui::with_app(app());
     let opened = format!("opened {}", path.display());
     let app = ui.app_mut();
-    assert!(app.open_path(&path));
-    let jobs = held_work(app, AppMessage::Tick);
+    app.open_path(&path);
+    let look = held_work(app, AppMessage::Tick).remove(0);
+    let (sender, looked) = std::sync::mpsc::channel();
+    look.run(&loom_ui::Waker::new(sender, Arc::new(|| {})));
+    let mut jobs = held_work(app, looked.recv().unwrap());
+    jobs.extend(held_work(app, AppMessage::Tick));
     assert_eq!(spoken(&mut ui).unwrap().0, format!("{opened}. Loading audio"));
     run(ui.app_mut(), jobs);
     assert_eq!(spoken(&mut ui).unwrap().0, format!("{opened}. Audio loaded"));
@@ -83,10 +89,13 @@ fn a_screen_reader_hears_a_load() {
     let mut numbers = Vec::new();
     for _ in 0..2 {
         let jobs = start_load(ui.app_mut(), module, 0, &kick(&dir));
-        assert_eq!(spoken(&mut ui).unwrap().0, "Loading kick.wav");
+        assert_eq!(spoken(&mut ui).unwrap().0, "Loading \"kick.wav\"");
         run(ui.app_mut(), jobs);
         let (text, number) = spoken(&mut ui).unwrap();
-        assert_eq!(text, "Loaded kick.wav into Test Data: 1.20 s, stereo, kept as 24 bits");
+        assert_eq!(
+            text,
+            "Loaded \"kick.wav\" into \"Test Data\": 1.20 s, stereo, kept as 24 bits"
+        );
         numbers.push(number);
     }
     assert_ne!(numbers[0], numbers[1], "the same words are spoken again");
@@ -144,14 +153,17 @@ fn a_failed_load_is_said_beside_the_next() {
     let waits = start_load(&mut app, module, 1, &kick(&dir));
     assert!(waits.is_empty(), "one at a time");
     run(&mut app, jobs);
-    let failed = "Could not load bad.wav: it is not an audio file LoomDSP can read; use FLAC, or WAV with 8 to 32 bits or 32-bit float";
+    let failed = "Could not load \"bad.wav\": it is not an audio file LoomDSP can read; use FLAC, or WAV with 8 to 32 bits or 32-bit float";
     let status = app.alerts.status().to_string();
-    assert!(status.starts_with(&format!("{failed}. Loaded kick.wav")), "{status}");
+    assert!(
+        status.starts_with(&format!("{failed}. Loaded \"kick.wav\"")),
+        "{status}"
+    );
     assert_eq!(app.alerts.severity(), Severity::Warning);
     // The next one on its own has the line to itself.
     load(&mut app, module, 1, &kick(&dir));
     assert!(
-        app.alerts.status().starts_with("Loaded kick.wav"),
+        app.alerts.status().starts_with("Loaded \"kick.wav\""),
         "{}",
         app.alerts.status()
     );

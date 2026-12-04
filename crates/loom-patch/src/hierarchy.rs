@@ -59,9 +59,9 @@ mod surfaces;
 mod sync;
 mod unflatten;
 pub use slots::{
-    CopyFade, Emptied, Fading, Hidden, MadeSlot, SLOT_GONE_TEXT, SlotState, StoredPart, Swapped, added_slot_text,
-    expose_role_only_text, fade_law, fade_law_value, made_slot_text, make_slot_label, no_part_text, removed_part_text,
-    swapped_text, too_many_modules_text,
+    CopyFade, Emptied, Fading, HeldEntry, Hidden, MadeSlot, SLOT_GONE_TEXT, SlotState, StoredPart, Swapped,
+    added_slot_text, expose_role_only_text, fade_law, fade_law_value, made_slot_text, make_slot_label, no_part_text,
+    removed_part_text, swapped_text, too_many_modules_text,
 };
 pub use surfaces::SurfaceMap;
 use surfaces::{Stamped, Surfaces};
@@ -686,6 +686,17 @@ impl Hierarchy {
         // The restored overlay was never synced against this graph.
         self.synced_revision = SyncMark(None);
         self.ids.reserve_id(ModuleId(next.saturating_sub(1)));
+    }
+
+    /// Gives the part at `path` and all in it the ids they have in `side`, so a part
+    /// that undo or redo puts back is what the step knows. The table here may not
+    /// know them: it goes back with each step (undo.md, rule 5).
+    pub fn take_ids(&mut self, side: &Hierarchy, path: &ModulePath) {
+        let of_part = side.ids.paths().filter(|(at, _)| at.starts_with(path));
+        for (at, id) in of_part.filter(|(at, _)| !at.is_implied()) {
+            // An id that another path has stays there.
+            let _ = self.ids.reserve(at.clone(), id);
+        }
     }
 }
 

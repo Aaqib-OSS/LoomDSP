@@ -158,7 +158,7 @@ fn a_copy_of_too_much_audio_leaves_it_out() {
     app.session.selection = [module.0, copy].into();
     taken(&mut app, App::copy);
     assert_eq!(app.alerts.status(), "Copied 2 modules");
-    assert_eq!(crate::clipboard::Copied::default().most, 256 << 20);
+    assert_eq!(crate::clipboard::Copied::default().most, 256_000_000);
     app.copied.most = size - 1;
     let text = taken(&mut app, App::copy);
     assert_eq!(
@@ -180,13 +180,13 @@ fn a_copy_past_the_limits_is_refused() {
     let dir = TempDir::new("audio-copy-full");
     let (mut app, module) = app_with_module();
     load(&mut app, module, 0, &kick(&dir));
-    let bytes = buffer(&app, module, 0).unwrap().bytes();
+    let bytes = buffer(&app, module, 0).unwrap().bytes() as u64;
     app.session.selection = [module.0].into();
     let text = taken(&mut app, App::copy);
     let before = app.current_patch();
     let step = undo_name(&app);
-    app.session.audio.most = Room { seconds: 2.0, bytes };
-    let full = "the patch would hold more than 30 minutes of audio";
+    hold_at_most(&mut app, stereo_seconds(2.0));
+    let full = Limit::Memory;
     app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text.clone()));
     assert_eq!(app.alerts.status(), format!("Cannot paste: {full}"));
     app.duplicate();
@@ -194,20 +194,44 @@ fn a_copy_past_the_limits_is_refused() {
     assert_eq!(app.current_patch(), before);
     assert_eq!(undo_name(&app), step);
 
-    // A place that shares audio takes no more memory. Other audio does.
-    app.session.audio.most.seconds = 60.0;
+    // No more files fit. A copy is written as a file of its own.
+    hold_at_most(&mut app, stereo_seconds(60.0));
+    let usual = app.session.audio.store.limits.files;
+    app.session.audio.store.limits.files = app.audio_count().amounts.files;
+    let full = Limit::Files;
+    app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text.clone()));
+    assert_eq!(app.alerts.status(), format!("Cannot paste: {full}"));
+    app.duplicate();
+    assert_eq!(app.alerts.status(), format!("Cannot duplicate: {full}"));
+    assert_eq!(app.current_patch(), before);
+    assert_eq!(undo_name(&app), step);
+    app.session.audio.store.limits.files = usual;
+
+    // Each place takes its memory, also one that shares audio.
+    hold_at_most(&mut app, 2 * bytes - 1);
+    app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text.clone()));
+    assert_eq!(app.alerts.status(), format!("Cannot paste: {}", Limit::Memory));
+    hold_at_most(&mut app, 2 * bytes);
     paste(&mut app, &text);
     assert_eq!(app.alerts.status(), "Pasted Test Data");
     assert!(app.replace(Source::Empty));
-    app.session.audio.most = Room {
-        seconds: 60.0,
-        bytes: bytes - 1,
-    };
+    app.session.audio.store.limits.places = 0;
     app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text));
-    assert_eq!(
-        app.alerts.status(),
-        "Cannot paste: the patch would hold more than 1 GB of audio"
-    );
+    assert_eq!(app.alerts.status(), format!("Cannot paste: {}", Limit::Places));
+}
+
+/// Text larger than any patch file is refused before it is parsed, and the patch is
+/// unchanged.
+#[test]
+fn a_paste_of_too_much_text_is_refused() {
+    let (mut app, _) = app_with_module();
+    let before = app.current_patch();
+    let most = loom_host_desktop::patch_file::MAX_PATCH_BYTES as usize;
+    let text = " ".repeat(most + 1);
+    app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text));
+    let said = format!("Cannot paste: the text is larger than {} MB.", most >> 20);
+    assert_eq!(app.alerts.status(), said);
+    assert_eq!(app.current_patch(), before);
 }
 
 /// Audio that is not in memory, such as a file that did not load, has no place
@@ -348,7 +372,7 @@ fn a_sub_patch_is_copied_with_its_audio() {
     let text = taken(&mut app, App::copy);
     paste(&mut app, &text);
     assert_eq!(with_audio(&app), 3);
-    app.session.audio.most.seconds = 4.0;
+    hold_at_most(&mut app, stereo_seconds(4.0));
     app.paste(Point::new(0.0, 0.0), ClipboardText::Text(text));
     assert!(
         app.alerts.status().starts_with("Cannot paste: "),

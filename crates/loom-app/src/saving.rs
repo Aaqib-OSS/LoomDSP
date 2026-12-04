@@ -9,7 +9,7 @@
 
 use crate::clipboard::Copied;
 use crate::control::Call;
-use crate::question::{AfterDiscard, Kind, Question};
+use crate::question::{AfterDiscard, Kind, Opened, Question};
 use crate::undo::History;
 use crate::whole_audio::Edits;
 use crate::{App, Message, alerts, files};
@@ -207,6 +207,11 @@ impl Saves {
         self.patch.is_some()
     }
 
+    /// What goes on after the save of the patch that waits.
+    pub(crate) fn next(&self) -> Option<&AfterDiscard> {
+        self.patch.as_ref()?.next.as_ref()
+    }
+
     /// Whether a save to the library that waits will write the file at `path`.
     pub(crate) fn library_writes(&self, path: &Path) -> bool {
         self.library.iter().any(|save| may_be_same(&save.target.path, path))
@@ -270,21 +275,21 @@ impl Saves {
     }
 }
 
-/// The name of the file at `path`, for a message.
+/// The name of the file at `path`, in quotes, for a message.
 fn file_name(path: &Path) -> String {
-    name::shown(&files::display_name(Some(path)))
+    name::quoted(&files::display_name(Some(path)))
 }
 
 /// What waits for a save, as the status bar says it.
 fn then_what(next: &AfterDiscard) -> String {
     match next {
         AfterDiscard::New => "opening a new patch".to_string(),
-        AfterDiscard::OpenDialog => "opening a patch".to_string(),
-        AfterDiscard::OpenPath(path) | AfterDiscard::OpenDropped { path, .. } => {
-            format!("opening \"{}\"", file_name(path))
-        }
         AfterDiscard::Close => "quitting".to_string(),
-        AfterDiscard::Example(_) => "opening an example".to_string(),
+        AfterDiscard::Open { name, what, .. } => match what {
+            Opened::Patch => format!("opening {}", name::quoted(name)),
+            Opened::Example => "opening an example".to_string(),
+            Opened::Copy => "restoring the unsaved changes".to_string(),
+        },
     }
 }
 
@@ -292,12 +297,8 @@ fn then_what(next: &AfterDiscard) -> String {
 fn not_done(next: &AfterDiscard) -> String {
     match next {
         AfterDiscard::New => "No new patch was opened.".to_string(),
-        AfterDiscard::OpenDialog => "No patch was opened.".to_string(),
-        AfterDiscard::OpenPath(path) | AfterDiscard::OpenDropped { path, .. } => {
-            format!("\"{}\" was not opened.", file_name(path))
-        }
         AfterDiscard::Close => "LoomDSP did not quit.".to_string(),
-        AfterDiscard::Example(_) => "The example was not opened.".to_string(),
+        AfterDiscard::Open { name, what, .. } => what.not_opened(name),
     }
 }
 
@@ -307,8 +308,8 @@ fn said_of_lost(saved: &Saved) -> Vec<String> {
         [] => None,
         [(old, new)] => Some(format!(
             "Another program changed {}, so this patch keeps its audio in {}.",
-            name::shown(old),
-            name::shown(new)
+            name::quoted(old),
+            name::quoted(new)
         )),
         several => Some(format!(
             "Another program changed {} audio files, so this patch keeps its audio in new files.",
@@ -317,7 +318,7 @@ fn said_of_lost(saved: &Saved) -> Vec<String> {
     };
     let missing = match saved.missing.as_slice() {
         [] => None,
-        [file] => Some(format!("{} was missing, so it was written again.", name::shown(file))),
+        [file] => Some(format!("{} was missing, so it was written again.", name::quoted(file))),
         several => Some(format!(
             "{} audio files were missing, so they were written again.",
             several.len()
@@ -411,6 +412,14 @@ impl App {
         if self.saves.patch_waits() {
             self.saves.stop_patch();
             self.unsay_saving();
+        }
+    }
+
+    /// The patch that was to open after the save does not any more. The save goes on.
+    pub(crate) fn forget_open_after_save(&mut self) {
+        if let Some(save) = &mut self.saves.patch {
+            save.next = None;
+            self.say_saving();
         }
     }
 
@@ -517,15 +526,17 @@ impl App {
             Some(Ok(ready)) => {
                 // What is typed has no place to go to after these.
                 if goes.next.is_some() && !self.ready_to_save() {
-                    let not_done = goes.next.as_ref().map(not_done).unwrap_or_default();
-                    self.alerts.warn_after(&not_done);
+                    if let Some(next) = &goes.next {
+                        self.alerts.warn_after(&not_done(next));
+                        self.open_not_done(next);
+                    }
                     self.answer_saved(goes.calls, false);
                     return;
                 }
                 self.go_on_saving(goes, ready);
             }
             Some(Err(WorkError::Failed(error))) => {
-                self.save_failed(goes, &format!("{error}. Your changes are not saved."));
+                self.save_failed(goes, &not_saved(&error));
             }
             // Its answer was asked for, so it was not stopped.
             Some(Err(WorkError::Stopped)) | None => self.answer_saved(goes.calls, false),
@@ -538,7 +549,7 @@ impl App {
         self.close_part_authors_edit();
         let patch = self.current_patch();
         if let Err(error) = crate::patch_file::check_size(&patch) {
-            return self.save_failed(goes, &format!("{error}. Your changes are not saved."));
+            return self.save_failed(goes, &not_saved(&error));
         }
         if goes.target.changed() {
             return self.save_failed(goes, &format!("{CHANGED}. Save again."));
@@ -576,7 +587,7 @@ impl App {
         let write = |patch: &Patch| crate::patch_file::save(patch, &path);
         let saved = match store.save_ready(patch.clone(), &path, ready, write) {
             Ok(saved) => saved,
-            Err(error) => return self.save_failed(goes, &format!("{error}. Your changes are not saved.")),
+            Err(error) => return self.save_failed(goes, &not_saved(&error)),
         };
         self.checks.saved();
         self.wrote(&path, goes.order);
@@ -619,9 +630,10 @@ impl App {
 
     /// Says why the patch was not saved, and what did not go on then.
     fn save_failed(&mut self, goes: Goes, why: &str) -> Written {
-        let mut message = format!("Could not save \"{}\": {why}", file_name(&goes.target.path));
+        let mut message = format!("Could not save {}: {why}", file_name(&goes.target.path));
         if let Some(next) = &goes.next {
             message = format!("{message} {}", not_done(next));
+            self.open_not_done(next);
         }
         self.show_error(&message);
         self.alerts.error(alerts::Cause::File, message);
@@ -636,7 +648,7 @@ impl App {
         let left = saved
             .left_behind
             .iter()
-            .map(|left| format!("{} was not copied: {}", name::shown(&left.file), left.reason));
+            .map(|left| format!("{} was not copied: {}", name::quoted(&left.file), left.reason));
         let left = left.collect::<Vec<String>>().join("; ");
         let mut said = if lost.is_empty() {
             long.to_string()
@@ -713,7 +725,7 @@ impl App {
         } else {
             ""
         };
-        let said = format!("Saving {}{then}", name::shown(&save.name));
+        let said = format!("Saving {}{then}", name::quoted(&save.name));
         self.announce_saving(said);
     }
 
@@ -793,7 +805,7 @@ impl App {
                             self.checks.saved();
                             self.wrote(&path, save.order);
                             self.alerts.clear(alerts::Cause::File);
-                            let short = format!("Saved {}", name::shown(&save.name));
+                            let short = format!("Saved {}", name::quoted(&save.name));
                             let name = name::shown(&save.name);
                             let long = format!("saved {name} to {}", visible(&path.display().to_string()));
                             self.say_saved(&short, &long, &saved, before.is_some());
@@ -934,6 +946,15 @@ struct Goes {
     order: u64,
     /// How many rounds came before the last one, when there was one.
     before: Option<u8>,
+}
+
+/// Why a patch is not saved, and what the player can do.
+fn not_saved(error: &PatchFileError) -> String {
+    let what_helps = match error {
+        PatchFileError::AudioTooLarge => " Remove some audio, then save again.",
+        _ => "",
+    };
+    format!("{error}. Your changes are not saved.{what_helps}")
 }
 
 #[cfg(test)]

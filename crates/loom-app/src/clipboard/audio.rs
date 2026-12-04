@@ -5,7 +5,8 @@
 //! token that no other copy has, in this run of the app or in another, and a
 //! paste of text with that token gets the audio back.
 
-use loom_core::{Buffer, Graph, Registry};
+use loom_core::Buffer;
+use loom_host_desktop::audio_file::MB;
 use loom_host_desktop::audio_folder::EncodedAudio;
 use loom_patch::{LoadedAudio, Patch};
 use std::collections::BTreeMap;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Most audio that a copy keeps in memory, in bytes.
-const MOST_COPIED: usize = 256 << 20;
+const MOST_COPIED: usize = 256 * MB as usize;
 
 /// A trailing RON comment names the audio that goes with the text.
 pub(super) const COMMENT: &str = "// LoomDSP audio: ";
@@ -50,7 +51,13 @@ pub struct CopiedAudio {
 impl CopiedAudio {
     /// The audio that `patch` has in memory, when it has some.
     pub(super) fn of(patch: &mut Patch) -> Option<Self> {
-        let audio = patch.loaded_audio();
+        let mut audio = patch.loaded_audio();
+        // What was made of it for a rate would take memory that nothing counts.
+        for LoadedAudio { audio, .. } in &mut audio {
+            if audio.is_converted() {
+                *audio = Arc::new(audio.unconverted());
+            }
+        }
         (!audio.is_empty()).then(|| Self { token: token(), audio })
     }
 
@@ -71,36 +78,6 @@ impl CopiedAudio {
     /// Which copy this is, for what must be done again after another one.
     pub fn token(&self) -> &str {
         &self.token
-    }
-
-    /// Takes the handles that `graph` has on the same audio, for slots with the
-    /// same limits: after a sample rate change, the ones here are for the old rate,
-    /// and each paste would be converted into memory of its own.
-    pub fn share_with(&mut self, graph: &Graph, registry: &Registry) {
-        let live: Vec<_> = graph
-            .nodes()
-            .flat_map(|(_, node)| {
-                let slots = node.descriptor.data.iter().enumerate();
-                slots.filter_map(|(index, spec)| Some((spec.kind, node.data(index)?.buffer()?)))
-            })
-            .collect();
-        for LoadedAudio { place, kind, audio, .. } in &mut self.audio {
-            let kind = place.held.as_ref().unwrap_or(kind);
-            let Ok(descriptor) = registry.resolve(kind) else {
-                continue;
-            };
-            let Some(index) = descriptor.data_index(&place.slot) else {
-                continue;
-            };
-            let same = live.iter().find(|(kind, live)| {
-                *kind == descriptor.data[index].kind
-                    && live.same_source(audio)
-                    && live.source_slices() == audio.source_slices()
-            });
-            if let Some((_, live)) = same {
-                *audio = Arc::clone(live);
-            }
-        }
     }
 
     /// The last line of the copied text.

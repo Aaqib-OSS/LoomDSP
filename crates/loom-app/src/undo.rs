@@ -839,10 +839,11 @@ pub(crate) fn apply_fills(
     let to = if forward { after } else { before };
     for (slot, _, want) in swaps(step, forward) {
         let Some(lid) = want else { continue };
-        let level = to.level_of(slot);
-        let Some(id) = to.ids().get(&level.child(lid)) else {
+        let path = to.level_of(slot).child(lid);
+        let Some(id) = to.ids().get(&path) else {
             continue;
         };
+        hierarchy.take_ids(to, &path);
         let state = step
             .modules
             .get(&id.0)
@@ -860,15 +861,18 @@ pub(crate) fn apply_fills(
                 let changes: Vec<(usize, f32)> = state.params.iter().copied().enumerate().collect();
                 controller.set_params(id, &changes)?;
                 controller.set_raw_data(id, state.raw_data.clone())?;
+                // What the part had while it was held stays, as it is converted.
+                let held = controller.graph().node(id).map(data_of).unwrap_or_default();
                 let data = state.data.iter().cloned().enumerate();
-                controller.set_data_all(data.map(|(index, data)| (id, index, data)).collect())?;
+                let changed = data.filter(|(index, value)| held.get(*index) != Some(value));
+                controller.set_data_all(changed.map(|(index, data)| (id, index, data)).collect())?;
             }
             None => {
                 // A sub-patch part: held whole in the live hierarchy, put
                 // back at the level id it had, so its inner modules take
                 // their old flat ids.
                 let key = to
-                    .key_at(&level.child(lid))
+                    .key_at(&path)
                     .ok_or_else(|| {
                         loom_patch::PatchError::SlotEdit(
                             "the step's part is neither a module nor a sub-patch".to_string(),

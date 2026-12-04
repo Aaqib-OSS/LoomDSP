@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio_file::{FILES, ORIGINALS};
 use loom_codecs::flac::{Format, Writer};
 use loom_test::TempDir;
 use std::cell::Cell;
@@ -58,7 +59,7 @@ fn check(check: &mut AudioCheck, file: Vec<u8>, size: u64) -> (Result<(), LoadEr
         read: &read,
         panics: false,
     };
-    let found = check.read_all(file, size);
+    let found = check.read_all(file, size).map(drop);
     (found, read.get())
 }
 
@@ -95,29 +96,36 @@ fn only_a_whole_file_has_audio() {
     assert!(!check.is_whole(folder(&good).path(), "../a.flac"));
 }
 
-/// A file that states more than the 30 minutes a patch holds, at its own rate, or
-/// more than its bytes can hold, is refused before any of its frames is read.
+/// A file that states more audio than fits in memory, or more than its bytes can
+/// hold, is refused before any of its frames is read. There is no limit on length:
+/// the memory for originals refuses a small file that states hours.
 #[test]
 fn a_claim_past_the_room_is_not_read() {
-    // Enough bytes to hold any claim.
-    let size = 100_000_000;
-    let just_the_start = |claim: u64, size: u64, refused: LoadError| {
+    let just_the_start = |claim: u64, size: Option<u64>, refused: LoadError| {
         let file = claiming(flac(8_000, 40_000), claim);
+        let size = size.unwrap_or(file.len() as u64);
         let (found, read) = check(&mut AudioCheck::default(), file.clone(), size);
         assert_eq!(found, Err(refused));
-        assert!(read <= 8_192 + 4 && file.len() > 60_000, "{read} bytes");
+        assert!(
+            read <= 8_192 + 4 && (60_000..100_000).contains(&file.len()),
+            "{read} bytes"
+        );
     };
-    just_the_start((1 << 36) - 1, size, LoadError::PatchFull);
-    just_the_start(1_801 * 8_000, size, LoadError::PatchFull);
-    just_the_start((1 << 36) - 1, 4_000, LoadError::Incomplete);
-    // At a high rate 30 minutes are more than fits in memory.
+    // A file of less than 100 kB that states almost 9 hours of mono at 8 kHz: one
+    // frame more than the memory for originals holds.
+    let hours = ORIGINALS / 4 + 1;
+    assert!(hours / 8_000 > 8 * 3_600);
+    just_the_start(hours, None, LoadError::NoRoom(Limit::Memory));
+    just_the_start((1 << 36) - 1, Some(4_000), LoadError::Incomplete);
+    // At a high rate, less than an hour is more than fits in memory.
+    let size = FILES;
     let file = claiming(flac(384_000, 40_000), 1_700 * 384_000);
     let (found, read) = check(&mut AudioCheck::default(), file, size);
-    assert_eq!(found, Err(LoadError::MemoryFull));
+    assert_eq!(found, Err(LoadError::NoRoom(Limit::Memory)));
     assert!(read <= 8_192 + 4, "{read} bytes");
     // A file that is itself too large is not read at all.
-    let (found, read) = check(&mut AudioCheck::default(), flac(8_000, 100), MAX_BYTES as u64 + 1);
-    assert_eq!((found, read), (Err(LoadError::MemoryFull), 0));
+    let (found, read) = check(&mut AudioCheck::default(), flac(8_000, 100), FILES + 1);
+    assert_eq!((found, read), (Err(LoadError::NoRoom(Limit::Files)), 0));
 }
 
 /// All files together have the room of one patch.
@@ -125,18 +133,13 @@ fn a_claim_past_the_room_is_not_read() {
 fn the_files_share_one_room() {
     let file = flac(8_000, 8_000);
     let size = file.len() as u64;
-    let mut seconds = AudioCheck::default();
-    seconds.room.seconds = 2.5;
     let mut memory = AudioCheck::default();
-    memory.room.bytes = 2 * 8_000 * 4 + 1;
-    let mut bytes = AudioCheck {
-        bytes: 2 * size + 1,
-        ..AudioCheck::default()
-    };
+    memory.room.originals = 2 * 8_000 * 4 + 1;
+    let mut bytes = AudioCheck::default();
+    bytes.room.files = 2 * size + 1;
     for (room, refused) in [
-        (&mut seconds, LoadError::PatchFull),
-        (&mut memory, LoadError::MemoryFull),
-        (&mut bytes, LoadError::MemoryFull),
+        (&mut memory, LoadError::NoRoom(Limit::Memory)),
+        (&mut bytes, LoadError::NoRoom(Limit::Files)),
     ] {
         let mut next = || check(room, file.clone(), size).0;
         assert_eq!([next(), next(), next()], [Ok(()), Ok(()), Err(refused)]);
@@ -148,7 +151,7 @@ fn the_files_share_one_room() {
 fn a_file_is_read_once() {
     let dir = folder(&flac(8_000, 8_000));
     let mut check = AudioCheck::default();
-    check.room.seconds = 1.0;
+    check.room.originals = 8_000 * 4;
     assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
     // It would be found missing if it were looked for again.
     fs::remove_file(dir.path().join("Song.audio/a.flac")).unwrap();
@@ -229,7 +232,8 @@ fn a_panic_is_no_whole_file() {
         read: &read,
         panics: true,
     };
-    assert!(!check.guarded_check("Song.audio/a.flac", |check| check.read_all(file, 100)));
+    let found = check.guarded_check("Song.audio/a.flac", |check| check.read_all(file, 100));
+    assert!(found.is_none());
     let dir = folder(&flac(8_000, 8));
     assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
 }
@@ -271,4 +275,27 @@ fn a_file_that_changes_is_whole_no_more() {
     assert!(is_whole());
     fs::remove_file(&path).unwrap();
     assert!(!is_whole(), "gone");
+}
+
+/// What a look finds of a file that holds `bytes`.
+fn looked(bytes: &[u8]) -> Seen {
+    Seen::Audio(FileFacts::read_start(bytes, bytes.len() as u64).unwrap())
+}
+
+/// A file that the look saw with other facts than the check is not whole, even when
+/// the check found it whole and it has not changed since.
+#[test]
+fn a_file_swapped_before_the_check_is_not_whole() {
+    let dir = folder(&flac(9_000, 8));
+    let found = WholeAudio::default();
+    let mut check = AudioCheck::filling(found.clone(), || false);
+    assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
+    let then = looked(&flac(8_000, 8));
+    assert!(!found.is_whole_as(dir.path(), "Song.audio/a.flac", then));
+    let now = looked(&flac(9_000, 8));
+    assert!(found.is_whole_as(dir.path(), "Song.audio/a.flac", now));
+    assert!(
+        found.is_whole_still(dir.path(), "Song.audio/a.flac"),
+        "a restore has no look"
+    );
 }

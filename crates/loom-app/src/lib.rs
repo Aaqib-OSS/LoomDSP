@@ -72,6 +72,7 @@ mod module_view;
 mod monitor;
 mod motion;
 mod offscreen;
+mod opening;
 mod outline;
 mod overlays;
 mod pane;
@@ -264,10 +265,20 @@ impl Args {
         }
     }
 
+    /// Whether the control channel drives this run, so its client answers questions.
+    fn is_driven(&self) -> bool {
+        !self.control.listeners().is_empty()
+    }
+
+    /// Whether this run measures itself, so nobody answers.
+    fn is_measured(&self) -> bool {
+        self.bench.reporter().is_some()
+    }
+
     /// Whether nobody watches this run: the control channel drives it, or it
     /// measures itself.
     fn is_unattended(&self) -> bool {
-        !self.control.listeners().is_empty() || self.bench.reporter().is_some()
+        self.is_driven() || self.is_measured()
     }
 
     /// Where this run keeps recovery copies, or `None` when it keeps none:
@@ -338,7 +349,13 @@ pub fn run() -> Result<(), loom_ui::shell::Error> {
         }
         return Ok(());
     }
-    let mut app = App::new(args.clone());
+    let mut app = match App::start(args.clone()) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("loom-app: {e}");
+            std::process::exit(1);
+        }
+    };
     app.remember_opened_at_start(&args);
     let result = loom_ui::shell::run(
         app,
@@ -677,6 +694,8 @@ enum Message {
     AskRecovery,
     /// This check of whole audio files ended (`whole_audio.rs`).
     AudioChecked(u64),
+    /// A look at audio files ended, and what it found.
+    AudioLooked(u64, loom_host_desktop::audio_file::Looks),
     /// What waits for a check has waited long enough.
     AudioCheckLimit(u64),
     /// This round of work on the audio of a save ended (`saving.rs`).
@@ -734,6 +753,7 @@ impl Message {
                 | Self::FocusMoved(_)
                 | Self::AskRecovery
                 | Self::AudioChecked(_)
+                | Self::AudioLooked(..)
                 | Self::AudioCheckLimit(_)
                 | Self::AudioMade(..)
                 | Self::QuitLimit
@@ -946,6 +966,7 @@ impl Message {
             | Self::AskRecovery
             // What waits for a check was asked for already.
             | Self::AudioChecked(_)
+            | Self::AudioLooked(..)
             | Self::AudioCheckLimit(_)
             // And so was a save, and a Quit.
             | Self::AudioMade(..)
@@ -2405,6 +2426,7 @@ impl App {
             }
             Message::AudioData(message) => self.audio_data_message(message),
             Message::AudioChecked(id) => self.audio_checked(id),
+            Message::AudioLooked(id, found) => self.audio_looked(id, found),
             Message::AudioCheckLimit(id) => self.audio_check_limit(id),
             Message::AudioMade(id, made) => self.audio_made(id, &made),
             // `quit_waits` looks at the time.
@@ -2552,7 +2574,7 @@ impl App {
             patches::Outcome::Close => self.overlays.close_patches(),
             patches::Outcome::Open(path) => {
                 self.overlays.close_patches();
-                self.after_discard(question::AfterDiscard::OpenPath(path));
+                self.open_path(&path);
             }
         }
     }
@@ -2691,6 +2713,7 @@ impl App {
             Message::Dialog(_)
             | Message::AudioData(_)
             | Message::AudioChecked(_)
+            | Message::AudioLooked(..)
             | Message::AudioCheckLimit(_)
             | Message::AudioMade(..)
             | Message::QuitLimit
@@ -2793,7 +2816,9 @@ impl App {
                 let example = self.overlays.help.as_ref().and_then(|help| help.model.example.clone());
                 if let Some(example) = example {
                     match Patch::from_ron(&example) {
-                        Ok(patch) => self.after_discard(question::AfterDiscard::Example(Box::new(patch))),
+                        Ok(patch) => {
+                            self.begin_open(whole_audio::Opens::Example(Box::new(patch)), true);
+                        }
                         Err(error) => self.alerts.warn(format!("Could not open example: {error}")),
                     }
                 }
@@ -3000,6 +3025,14 @@ impl App {
                 key: loom_ui_core::Key::Escape,
                 ..
             }) if self.no_overlay() && !self.session.level.is_root() => self.go_up(),
+            // The last thing that an Escape does (module-data.md, Escape). A held key
+            // does not get here, so one long press does not go up and then cancel.
+            Message::Key(loom_ui_core::KeyEvent::Pressed {
+                key: loom_ui_core::Key::Escape,
+                modifiers,
+                repeat: false,
+                ..
+            }) if modifiers.none() && self.no_overlay() && !self.has_draft() => self.cancel_waiting(),
             Message::Key(loom_ui_core::KeyEvent::Pressed { key, modifiers, .. }) if modifiers.shortcut() => {
                 use loom_ui_core::Key;
                 // Ctrl+Z or Cmd+Z undoes; adding Shift redoes. Ctrl+Y also
@@ -3116,6 +3149,7 @@ Drag a knob up or down; Shift for fine steps; double-click resets it.\n\
 Tab and Shift-Tab select modules in reading order. Enter focuses the selected module's first control.\n\
 With a control focused, Tab moves between controls and arrow keys change values. Enter or a digit starts typing a value on a knob, fader, or number. Space or Enter opens a list, and acts on a toggle, radio, or button.\n\
 Escape clears control focus, then the selection. With a module selected and no control focused, arrow keys move it.\n\
+While a patch or a library item is being checked, Escape cancels the check. An open menu, a field, or a selection takes Escape first.\n\
 Right-drag or two-finger scroll to pan. Wheel or Cmd/Ctrl-scroll to zoom.\n\
 F1, or Cmd/Ctrl+/, opens help for the selected module, or this page.\n\
 Shift+F10, the menu key, or Alt+Enter (Option+Return) opens the selected module's menu.\n\
