@@ -1,5 +1,6 @@
 mod clipboard;
 mod drawn;
+mod encoded;
 mod messages;
 mod rate;
 mod undo;
@@ -16,7 +17,7 @@ use loom_ui_core::Key;
 use std::time::Instant;
 
 /// Writes a WAV file with one value in every sample.
-fn write_wav(path: &Path, channels: u16, rate: u32, frames: usize, value: f32) {
+pub(crate) fn write_wav(path: &Path, channels: u16, rate: u32, frames: usize, value: f32) {
     let audio = loom_analysis::Audio {
         sample_rate: rate,
         channels: vec![vec![value; frames]; usize::from(channels)],
@@ -25,7 +26,7 @@ fn write_wav(path: &Path, channels: u16, rate: u32, frames: usize, value: f32) {
 }
 
 /// A stereo file of 1.2 s at the engine's rate.
-fn kick(dir: &Path) -> PathBuf {
+pub(crate) fn kick(dir: &Path) -> PathBuf {
     let path = dir.join("kick.wav");
     write_wav(&path, 2, 48_000, 57_600, 0.25);
     path
@@ -39,7 +40,7 @@ fn app() -> App {
 }
 
 /// The app with one `test.data`, saved in memory: nothing to undo.
-fn app_with_module() -> (App, ModuleId) {
+pub(crate) fn app_with_module() -> (App, ModuleId) {
     let mut app = app();
     let module = app.session.controller.add_module("test.data").unwrap();
     app.commit();
@@ -51,7 +52,7 @@ fn app_with_module() -> (App, ModuleId) {
 }
 
 /// Presses **Load audio file**, and picks `path`.
-fn load(app: &mut App, module: ModuleId, index: usize, path: &Path) {
+pub(crate) fn load(app: &mut App, module: ModuleId, index: usize, path: &Path) {
     fake::answer_open(Some(path.to_path_buf()));
     let module = module.0;
     let _ = app.send(AppMessage::AudioData(Message::Choose { module, index }));
@@ -89,7 +90,7 @@ fn start_load(app: &mut App, module: ModuleId, index: usize, path: &Path) -> Vec
 }
 
 /// The audio in a slot.
-fn buffer(app: &App, module: ModuleId, index: usize) -> Option<Arc<Buffer>> {
+pub(crate) fn buffer(app: &App, module: ModuleId, index: usize) -> Option<Arc<Buffer>> {
     let node = app.session.controller.graph().node(module)?;
     node.data(index)?.buffer().cloned()
 }
@@ -343,7 +344,7 @@ fn the_dialog_starts_in_the_last_audio_folder() {
 
 /// The status a screen reader hears now, with what keys its node: a new key is
 /// spoken even when the words are the same.
-fn spoken(ui: &mut Ui) -> Option<(String, u64)> {
+pub(crate) fn spoken(ui: &mut Ui) -> Option<(String, u64)> {
     ui.redraw();
     let number = ui.app().alerts.spoken();
     let id = crate::stats_bar::status_node(number);
@@ -449,7 +450,7 @@ fn opening_a_patch_loads_its_audio() {
     assert!(app.session.audio.is_idle());
     // Saving again writes no audio.
     let before = listing(&dir.join("Song.audio"));
-    assert!(app.save());
+    assert!(app.save_now());
     assert_eq!(listing(&dir.join("Song.audio")), before);
     assert_eq!(app.alerts.status(), format!("saved {}", path.display()));
 }
@@ -602,7 +603,7 @@ fn a_missing_file_is_said_and_its_name_is_kept() {
     assert!(app.alerts.status().ends_with(missing), "{}", app.alerts.status());
     let row = ("Missing: a-6-audio.1.flac".to_string(), false);
     assert_eq!(rows(&mut app, ModuleId(6))[0], row);
-    assert!(app.save());
+    assert!(app.save_now());
     assert_eq!(app.alerts.status(), format!("saved {}", path.display()));
     std::fs::rename(&aside, &file).unwrap();
     app.replace(Source::File(&path));
@@ -628,6 +629,8 @@ fn a_refused_file_is_tried_once() {
         path: PathBuf::new(),
         stamp: None,
         changes: audio_file::Changes::default(),
+        encoded: None,
+        digest: None,
     };
     let arrived = Arrived {
         session: app.session.id,
@@ -686,8 +689,8 @@ fn a_file_that_cannot_be_read_goes_along_as_it_is() {
     assert_eq!(rows(&mut app, ModuleId(6))[0], row);
 }
 
-/// A deleted module's audio goes from the folder at the next save, and an
-/// undone delete writes it again.
+/// A deleted module's audio stays in the folder while undo can bring it back,
+/// and goes at the next save after that.
 #[test]
 fn a_save_cleans_up_and_undo_brings_audio_back() {
     let dir = TempDir::new("audio-clean");
@@ -699,11 +702,16 @@ fn a_save_cleans_up_and_undo_brings_audio_back() {
         app.session.controller.remove_module(ModuleId(6)).unwrap();
         app.commit();
     });
-    assert!(app.save());
-    assert!(!dir.join("Song.audio").exists());
-    app.undo();
-    assert!(app.save());
+    assert!(app.save_now());
     assert_eq!(listing(&dir.join("Song.audio")), ["a-6-audio.1.flac"]);
+    app.undo();
+    assert!(buffer(&app, ModuleId(6), 0).is_some());
+    assert!(app.save_now());
+    assert_eq!(listing(&dir.join("Song.audio")), ["a-6-audio.1.flac"]);
+    app.redo();
+    app.session.edits.history.clear();
+    assert!(app.save_now());
+    assert!(!dir.join("Song.audio").exists());
 }
 
 /// A save that cannot write the audio says so and leaves the patch as it was.
@@ -716,7 +724,7 @@ fn a_save_that_cannot_write_audio_keeps_the_old_patch() {
     let before = std::fs::read(&path).unwrap();
     load(&mut app, module, 0, &kick(&dir));
     std::fs::write(dir.join("Song.audio"), "in the way").unwrap();
-    assert!(!app.save());
+    assert!(!app.save_now());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(app.unsaved());
     let said = app.alerts.top_kept().unwrap().text.clone();
@@ -912,13 +920,13 @@ fn listing(dir: &Path) -> Vec<String> {
 }
 
 /// A library item with one `test.data` inside.
-const SAMPLER: &str = r#"Patch(version: 1, metadata: Metadata(name: "Sampler"), modules: [
+pub(crate) const SAMPLER: &str = r#"Patch(version: 1, metadata: Metadata(name: "Sampler"), modules: [
     PatchModule(id: 1, kind: "test.data@1", position: Some((0.0, 0.0))),
     PatchModule(id: 2, kind: "loom.struct.output@1", label: Some("out"), position: Some((200.0, 0.0))),
 ], cables: [PatchCable(from: (1, "out"), to: (2, "in"))])"#;
 
 /// The app with a file of `patch` open, reading library items from `library`.
-fn app_with_library(patch: &str, library: &Path) -> App {
+pub(crate) fn app_with_library(patch: &str, library: &Path) -> App {
     let file = library.join("Host.ron");
     std::fs::write(&file, patch).unwrap();
     let loaded = crate::Loaded::read(
@@ -950,7 +958,7 @@ fn app_with_library(patch: &str, library: &Path) -> App {
 
 /// A patch that has [`SAMPLER`] as a sub-patch: linked, or a copy, and as many
 /// copies in a stack as `copies`.
-fn sampler_host(linked: bool, copies: u32) -> String {
+pub(crate) fn sampler_host(linked: bool, copies: u32) -> String {
     let link = if linked { "library: Some(\"Sampler.ron\"), " } else { "" };
     let mode = if copies > 1 {
         format!("mode: Stack, copies: {copies}, ")
@@ -964,7 +972,7 @@ fn sampler_host(linked: bool, copies: u32) -> String {
 }
 
 /// The `test.data` inside the sub-patch.
-fn sampler(app: &App) -> ModuleId {
+pub(crate) fn sampler(app: &App) -> ModuleId {
     let inside = app.session.hierarchy.path_of(ModuleId(2));
     app.session.hierarchy.id_at(&inside, 1).unwrap()
 }
@@ -1134,6 +1142,11 @@ fn a_patch_that_cannot_be_written_keeps_its_audio() {
     assert_eq!(std::fs::read(&file).unwrap(), samples);
 
     std::fs::set_permissions(&path, writable).unwrap();
+    // Undo may bring back the first one.
+    assert!(app.write_to(path.clone()));
+    let numbered = |number: u32| format!("a-{}-audio.{number}.flac", module.0);
+    assert_eq!(names("Song.audio"), [numbered(1), numbered(2)]);
+    app.session.edits.history.clear();
     assert!(app.write_to(path));
-    assert_eq!(names("Song.audio"), [format!("a-{}-audio.2.flac", module.0)]);
+    assert_eq!(names("Song.audio"), [numbered(2)]);
 }

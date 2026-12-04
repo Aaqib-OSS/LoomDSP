@@ -12,8 +12,7 @@
 
 use crate::files;
 use crate::undo::History;
-use loom_host_desktop::audio_file;
-use loom_host_desktop::audio_folder::{self, AudioStore, LeftBehind, Purpose, Saved};
+use loom_host_desktop::audio_folder::{self, AudioStore, EncodedAudio, LeftBehind, Purpose, Saved};
 use loom_host_desktop::patch_file::PatchFileError;
 use loom_patch::Patch;
 use serde::{Deserialize, Serialize};
@@ -257,20 +256,19 @@ impl Orphan {
         remove_session_dir(&self.dir)
     }
 
-    /// Whether the copy has all of its audio, all of it readable.
-    pub fn is_complete(&self) -> bool {
-        self.info.as_ref().is_some_and(|info| info.complete)
-            && self.load().is_ok_and(|mut patch| {
-                let base = audio_folder::folder_of(&self.patch_path());
-                let mut complete = true;
-                let mut check = audio_file::AudioCheck::default();
-                patch.each_data(|_, _, entry| {
-                    if let Some((file, _)) = entry.file() {
-                        complete = complete && check.is_whole(&base, &file);
-                    }
-                });
-                complete
-            })
+    /// The audio files of a copy that has all of its audio, by folder and name:
+    /// they may still not be whole. `None` when it lacks some.
+    pub fn files_to_check(&self) -> Option<Vec<(PathBuf, String)>> {
+        self.info.as_ref().filter(|info| info.complete)?;
+        let mut patch = self.load().ok()?;
+        let base = audio_folder::folder_of(&self.patch_path());
+        let mut files = Vec::new();
+        patch.each_data(|_, _, entry| {
+            if let Some((file, _)) = entry.file() {
+                files.push((base.clone(), file));
+            }
+        });
+        Some(files)
     }
 
     /// Notes in the folder whether it has the only copy of some audio, so that
@@ -348,9 +346,15 @@ pub struct Startup {
 }
 
 /// Opens this run's session folder under `root` and looks for orphans
-/// (autosave.md, How the app knows the last run crashed).
-pub fn start(root: &Path) -> Result<Startup, String> {
-    start_with(root, writer())
+/// (autosave.md, How the app knows the last run crashed). The recovery copy gets
+/// its audio from the bytes in `encoded`, where they are there.
+///
+/// # Errors
+///
+/// When the folder cannot be made, locked, or read, or the thread that writes does
+/// not start. Then there is no recovery copy in this run.
+pub fn start(root: &Path, encoded: &EncodedAudio) -> Result<Startup, String> {
+    start_with(root, writer(encoded.clone()))
 }
 
 fn start_with(root: &Path, perform: Perform) -> Result<Startup, String> {
@@ -552,8 +556,8 @@ impl From<PatchFileError> for Failure {
 
 /// What does a session's jobs. It knows which audio it has written, so audio
 /// is written once however often the patch is.
-fn writer() -> Perform {
-    let mut store = AudioStore::default();
+fn writer(encoded: EncodedAudio) -> Perform {
+    let mut store = AudioStore::default().with_encoded(encoded);
     Box::new(move |dir, job| perform(&mut store, dir, job))
 }
 
@@ -893,6 +897,8 @@ pub struct Session {
     /// Whether a Save left a file of the restored folder behind: then the
     /// folder has the only copy, and stays.
     keep_orphan: bool,
+    /// Whether a check still reads the restored folder.
+    checking: bool,
     /// What the last write said, so a line is not repeated at each write.
     said: Vec<String>,
 }
@@ -913,6 +919,7 @@ impl Session {
             clearing: None,
             orphan_in_use: false,
             keep_orphan: false,
+            checking: false,
             said: Vec::new(),
         })
     }
@@ -936,7 +943,13 @@ impl Session {
         self.copied = false;
         self.adopted_after = self.writer.next;
         self.keep_orphan = false;
+        self.checking = false;
         self.schedule.write_now();
+    }
+
+    /// Notes whether a check still reads the restored folder: it stays until then.
+    pub fn check_orphan(&mut self, checking: bool) {
+        self.checking = checking;
     }
 
     /// Notes whether `patch`, the open one, or its undo history names a file
@@ -965,6 +978,7 @@ impl Session {
     pub fn another_patch(&mut self) {
         self.clear = true;
         self.clearing = None;
+        self.checking = false;
         if std::mem::take(&mut self.keep_orphan) {
             self.restored_from = None;
         }
@@ -1005,6 +1019,7 @@ impl Session {
         if self.copied
             && !self.orphan_in_use
             && !self.keep_orphan
+            && !self.checking
             && let Some(orphan) = self.restored_from.take()
             && let Err(e) = orphan.discard()
         {

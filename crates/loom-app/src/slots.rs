@@ -4,8 +4,11 @@
 //! done. The hierarchy does the bookkeeping (`loom_patch::Hierarchy`);
 //! here each gesture is one undo step with a status text.
 
-use crate::{App, Message, browser};
+use crate::whole_audio::{CheckedLibrary, Request};
+use crate::{App, Message, browser, whole_audio};
 use loom_core::{ModuleId, RoleDescriptor};
+use loom_host_desktop::audio_file::WholeAudio;
+use loom_patch::data::name;
 use loom_patch::{LoadWarning, PartKey, Patch, hierarchy};
 use serde::Serialize;
 
@@ -261,6 +264,7 @@ impl App {
             return;
         };
         let part = self.session.hierarchy.part_of_slot(ModuleId(slot));
+        self.checks.drop_swap(slot, None, "its slot is gone");
         self.session.step_name = Some(format!("dissolve {name} slot"));
         self.edit(|app| {
             let mut removed = Vec::new();
@@ -291,6 +295,13 @@ impl App {
     /// menu: the slot tile `slot` takes the part `to`, as one undo step,
     /// with a 10 ms crossfade (sub-patches.md, Slots: Swap).
     pub(crate) fn swap_slot(&mut self, slot: u32, to: SwapTarget) {
+        self.swap_slot_checked(slot, to, None);
+    }
+
+    /// [`App::swap_slot`], with what a check found of the audio that a library
+    /// part links. Without one it waits for that first, when there is any
+    /// (module-data.md, Whole files).
+    pub(crate) fn swap_slot_checked(&mut self, slot: u32, to: SwapTarget, found: Option<WholeAudio>) {
         self.close_slider_gesture();
         if self.session.edits.gesture_open() {
             return;
@@ -298,6 +309,14 @@ impl App {
         let Some(name) = self.session.hierarchy.tile_name(ModuleId(slot)) else {
             return;
         };
+        let name = name::shown(&name);
+        // A part that waits for the slot is older than this one, also when this one
+        // cannot be read.
+        let newer = match &to {
+            SwapTarget::Library(part) => Some(part.as_str()),
+            _ => None,
+        };
+        self.checks.drop_swap(slot, newer, whole_audio::CHOSEN);
         let mut notes = Vec::new();
         let file = match &to {
             SwapTarget::Library(path) => match self.rig.library() {
@@ -306,12 +325,28 @@ impl App {
                     match folder.read(path) {
                         Ok(mut file) => {
                             let registry = self.session.controller.registry().clone();
-                            notes = file.refresh_linked(&folder, &registry);
+                            let library = CheckedLibrary::new(self.rig.library(), found);
+                            notes = file.refresh_linked(&library, &registry);
+                            if library.needs_check()
+                                && let Some(file) = folder.file(path)
+                            {
+                                let Some(role) = self.session.hierarchy.slot(ModuleId(slot)) else {
+                                    return;
+                                };
+                                self.wait_for_check(Request::Swap {
+                                    slot,
+                                    role: role.role.id,
+                                    part: path.clone(),
+                                    file,
+                                });
+                                return;
+                            }
                             notes.extend(LoadWarning::data(file.fit_data(&registry), false));
                             Some(file)
                         }
                         Err(e) => {
-                            self.alerts.warn(format!("Cannot swap {name}: {path} {e:?}"));
+                            self.alerts
+                                .warn(format!("Cannot swap {name}: {} {e:?}", name::shown(path)));
                             return;
                         }
                     }
@@ -344,7 +379,7 @@ impl App {
                 Ok(swapped) => {
                     notes.extend(swapped.notes);
                     if app.commit() {
-                        let done = hierarchy::swapped_text(&name, &swapped.part_name, &swapped.removed);
+                        let done = hierarchy::swapped_text(&name, &name::shown(&swapped.part_name), &swapped.removed);
                         if notes.is_empty() {
                             app.alerts.say(done);
                         } else {

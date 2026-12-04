@@ -26,11 +26,16 @@ pub enum Saving {
     Confirm(PathBuf),
 }
 
-/// The name shown for a patch: its file name, or "Untitled" before it has one.
+/// The name shown for a patch: its file name, with no hidden characters
+/// (`loom_patch::data::name::visible`), or "Untitled" before it has one.
 pub fn display_name(file: Option<&Path>) -> String {
+    loom_patch::data::name::visible(&file_name(file))
+}
+
+/// The name of a patch's file as it is, or "Untitled" before it has one.
+fn file_name(file: Option<&Path>) -> String {
     file.and_then(Path::file_name)
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Untitled".to_string())
+        .map_or_else(|| "Untitled".to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// A file name made from a patch name: characters that file systems refuse
@@ -52,11 +57,12 @@ pub fn file_stem(name: &str) -> String {
 /// A patch file in `dir` named after `name` that does not exist yet:
 /// `Name.ron`, else `Name 2.ron`, `Name 3.ron`, and so on. Save As
 /// suggests it, so a second new patch does not meet the replace question.
-pub fn free_path(dir: &Path, name: &str) -> PathBuf {
+/// `taken` says which names a save that waits will use.
+pub fn free_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let stem = file_stem(name);
     let mut path = dir.join(format!("{stem}.{EXTENSION}"));
     let mut n = 2;
-    while path.exists() {
+    while path.exists() || taken(&path) {
         path = dir.join(format!("{stem} {n}.{EXTENSION}"));
         n += 1;
     }
@@ -193,7 +199,7 @@ pub fn save_request(current: Option<&Path>) -> FileRequest {
         title: "Save patch".to_string(),
         filters: patch_filters(),
         folder: start_dir(current, None),
-        file_name: Some(display_name(current)),
+        file_name: Some(file_name(current)),
     }
 }
 

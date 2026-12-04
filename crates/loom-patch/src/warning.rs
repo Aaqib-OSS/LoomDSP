@@ -6,6 +6,7 @@
 
 use crate::DataIssue;
 use crate::PanelRepair;
+use crate::data::name::{shown, visible};
 use loom_core::ParamRange;
 use std::fmt;
 
@@ -211,6 +212,7 @@ impl fmt::Display for MovedValue {
         let Self {
             name, saved, loaded, ..
         } = self;
+        let name = shown(name);
         write!(f, "{name} was {saved}, {side} its range, set to {loaded}.")
     }
 }
@@ -240,10 +242,22 @@ impl LoadWarning {
     }
 }
 
+/// What the player reads. It names things from a file, so no character in it is
+/// hidden.
 impl fmt::Display for LoadWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownModules { kinds } => {
+        f.write_str(&visible(&Text(self).to_string()))
+    }
+}
+
+/// A warning as its names are written in the file.
+struct Text<'a>(&'a LoadWarning);
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use LoadWarning as Warning;
+        match self.0 {
+            Warning::UnknownModules { kinds } => {
                 let mut distinct: Vec<&String> = Vec::new();
                 for kind in kinds {
                     if !distinct.contains(&kind) {
@@ -253,7 +267,7 @@ impl fmt::Display for LoadWarning {
                 let names = distinct
                     .iter()
                     .take(3)
-                    .map(|kind| format!("`{kind}`"))
+                    .map(|kind| format!("`{}`", shown(kind)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let more = distinct.len().saturating_sub(3);
@@ -269,22 +283,22 @@ impl fmt::Display for LoadWarning {
                     kinds.len()
                 )
             }
-            Self::TransportAdded { module } => write!(
+            Warning::TransportAdded { module } => write!(
                 f,
                 "the patch had no Transport, so one was added as module {module} (120 BPM, 4/4, running)"
             ),
-            Self::DataNotKept { module, slot, reason } => {
-                let slot = crate::data::name::shown(slot);
+            Warning::DataNotKept { module, slot, reason } => {
+                let slot = shown(slot);
                 write!(
                     f,
                     "module {module}: its data \"{slot}\" is not kept, because {reason}. Saving the patch loses it."
                 )
             }
-            Self::Data { issues, lost } => {
+            Warning::Data { issues, lost } => {
                 /// Most issues that are said one by one.
                 const MOST: usize = 3;
-                let shown: Vec<String> = issues.iter().take(MOST).map(ToString::to_string).collect();
-                f.write_str(&shown.join("; "))?;
+                let said: Vec<String> = issues.iter().take(MOST).map(ToString::to_string).collect();
+                f.write_str(&said.join("; "))?;
                 if issues.len() > MOST {
                     write!(f, "; and {} more", issues.len() - MOST)?;
                 }
@@ -293,14 +307,15 @@ impl fmt::Display for LoadWarning {
                 }
                 Ok(())
             }
-            Self::TooLargeToSave => f.write_str(
+            Warning::TooLargeToSave => f.write_str(
                 "the patch is too large to save, because its file would be larger than 64 MB. Make it smaller to save your changes.",
             ),
-            Self::RangeIgnored { module, param } => write!(
+            Warning::RangeIgnored { module, param } => write!(
                 f,
-                "module {module}: parameter `{param}` offers no ranges, so its saved range is ignored"
+                "module {module}: parameter `{}` offers no ranges, so its saved range is ignored",
+                shown(param)
             ),
-            Self::RangeNotKept {
+            Warning::RangeNotKept {
                 module,
                 param,
                 saved,
@@ -311,58 +326,73 @@ impl fmt::Display for LoadWarning {
                     RangeReason::DoesNotHold { value } => format!("does not hold its value {value}"),
                     RangeReason::NotOffered => "it does not offer".to_string(),
                 };
+                let param = shown(param);
                 write!(
                     f,
                     "module {module}: parameter `{param}` was saved with range {saved}, which {why}; it loads with {loaded}"
                 )
             }
-            Self::SharedRangeNotKept {
+            Warning::SharedRangeNotKept {
                 module,
                 param,
                 partner,
                 loaded,
             } => write!(
                 f,
-                "module {module}: parameters `{param}` and `{partner}` share a range, and the saved ranges do not hold both values; they load with {loaded}"
+                "module {module}: parameters `{}` and `{}` share a range, and the saved ranges do not hold both values; they load with {loaded}",
+                shown(param),
+                shown(partner)
             ),
-            Self::InSubPatch { name, warning } => write!(f, "in sub-patch \"{name}\": {warning}"),
-            Self::LibraryRefreshed { names } => write!(f, "Updated from the library: {}.", names.join(", ")),
-            Self::LibraryMissing { name, path } => {
+            Warning::InSubPatch { name, warning } => write!(f, "in sub-patch \"{}\": {warning}", shown(name)),
+            Warning::LibraryRefreshed { names } => {
+                let names: Vec<String> = names.iter().map(|name| shown(name)).collect();
+                write!(f, "Updated from the library: {}.", names.join(", "))
+            }
+            Warning::LibraryMissing { name, path } => {
+                let (name, path) = (shown(name), shown(path));
                 write!(
                     f,
                     "{name}: the library file \"{path}\" is missing, so its stored copy is used."
                 )
             }
-            Self::LibraryUnreadable { name, path, reason } => write!(
-                f,
-                "{name}: the library file \"{path}\" does not load ({reason}), so its stored copy is used."
-            ),
-            Self::LinkDropped { name, item, what } => {
+            Warning::LibraryUnreadable { name, path, reason } => {
+                let (name, path) = (shown(name), shown(path));
+                write!(
+                    f,
+                    "{name}: the library file \"{path}\" does not load ({reason}), so its stored copy is used."
+                )
+            }
+            Warning::LinkDropped { name, item, what } => {
+                let (name, item) = (shown(name), shown(item));
                 write!(
                     f,
                     "{name}: the library file no longer has \"{item}\"; its {what} was removed."
                 )
             }
-            Self::LibraryLoop { name, path } => write!(
+            Warning::LibraryLoop { name, path } => write!(
                 f,
-                "{name}: the library links loop ({}), so its stored copy is used.",
-                path.join(" › ")
+                "{}: the library links loop ({}), so its stored copy is used.",
+                shown(name),
+                path.iter().map(|name| shown(name)).collect::<Vec<_>>().join(" › ")
             ),
-            Self::LibraryNotUsed { reason } => write!(
+            Warning::LibraryNotUsed { reason } => write!(
                 f,
                 "The library's changes could not be used ({reason}), so the stored copies are used."
             ),
-            Self::PatchWideLeftOut {
+            Warning::PatchWideLeftOut {
                 name,
                 module,
                 ports: Some(ports),
-            } => write!(f, "{name}: its {module} was left out; connect its {ports} ports."),
-            Self::PatchWideLeftOut {
+            } => {
+                let (name, module) = (shown(name), shown(module));
+                write!(f, "{name}: its {module} was left out; connect its {ports} ports.")
+            }
+            Warning::PatchWideLeftOut {
                 name,
                 module,
                 ports: None,
-            } => write!(f, "{name}: its {module} was left out."),
-            Self::PanelRepaired { name, repairs } => {
+            } => write!(f, "{}: its {} was left out.", shown(name), shown(module)),
+            Warning::PanelRepaired { name, repairs } => {
                 let listed = repairs
                     .iter()
                     .take(LISTED_REPAIRS)
@@ -374,12 +404,12 @@ impl fmt::Display for LoadWarning {
                     more => format!("; and {more} more"),
                 };
                 match name {
-                    Some(name) => write!(f, "{name}: its panel was put right: {listed}{more}.")?,
+                    Some(name) => write!(f, "{}: its panel was put right: {listed}{more}.", shown(name))?,
                     None => write!(f, "The front panel was put right: {listed}{more}.")?,
                 }
                 Ok(())
             }
-            Self::ValuesMoved(moved) => {
+            Warning::ValuesMoved(moved) => {
                 let listed: Vec<String> = moved.iter().take(LISTED_REPAIRS).map(ToString::to_string).collect();
                 write!(f, "{}", listed.join(" "))?;
                 match moved.len().saturating_sub(LISTED_REPAIRS) {

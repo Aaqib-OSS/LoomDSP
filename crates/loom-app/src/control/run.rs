@@ -1,6 +1,7 @@
 //! Running each command in the app, and the screenshots and searches some of them wait for.
 
 use super::*;
+use crate::saving::{Target, Written};
 
 /// True for a command that works through what an open question blocks. It is
 /// refused with an error, because its reply would otherwise say it worked
@@ -197,6 +198,16 @@ impl App {
         }
     }
 
+    /// Answers the `open` that `call` is, which has ended.
+    pub(crate) fn answer_opened(&mut self, call: Call, opened: bool) {
+        let then = if opened {
+            Then::AfterDraw(Step::Answer(Ok(Map::new())))
+        } else {
+            Then::Now(Err(self.alerts.status().to_string()))
+        };
+        self.control_then(call, then);
+    }
+
     /// Answers `call` now, or queues it to answer once it is drawn.
     fn control_then(&mut self, call: Call, then: Then) {
         let then = match then {
@@ -215,6 +226,8 @@ impl App {
                 step,
             }),
             Then::AfterMessages(_) => unreachable!("read above"),
+            Then::AfterCheck => self.checks.hold(call),
+            Then::AfterSave => self.saves.hold(call),
         }
     }
 
@@ -396,19 +409,29 @@ impl App {
                 Ok(Map::new())
             }
             Command::Open { path, .. } => {
-                if self.open_path(&path) {
-                    Ok(Map::new())
-                } else {
-                    Err(self.alerts.status().to_string())
+                self.stop_save();
+                let opened = self.open_path(&path);
+                if self.checks.open_waits() {
+                    return (Then::AfterCheck, sent);
                 }
+                opened.then(Map::new).ok_or_else(|| self.alerts.status().to_string())
             }
             Command::Save { path, .. } => {
+                if self.is_dragging() {
+                    // The release could not come before the answer.
+                    return (Then::Now(Err("cannot save during a drag".to_string())), sent);
+                }
                 // A draft commits first, and one that cannot stops the save,
                 // with the reason in the reply (files.md, Text still being typed).
-                if self.ready_to_save() && self.write_to(path) {
-                    Ok(Map::new())
+                let written = if self.ready_to_save() {
+                    self.begin_save(Target::known(path), None)
                 } else {
-                    Err(self.alerts.status().to_string())
+                    Written::Not
+                };
+                match written {
+                    Written::Done => Ok(Map::new()),
+                    Written::Waits => return (Then::AfterSave, sent),
+                    Written::Not => Err(self.alerts.status().to_string()),
                 }
             }
             Command::Note { note, velocity, on, .. } => {
@@ -677,6 +700,7 @@ impl App {
                 return (then, sent);
             }
             Command::New => {
+                self.stop_save();
                 if self.replace_with_empty_patch() {
                     Ok(Map::new())
                 } else {

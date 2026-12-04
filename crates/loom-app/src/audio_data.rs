@@ -462,6 +462,7 @@ impl App {
             return;
         }
         self.next_audio();
+        self.session.audio.store.encoded().tidy();
         self.limit_undo_audio(self.session.audio.undo_limit);
     }
 
@@ -598,7 +599,9 @@ impl App {
         live.extend(copied.into_iter().flat_map(|copied| copied.buffers().cloned()));
         let store = &self.session.audio.store;
         let file_of = |buffer: &Buffer| store.file_of(buffer);
-        let texts = self.session.edits.history.limit_audio(&live, limit, &file_of);
+        let encoded = |buffer: &Buffer| store.encoded().size_of(buffer);
+        let history = &mut self.session.edits.history;
+        let texts = history.limit_audio(&live, limit, &encoded, &file_of);
         if !texts.is_empty() {
             self.alerts.warn_after(&texts.join(". "));
         }
@@ -766,7 +769,9 @@ impl App {
             Ok(loaded) => {
                 let audio = &mut self.session.audio;
                 audio.forget(file, limits);
-                audio.store.loaded(&loaded.buffer, &loaded.path, loaded.stamp);
+                audio
+                    .store
+                    .loaded(&loaded.buffer, &loaded.path, loaded.stamp, loaded.digest);
                 for text in loaded.changes.texts() {
                     audio.notes.push(format!("{}: {text}", file.file));
                 }
@@ -816,6 +821,10 @@ impl App {
         self.session.step_name = Some(format!("load audio file into {module}"));
         let value = SlotData::Buffer(Arc::clone(&loaded.buffer));
         self.set_module_data(chosen.module, chosen.index, value)?;
+        if let Some(bytes) = &loaded.encoded {
+            let encoded = self.session.audio.store.encoded();
+            encoded.put(loaded.buffer.source(), Arc::clone(bytes));
+        }
         let Some(limits) = chosen.descriptor.data[chosen.index].buffer() else {
             return Ok(());
         };
@@ -935,6 +944,8 @@ impl App {
                 path: PathBuf::new(),
                 stamp: None,
                 changes: audio_file::Changes::default(),
+                encoded: None,
+                digest: None,
             })
         });
         true
@@ -1048,7 +1059,7 @@ pub(crate) fn load_now(loaded: &mut crate::Loaded) {
     let graph = loaded.controller.graph();
     let patch = loaded.hierarchy.unflatten(graph, |_| loom_patch::Layout::default());
     for note in audio_file::load_all(&mut loaded.controller, patch) {
-        eprintln!("loom-app: {note}");
+        crate::terminal::line(&note);
     }
 }
 
@@ -1133,4 +1144,4 @@ impl Usage {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

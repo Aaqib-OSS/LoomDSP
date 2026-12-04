@@ -431,3 +431,75 @@ fn reasons_are_plain() {
         "Missing audio for \"Wavetable\": Song.audio/a-6-table.1.flac (the file is incomplete)"
     );
 }
+
+/// A file the player chose comes with the bytes of its file in a patch, and
+/// they hold the same audio. A file a patch names comes with none.
+#[test]
+fn a_chosen_file_is_encoded_at_once() {
+    let (dir, path) = file(48_000, &[vec![0.1, -0.7, 0.33, 0.0]]);
+    let load = load_for(slot(1, 1.0, None), 48_000.0);
+    let loaded = load_chosen(&path, &load).unwrap();
+    let folder = dir.path().join("Song.audio");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a-6-audio.1.flac"), &**loaded.encoded.unwrap()).unwrap();
+    let mut file = named(dir.path(), "Song.audio/a-6-audio.1.flac");
+    file.scale = loaded.buffer.source().scale();
+    let again = load_named(&file, &load).unwrap();
+    assert_eq!(again.buffer.channel(0), loaded.buffer.channel(0));
+    assert!(again.encoded.is_none());
+}
+
+/// A load gives up wherever it asks: also while a chosen file is encoded, and
+/// before the digest of a named one is ready.
+#[test]
+fn a_load_stops_wherever_it_asks() {
+    let samples: Vec<f32> = (0..50_000).map(|frame| (frame as f32 * 0.01).sin()).collect();
+    let (dir, path) = file(48_000, &[samples]);
+    let chosen = load_chosen(&path, &load_for(slot(1, 2.0, None), 48_000.0)).unwrap();
+    let bytes = chosen.encoded.as_deref().unwrap();
+    std::fs::create_dir(dir.path().join("Song.audio")).unwrap();
+    std::fs::write(dir.path().join("Song.audio/a-6-audio.1.flac"), &**bytes).unwrap();
+    let mut file = named(dir.path(), "Song.audio/a-6-audio.1.flac");
+    file.scale = chosen.buffer.source().scale();
+
+    for by_name in [false, true] {
+        let load = |most: usize| {
+            let asked = std::cell::Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) >= most;
+            let load = Load {
+                stop: &stop,
+                ..load_for(slot(1, 2.0, None), 48_000.0)
+            };
+            let result = if by_name {
+                load_named(&file, &load)
+            } else {
+                load_chosen(&path, &load)
+            };
+            (result.map(|loaded| loaded.digest.is_some()), asked.get())
+        };
+        let (result, asks) = load(usize::MAX);
+        assert_eq!(result, Ok(by_name));
+        for most in 0..asks {
+            assert_eq!(load(most).0, Err(LoadError::Stopped), "at {most} of {asks}");
+        }
+    }
+}
+
+/// A file has a digest only when the slot keeps all of it, also when what it leaves out
+/// is less than a frame and is not said.
+#[test]
+fn only_a_file_kept_whole_has_a_digest() {
+    let dir = TempDir::new("audio-file");
+    fs::create_dir(dir.path().join("Song.audio")).unwrap();
+    let path = dir.path().join("Song.audio/a-6-audio.1.flac");
+    let digest = |frames: usize, frame_length| {
+        write_flac(&path, 48_000, &vec![256; frames]);
+        let file = named(dir.path(), "Song.audio/a-6-audio.1.flac");
+        let loaded = load_named(&file, &load_for(slot(1, 2.0, frame_length), 48_000.0)).unwrap();
+        assert!(loaded.changes.texts().is_empty());
+        loaded.digest.is_some()
+    };
+    assert!(digest(2_048, Some(2_048)));
+    assert!(!digest(2_050, Some(2_048)));
+    assert!(digest(2_050, None));
+}

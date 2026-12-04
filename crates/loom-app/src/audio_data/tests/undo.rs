@@ -39,9 +39,10 @@ fn the_oldest_audio_goes_first() {
         loads.push(buffer(&app, module, 0).unwrap());
     }
     // The history alone holds two of the three.
-    limit(&mut app, 2 * KICK);
+    let size = super::encoded::size(&app, module);
+    limit(&mut app, 2 * size);
     assert!(!app.alerts.status().contains("Undo memory"), "{}", app.alerts.status());
-    limit(&mut app, 2 * KICK - 1);
+    limit(&mut app, 2 * size - 1);
     let sentence = "Undo memory is full: \"load audio file into Test Data\" can no longer be undone";
     assert!(app.alerts.status().ends_with(sentence), "{}", app.alerts.status());
     // The newest step needs the second load, which is there.
@@ -155,13 +156,13 @@ fn dropped_audio_comes_back_from_its_file() {
     }
     limit(&mut app, KICK);
     assert!(!app.alerts.status().contains("Undo memory"), "{}", app.alerts.status());
-    assert!(app.save());
+    assert!(app.save_now());
     let file = dir.join("Song.audio/a-6-audio.1.flac");
     assert!(file.is_file(), "Undo still needs it");
     for _ in 0..3 {
         app.undo();
     }
-    assert!(app.save(), "before the audio is back");
+    assert!(app.save_now(), "before the audio is back");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("Song.audio/a-6-audio.1.flac"), "{text}");
     let _ = app.send(AppMessage::Tick);
@@ -189,7 +190,7 @@ fn a_dropped_step_whose_file_is_gone_keeps_the_name() {
     }
     let _ = app.send(AppMessage::Tick);
     assert_eq!(rows(&mut app, ModuleId(6))[0].0, "Missing: a-6-audio.1.flac");
-    assert!(app.save());
+    assert!(app.save_now());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("Song.audio/a-6-audio.1.flac"), "{text}");
 }
@@ -982,4 +983,32 @@ fn what_a_step_leaves_of_a_stack_is_known_before() {
     assert!((Usage::of(app.current_patch()).seconds - 1.2).abs() < 1e-9, "one place");
     delete(&mut app, ModuleId(2));
     all_as_said(&mut app);
+}
+
+/// A step that leaves audio out brings a front panel back whole.
+#[test]
+fn a_step_without_its_audio_brings_the_front_panel_back() {
+    let dir = TempDir::new("undo-front-panel");
+    let path = saved_song(&dir, "Song.ron");
+    with_front_panel(
+        &path,
+        r#"[(name: "Cutoff", module: 2, param: "cutoff")]"#,
+        r#"Panel(size: (12, 8), widgets: [Widget(kind: Knob, at: (6, 2), bind: "Cutoff")])"#,
+    );
+    let mut app = app();
+    app.replace(Source::File(&path));
+    let _ = app.send(AppMessage::Tick);
+    load(&mut app, ModuleId(6), 0, &kick(&dir));
+    let before = app.current_patch();
+    app.edit(|app| {
+        app.delete_modules(&[2, 6]);
+    });
+    assert!(app.current_patch().exposed.is_empty());
+    hold_at_most(&mut app, 0.5, usize::MAX);
+    app.undo();
+    let status = app.alerts.status();
+    assert!(status.contains(", without its audio ("), "{status}");
+    let after = app.current_patch();
+    assert_eq!((after.panel, after.exposed), (before.panel, before.exposed));
+    assert_eq!(buffer(&app, ModuleId(6), 0), None);
 }

@@ -4,6 +4,7 @@ use loom_test::TempDir;
 use std::cell::Cell;
 use std::fs;
 use std::io::{self, Cursor, SeekFrom};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A mono FLAC file of 16 bits with this many frames, of noise: each takes about
 /// two bytes.
@@ -157,6 +158,66 @@ fn a_file_is_read_once() {
     assert!(!check.is_whole(dir.path(), "Song.audio/b.flac"));
 }
 
+/// A check stops between two blocks once it is asked to, and the file it read is
+/// not whole.
+#[test]
+fn a_check_stops_between_blocks() {
+    let file = flac(8_000, 400_000);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let found = WholeAudio::default();
+    let mut stopping = AudioCheck::filling(found.clone(), move || count.fetch_add(1, Ordering::Relaxed) >= 3);
+    let size = file.len() as u64;
+    let (result, read) = check(&mut stopping, file.clone(), size);
+    assert!(result.is_err());
+    assert!(read < file.len() / 4, "{read} bytes of {}", file.len());
+
+    let dir = folder(&file);
+    assert!(!stopping.is_whole(dir.path(), "Song.audio/a.flac"));
+    assert_eq!(found.get(dir.path(), "Song.audio/a.flac"), Some(false));
+}
+
+/// Another thread reads what a check found so far. It knows nothing of a file that
+/// the check did not see.
+#[test]
+fn what_was_found_is_seen_while_the_check_runs() {
+    let dir = folder(&flac(8_000, 8));
+    let found = WholeAudio::default();
+    let mut check = AudioCheck::filling(found.clone(), || false);
+    let before = found.so_far();
+    assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
+    assert!(!check.is_whole(dir.path(), "Song.audio/b.flac"));
+    assert_eq!(found.get(dir.path(), "Song.audio/a.flac"), Some(true));
+    assert_eq!(found.get(dir.path(), "Song.audio/b.flac"), Some(false));
+    assert_eq!(found.get(dir.path(), "Song.audio/c.flac"), None);
+    assert_eq!(found.get(Path::new("/x"), "Song.audio/a.flac"), None);
+    assert_eq!(before.get(dir.path(), "Song.audio/a.flac"), None);
+}
+
+/// Another thread reads the list in the middle of a file: it has the file before,
+/// nothing of this one, and does not wait for the check.
+#[test]
+fn the_list_is_read_in_the_middle_of_a_file() {
+    let dir = folder(&flac(8_000, 8));
+    fs::write(dir.path().join("Song.audio/b.flac"), flac(8_000, 400_000)).unwrap();
+    let found = WholeAudio::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (list, base, notes) = (found.clone(), dir.path().to_path_buf(), Arc::clone(&seen));
+    let look = move || {
+        let (list, base) = (list.clone(), base.clone());
+        let get = move || ["a", "b"].map(|name| list.so_far().get(&base, &format!("Song.audio/{name}.flac")));
+        notes.lock().unwrap().push(std::thread::spawn(get).join().unwrap());
+        false
+    };
+    let mut check = AudioCheck::filling(found.clone(), look);
+    assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
+    seen.lock().unwrap().clear();
+    assert!(check.is_whole(dir.path(), "Song.audio/b.flac"));
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 1, "asked between blocks");
+    assert!(seen.iter().all(|now| *now == [Some(true), None]), "{seen:?}");
+}
+
 /// A bug in the reader is an answer, not a crash, and the next file is still
 /// checked.
 #[test]
@@ -171,4 +232,43 @@ fn a_panic_is_no_whole_file() {
     assert!(!check.guarded_check("Song.audio/a.flac", |check| check.read_all(file, 100)));
     let dir = folder(&flac(8_000, 8));
     assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
+}
+
+/// A whole file counts as whole only while it is as it was when the check read it.
+#[test]
+fn a_file_that_changes_is_whole_no_more() {
+    let dir = folder(&flac(8_000, 8));
+    let path = dir.path().join("Song.audio/a.flac");
+    fs::write(dir.path().join("Song.audio/b.flac"), "fLaC").unwrap();
+    let found = WholeAudio::default();
+    let mut check = AudioCheck::filling(found.clone(), || false);
+    assert!(!found.is_whole_still(dir.path(), "Song.audio/a.flac"), "not seen");
+    assert!(check.is_whole(dir.path(), "Song.audio/a.flac"));
+    assert!(!check.is_whole(dir.path(), "Song.audio/b.flac"));
+    let is_whole = || found.is_whole_still(dir.path(), "Song.audio/a.flac");
+    assert!(is_whole());
+    assert!(!found.is_whole_still(dir.path(), "Song.audio/b.flac"));
+
+    let bytes = fs::read(&path).unwrap();
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let set_time = |time| {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap()
+    };
+    set_time(time + std::time::Duration::from_secs(10));
+    assert!(!is_whole(), "another time");
+    set_time(time);
+    assert!(is_whole());
+    fs::write(&path, flac(8_000, 9)).unwrap();
+    set_time(time);
+    assert!(!is_whole(), "another size");
+    fs::write(&path, bytes).unwrap();
+    set_time(time);
+    assert!(is_whole());
+    fs::remove_file(&path).unwrap();
+    assert!(!is_whole(), "gone");
 }

@@ -97,6 +97,7 @@ mod recent;
 mod recovery;
 mod runtime_app;
 mod runtime_fields;
+mod saving;
 mod scene;
 mod screenshot;
 mod script_vars;
@@ -118,6 +119,7 @@ mod surface;
 mod switch;
 mod tabs;
 mod targets;
+mod terminal;
 #[cfg(any(test, feature = "test-ui"))]
 mod test_panels;
 mod timers;
@@ -130,6 +132,7 @@ mod undo;
 mod view;
 mod watcher;
 mod watching;
+mod whole_audio;
 mod window_now;
 mod xy;
 
@@ -261,13 +264,18 @@ impl Args {
         }
     }
 
+    /// Whether nobody watches this run: the control channel drives it, or it
+    /// measures itself.
+    fn is_unattended(&self) -> bool {
+        !self.control.listeners().is_empty() || self.bench.reporter().is_some()
+    }
+
     /// Where this run keeps recovery copies, or `None` when it keeps none:
     /// with --no-recovery, in runs nobody watches, which must not stop at a
     /// dialog or use up a user's copy, and with --module, whose patch is no
     /// work to give back (`docs/design/autosave.md`).
     fn recovery_root(&self) -> Option<Result<PathBuf, String>> {
-        let unattended = self.no_recovery || !self.control.listeners().is_empty() || self.bench.reporter().is_some();
-        if unattended || self.module_view.module.is_some() {
+        if self.no_recovery || self.is_unattended() || self.module_view.module.is_some() {
             return None;
         }
         match &self.recovery_dir {
@@ -665,6 +673,14 @@ enum Message {
     AudioData(audio_data::Message),
     /// Ask the crash recovery question, once the window is open.
     AskRecovery,
+    /// This check of whole audio files ended (`whole_audio.rs`).
+    AudioChecked(u64),
+    /// What waits for a check has waited long enough.
+    AudioCheckLimit(u64),
+    /// This round of work on the audio of a save ended (`saving.rs`).
+    AudioMade(u64, saving::Made),
+    /// Quit has waited long enough for work that it stopped.
+    QuitLimit,
 }
 
 /// The Transport module and the index of its `run` parameter, if the patch
@@ -715,6 +731,10 @@ impl Message {
                 | Self::Inspector(inspector::Message::UnknownLabelDraft { .. })
                 | Self::FocusMoved(_)
                 | Self::AskRecovery
+                | Self::AudioChecked(_)
+                | Self::AudioCheckLimit(_)
+                | Self::AudioMade(..)
+                | Self::QuitLimit
                 | Self::ControlReply
                 | Self::StartWatching
                 | Self::RetryCommit(_)
@@ -922,6 +942,12 @@ impl Message {
             // Audio that arrives was asked for already.
             | Self::AudioData(audio_data::Message::Arrived(_))
             | Self::AskRecovery
+            // What waits for a check was asked for already.
+            | Self::AudioChecked(_)
+            | Self::AudioCheckLimit(_)
+            // And so was a save, and a Quit.
+            | Self::AudioMade(..)
+            | Self::QuitLimit
             // These say they were ignored, so they must arrive.
             | Self::FileDropped(_)
             | Self::DropsDone
@@ -1037,6 +1063,13 @@ struct App {
     run_files: document::RunFiles,
     /// The last copy's audio, which a paste gets back, also in another patch.
     copied: clipboard::Copied,
+    /// The checks of whole audio files, and what waits for one.
+    checks: whole_audio::Checks,
+    /// The warnings of the start, for a patch that opens after its check: they are
+    /// said beside it.
+    start_notes: Option<(PathBuf, String)>,
+    /// Saves that wait for their audio files (`saving.rs`).
+    saves: saving::Saves,
     /// Which tab the right panel shows. It stays when the patch changes.
     right_tab: RightTab,
     /// The part with keyboard focus, as `FocusMoved` last said. While a text
@@ -2354,6 +2387,11 @@ impl App {
                 self.ask_recovery();
             }
             Message::AudioData(message) => self.audio_data_message(message),
+            Message::AudioChecked(id) => self.audio_checked(id),
+            Message::AudioCheckLimit(id) => self.audio_check_limit(id),
+            Message::AudioMade(id, made) => self.audio_made(id, &made),
+            // `quit_waits` looks at the time.
+            Message::QuitLimit => {}
             message if self.clipboard_key(&message).is_some() => {
                 self.pending_shortcut = self.clipboard_key(&message).and_then(shortcut::Shortcut::clipboard);
             }
@@ -2389,12 +2427,14 @@ impl App {
             self.retry_staged_commit();
             self.drain_idle_engine();
         }
+        self.pump_saves();
+        self.pump_checks();
         self.pump_audio();
         while self.session.engine.stream.idle_mut().is_some() && self.audio_can_retry() {
             self.pump_audio();
             self.drain_idle_engine();
         }
-        if self.quit {
+        if self.quit && !self.quit_waits() {
             // Stop audio now, with a fade so it does not click, so a
             // recording is closed before the process ends, and leave no
             // control socket behind.
@@ -2633,6 +2673,10 @@ impl App {
             // `apply` gives these to their own handlers.
             Message::Dialog(_)
             | Message::AudioData(_)
+            | Message::AudioChecked(_)
+            | Message::AudioCheckLimit(_)
+            | Message::AudioMade(..)
+            | Message::QuitLimit
             | Message::AskRecovery
             | Message::Browser(_)
             | Message::Control(_)

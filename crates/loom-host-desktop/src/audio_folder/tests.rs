@@ -5,6 +5,12 @@ use loom_core::{EngineConfig, EngineParts, ModuleId, OutputSafety, Registry, Sca
 use loom_patch::data::Refusal;
 use loom_test::TempDir;
 use std::fs;
+use std::io::Write;
+
+mod waits;
+
+/// A full disk.
+const FULL: AudioProblem = AudioProblem::System(io::ErrorKind::StorageFull);
 
 /// The built-in modules and the test ones.
 fn registry() -> Arc<Registry> {
@@ -63,9 +69,26 @@ fn write(path: &Path) -> impl FnOnce(&Patch) -> Result<(), PatchFileError> + '_ 
     }
 }
 
-/// Saves, with the store of the open patch.
+/// Saves, with the store of the open patch, as the app does: the audio files are
+/// made first.
 fn save(store: &mut AudioStore, patch: &Patch, path: &Path) -> Saved {
-    store.save(patch.clone(), path, Purpose::Save, write(path)).unwrap()
+    let ready = made(store, patch, path).unwrap();
+    let saved = store.save_ready(patch.clone(), path, ready, write(path)).unwrap();
+    let left = || names(&folder_of(path).join(folder_name(path))).into_iter();
+    assert!(left().all(|name| !is_temp(&name)), "{:?}", left().collect::<Vec<_>>());
+    saved
+}
+
+/// Makes the audio files of a save, and checks that nothing more is to be made.
+fn made(store: &mut AudioStore, patch: &Patch, path: &Path) -> Result<Ready, WorkError> {
+    let ready = match store.plan(patch.clone(), path, Ready::default()) {
+        Plan::Ready(ready) => return Ok(ready),
+        Plan::Work(work) => work.run(&never)?,
+    };
+    match store.plan(patch.clone(), path, ready) {
+        Plan::Ready(ready) => Ok(ready),
+        Plan::Work(work) => panic!("still to make: {work:?}"),
+    }
 }
 
 /// The names in a folder, sorted.
@@ -122,7 +145,7 @@ fn open_in(store: &mut AudioStore, path: &Path) -> Patch {
             stop: &|| false,
         };
         if let Ok(loaded) = load_named(&file, &load) {
-            store.loaded(&loaded.buffer, &loaded.path, loaded.stamp);
+            store.loaded(&loaded.buffer, &loaded.path, loaded.stamp, loaded.digest);
             buffer.audio = Some(loaded.buffer);
         }
     });
@@ -322,6 +345,25 @@ fn save_deletes_only_what_it_wrote() {
     save(&mut store, &patch("modules: []", &[]), &path);
     assert!(!names(&folder).contains(&"a-6-audio.13.flac".to_string()));
     assert!(names(&folder).contains(&"a-6-table.9.flac".to_string()));
+}
+
+/// After a restore nothing is deleted until its check ends, and then only files
+/// that were there at the restore, when the copy was whole.
+#[test]
+fn a_restored_patch_cleans_up_after_its_check() {
+    for whole in [true, false] {
+        let (dir, path) = home("Song.ron");
+        let file = dir.path().join("Song.audio/a-6-audio.1.flac");
+        let saved = song(&audio(0.1));
+        save(&mut AudioStore::default(), &saved, &path);
+        let mut store = AudioStore::default();
+        store.opened_unchecked(&load(&path).unwrap(), &path);
+        save(&mut store, &patch("modules: []", &[]), &path);
+        assert!(file.exists(), "before the check");
+        store.checked(whole);
+        save(&mut store, &patch("modules: []", &[]), &path);
+        assert_eq!(file.exists(), !whole);
+    }
 }
 
 /// The folder goes with its last file.
@@ -684,9 +726,10 @@ fn a_name_taken_meanwhile_is_left() {
     let dir = TempDir::new("audio-folder");
     let path = |name: &str| dir.path().join(name);
     fs::write(path("a"), "theirs").unwrap();
-    let temp = write_temp(dir.path(), |file| file.write_all(b"ours")).unwrap();
+    let folder = Folder::new(dir.path().to_path_buf(), false);
+    let temp = folder.temp(|file| file.write_all(b"ours")).unwrap();
     let mut told = Vec::new();
-    let given = give_name(&temp, |taken| {
+    let given = give_name(temp.path(), |taken| {
         told.extend(taken);
         Ok((path(["a", "b"][told.len()]), ()))
     });
@@ -710,8 +753,9 @@ fn a_name_taken_meanwhile_is_left() {
 #[test]
 fn a_failed_write_leaves_nothing() {
     let dir = TempDir::new("audio-folder");
-    let full = write_temp(dir.path(), |_| Err(io::ErrorKind::StorageFull.into()));
-    assert_eq!(full, Err(AudioProblem::System(io::ErrorKind::StorageFull)));
+    let folder = Folder::new(dir.path().to_path_buf(), false);
+    let full = folder.temp(|_| Err(io::ErrorKind::StorageFull.into()));
+    assert_eq!(full.unwrap_err(), FULL);
     assert_eq!(names(dir.path()), [] as [String; 0]);
 }
 
@@ -750,7 +794,7 @@ fn letter_case_makes_no_second_copy() {
     // The same audio, from memory, is already there too.
     let odd = dir.path().join("song.audio/a-6-audio.1.flac");
     let mut store = AudioStore::default();
-    store.loaded(&held, &odd, Stamp::at(&odd));
+    store.loaded(&held, &odd, Stamp::at(&odd), None);
     store.opened(
         &Patch::from_ron(&fs::read_to_string(&renamed).unwrap()).unwrap(),
         &renamed,
@@ -790,7 +834,7 @@ fn a_file_has_the_bits_it_needs() {
     let dir = TempDir::new("audio-folder");
     let path = dir.path().join("a.flac");
     // More than a block, and no whole number of them.
-    let frames = CHUNK_FRAMES + 5;
+    let frames = encoded::CHUNK_FRAMES + 5;
     let steps: Vec<i32> = (0..frames as i32).map(|n| (n * 7919) % 32_768).collect();
     for scale in Scale::all() {
         // No sample is past the limit, which the largest scale could hold.
@@ -802,7 +846,7 @@ fn a_file_has_the_bits_it_needs() {
         for (shift, bits) in [(8, 16), (7, 24)] {
             for sides in [vec![channel(shift, 1)], vec![channel(shift, 1), channel(8, -1)]] {
                 let (source, _) = Samples::with_scale(sides.clone(), 44_100.0, scale);
-                write_flac(&mut File::create(&path).unwrap(), &source).unwrap();
+                fs::write(&path, &*encode(&source, &|| false).unwrap()).unwrap();
                 let (written, samples) = flac(&path);
                 assert_eq!((written, samples.len()), (bits, sides.len()));
                 for (side, samples) in samples.iter().enumerate() {
@@ -854,7 +898,7 @@ fn every_scale_comes_back() {
 fn save_as_copies_nothing_through_a_link() {
     let (dir, path) = home("Song.ron");
     let secret = dir.path().join("secret.flac");
-    write_flac(&mut File::create(&secret).unwrap(), audio(0.5).source()).unwrap();
+    fs::write(&secret, &*encode(audio(0.5).source(), &|| false).unwrap()).unwrap();
     fs::create_dir(dir.path().join("Song.audio")).unwrap();
     std::os::unix::fs::symlink(&secret, dir.path().join("Song.audio/x.flac")).unwrap();
     let data = "data: {\"audio\": Buffer(file: \"Song.audio/x.flac\")}";
@@ -911,7 +955,7 @@ fn a_full_recovery_folder_names_the_file_it_has() {
         (saved, fs::read_to_string(&path).unwrap())
     };
     copy(&mut store, song(&buffer));
-    store.full = true;
+    store.fault = Some(FULL);
     let moved = patch("modules: [(id: 7, kind: \"test.data@1\")]", &[(7, &buffer)]);
     let (saved, text) = copy(&mut store, moved);
     assert!(saved.unwritten.is_empty() && saved.left_behind.is_empty());
@@ -936,7 +980,7 @@ fn a_full_recovery_folder_names_the_file_it_has() {
         .into_iter()
         .find(|name| name.starts_with("a-8-"))
         .unwrap();
-    store.full = true;
+    store.fault = Some(FULL);
     for gone in [false, true] {
         if gone {
             fs::remove_file(&file).unwrap();
@@ -962,10 +1006,10 @@ fn a_full_recovery_folder_makes_room() {
     copy(&mut store, &audio(0.1));
     assert_eq!(names(&folder), ["a-6-audio.1.flac"]);
     let new = audio(0.2);
-    store.full = true;
+    store.fault = Some(FULL);
     assert_eq!(copy(&mut store, &new).unwritten.len(), 1);
     assert_eq!(names(&folder), [""; 0]);
-    store.full = false;
+    store.fault = None;
     assert!(copy(&mut store, &new).unwritten.is_empty());
     assert_eq!(names(&folder), ["a-6-audio.1.flac"]);
 }
@@ -1079,4 +1123,228 @@ fn the_engine_plays_what_was_saved() {
     assert_eq!(left[2_047], buffer.channel(0)[0]);
     let value = opened.parts.controller.graph().node(ModuleId(6)).unwrap().data(0);
     assert!(matches!(value, Some(SlotData::Buffer(_))));
+}
+
+/// A save writes the bytes that are held and encodes nothing, and the recovery
+/// copy gets the same bytes, from another store. Only a save of the patch
+/// itself lets them go: one to the library does not.
+#[test]
+fn a_save_writes_the_bytes_that_are_held() {
+    let (dir, path) = home("Song.ron");
+    let loaded = audio(0.5);
+    // Not what an encoder would give, so it shows who wrote the file.
+    let bytes = b"from the load".to_vec();
+    let encoded = EncodedAudio::default();
+    encoded.put(loaded.source(), Arc::new(bytes.clone().into()));
+    let mut store = AudioStore::default().with_encoded(encoded.clone());
+    let mut recovery = AudioStore::default().with_encoded(encoded.clone());
+    let song = song(&loaded);
+    let item = dir.path().join("Item.ron");
+    let copy = dir.path().join("Copy.ron");
+
+    save(&mut store, &song, &item);
+    save(&mut store, &song, &path);
+    recovery
+        .save(song.clone(), &copy, Purpose::Recovery, write(&copy))
+        .unwrap();
+    for folder in ["Item.audio", "Song.audio", "Copy.audio"] {
+        let file = dir.path().join(folder).join("a-6-audio.1.flac");
+        assert_eq!(fs::read(file).unwrap(), bytes, "{folder}");
+    }
+
+    assert_eq!(encoded.size_of(&loaded), bytes.len());
+    store.patch_saved(&song);
+    assert_eq!(encoded.size_of(&loaded), 0);
+}
+
+/// A FLAC file that holds `steps` as 24 bits, which the app would write as 16, so
+/// a copy of it can be told from audio that was encoded.
+fn odd_file(path: &Path, steps: &[i32]) -> Vec<u8> {
+    let format = loom_codecs::flac::Format {
+        sample_rate: 48_000,
+        channels: 1,
+        bits: 24,
+    };
+    let mut writer = loom_codecs::flac::Writer::new(format).unwrap();
+    writer.write(&[steps]).unwrap();
+    let bytes = writer.finish().unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+/// [`odd_file`] in place of the file at `path`, as by another program. Its time is an
+/// hour before that of the old file: two writes in one tick of the system's clock can
+/// have the same time.
+fn change_file(path: &Path, steps: &[i32]) -> Vec<u8> {
+    let time = fs::metadata(path).unwrap().modified().unwrap();
+    let bytes = odd_file(path, steps);
+    let handle = File::options().write(true).open(path).unwrap();
+    handle
+        .set_modified(time - std::time::Duration::from_secs(3600))
+        .unwrap();
+    bytes
+}
+
+/// A saved song with one audio file that only a copy would have the bytes of.
+/// The store has loaded it.
+fn opened_song(store: &mut AudioStore, path: &Path, steps: &[i32]) -> (Patch, PathBuf, Vec<u8>) {
+    save(&mut AudioStore::default(), &song(&audio(0.5)), path);
+    let file = path.parent().unwrap().join("Song.audio/a-6-audio.1.flac");
+    let bytes = odd_file(&file, steps);
+    (open_in(store, path), file, bytes)
+}
+
+/// Save As and a recovery copy copy the file that holds the audio, also from
+/// another store, and leave no other file behind.
+#[test]
+fn a_file_that_holds_the_audio_is_copied() {
+    let (dir, path) = home("Song.ron");
+    let mut store = AudioStore::default();
+    let (opened, _, bytes) = opened_song(&mut store, &path, &[256, -512, 1024]);
+    let mut recovery = AudioStore::default().with_encoded(store.encoded().clone());
+    let copy = dir.path().join("Copy.ron");
+    save(&mut store, &opened, &copy);
+    let rescued = dir.path().join("Rescued.ron");
+    recovery
+        .save(opened, &rescued, Purpose::Recovery, write(&rescued))
+        .unwrap();
+    for folder in ["Copy.audio", "Rescued.audio"] {
+        let folder = dir.path().join(folder);
+        assert_eq!(names(&folder), ["a-6-audio.1.flac"]);
+        assert_eq!(fs::read(folder.join("a-6-audio.1.flac")).unwrap(), bytes);
+    }
+}
+
+/// A file whose size and time are as they were, but not its samples, is not
+/// copied: the new file goes, and the audio is encoded. One of another size is
+/// not either, and one that is gone.
+#[test]
+fn a_file_that_changed_is_not_copied() {
+    let changes: [fn(&Path); 3] = [
+        |file| {
+            let time = fs::metadata(file).unwrap().modified().unwrap();
+            let mut bytes = fs::read(file).unwrap();
+            let last = bytes.len() - 3;
+            bytes[last] ^= 1;
+            fs::write(file, bytes).unwrap();
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        },
+        |file| fs::write(file, "shorter").unwrap(),
+        |file| fs::remove_file(file).unwrap(),
+    ];
+    for change in changes {
+        let (dir, path) = home("Song.ron");
+        let mut store = AudioStore::default();
+        let (opened, file, bytes) = opened_song(&mut store, &path, &[256, -512, 1024]);
+        change(&file);
+        let copy = dir.path().join("Copy.ron");
+        save(&mut store, &opened, &copy);
+        let folder = dir.path().join("Copy.audio");
+        assert_eq!(names(&folder), ["a-6-audio.1.flac"]);
+        assert_ne!(fs::read(folder.join("a-6-audio.1.flac")).unwrap(), bytes);
+        let (bits, steps) = flac(&folder.join("a-6-audio.1.flac"));
+        assert_eq!((bits, steps), (16, vec![vec![1, -2, 4]]));
+    }
+}
+
+/// A file of which the slot keeps a part is encoded by Save As. A save to the
+/// same file leaves it whole.
+#[test]
+fn a_file_kept_in_part_is_not_copied() {
+    let (dir, path) = home("Song.ron");
+    let mut store = AudioStore::default();
+    // The slot of `open_in` takes 2 s.
+    let steps: Vec<i32> = (0..100_000).map(|i| (i % 100) * 256).collect();
+    let (opened, file, bytes) = opened_song(&mut store, &path, &steps);
+    let copy = dir.path().join("Copy.ron");
+    save(&mut store, &opened, &copy);
+    let (bits, kept) = flac(&dir.path().join("Copy.audio/a-6-audio.1.flac"));
+    assert_eq!((bits, kept[0].len()), (16, 96_000));
+    save(&mut store, &opened, &path);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+/// A save to the same file reads no audio file: one with other samples, but the
+/// size and time it had, is not noticed.
+#[test]
+fn a_save_in_place_reads_no_audio() {
+    let (_dir, path) = home("Song.ron");
+    let mut store = AudioStore::default();
+    let (opened, file, bytes) = opened_song(&mut store, &path, &[256, -512, 1024]);
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    let other = vec![0; bytes.len()];
+    fs::write(&file, &other).unwrap();
+    let handle = File::options().write(true).open(&file).unwrap();
+    handle.set_modified(time).unwrap();
+    drop(handle);
+    save(&mut store, &opened, &path);
+    assert_eq!(names(file.parent().unwrap()), ["a-6-audio.1.flac"]);
+    assert_eq!(fs::read(&file).unwrap(), other);
+}
+
+/// A file in the patch's own folder that only got another time is the same. It is
+/// known by that time from then on, and a later save may delete it.
+#[test]
+fn a_file_with_a_new_time_is_the_same() {
+    let (_dir, path) = home("Song.ron");
+    let mut store = AudioStore::default();
+    let (opened, file, bytes) = opened_song(&mut store, &path, &[256, -512, 1024]);
+    let folder = file.parent().unwrap().to_path_buf();
+    let hour = std::time::Duration::from_secs(3600);
+    let open = || File::options().write(true).open(&file).unwrap();
+    open().set_modified(std::time::SystemTime::now() - hour).unwrap();
+    let stamp = Stamp::at(&file);
+    save(&mut store, &opened, &path);
+    assert_eq!(names(&folder), ["a-6-audio.1.flac"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert_eq!(store.owned.get(&file).copied(), stamp);
+    assert!(
+        store
+            .files
+            .values()
+            .any(|(_, files)| files.iter().all(OnDisk::is_there))
+    );
+    save(&mut store, &song(&audio(0.1)), &path);
+    assert_eq!(names(&folder), ["a-6-audio.2.flac"]);
+}
+
+/// A file in the patch's own folder that another program changed stays, and the
+/// audio gets a new one.
+#[test]
+fn a_changed_file_in_the_folder_stays() {
+    let (_dir, path) = home("Song.ron");
+    let mut store = AudioStore::default();
+    let (opened, file, _) = opened_song(&mut store, &path, &[256, -512, 1024]);
+    let changed = change_file(&file, &[256, -512, 2048]);
+    save(&mut store, &opened, &path);
+    assert_eq!(names(file.parent().unwrap()), ["a-6-audio.1.flac", "a-6-audio.2.flac"]);
+    assert_eq!(fs::read(&file).unwrap(), changed);
+    assert_eq!(flac(&file.with_file_name("a-6-audio.2.flac")).1, [[1, -2, 4]]);
+}
+
+/// Nothing is copied through a link, put where the file was, or its folder.
+#[cfg(unix)]
+#[test]
+fn a_held_file_is_not_copied_through_a_link() {
+    for folder_too in [false, true] {
+        let (dir, path) = home("Song.ron");
+        let mut store = AudioStore::default();
+        let (opened, file, bytes) = opened_song(&mut store, &path, &[256, -512, 1024]);
+        let (link, real) = if folder_too {
+            (file.parent().unwrap().to_path_buf(), dir.path().join("elsewhere"))
+        } else {
+            (file.clone(), dir.path().join("elsewhere.flac"))
+        };
+        fs::rename(&link, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copy = dir.path().join("Copy.ron");
+        save(&mut store, &opened, &copy);
+        let written = fs::read(dir.path().join("Copy.audio/a-6-audio.1.flac")).unwrap();
+        assert_ne!(written, bytes);
+    }
 }

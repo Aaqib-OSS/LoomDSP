@@ -6,6 +6,7 @@
 //! through a link; and never more of it than the slot and the patch have room
 //! for. Control or worker thread only.
 
+use crate::audio_folder::{Encoded, encode};
 use loom_codecs::flac;
 use loom_core::{
     AudioFile, Buffer, BufferSpec, Cleaned, Controller, ConvertError, Graph, LoomError, ModuleId, Scale, SlotData,
@@ -22,8 +23,12 @@ use std::time::SystemTime;
 
 mod check;
 mod decode;
-pub use check::AudioCheck;
+mod digest;
+pub use check::{AudioCheck, WholeAudio};
 use decode::{Facts, Formats, Reader, Stoppable};
+pub use digest::Digest;
+use digest::Digesting;
+pub(crate) use digest::{CopyError, Summing, copy_same};
 
 /// Most audio one patch holds, in seconds.
 pub const MAX_SECONDS: f64 = 30.0 * 60.0;
@@ -234,6 +239,16 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// Whether the audio is exactly that of the file. Slice points are not in the
+    /// file.
+    fn keeps_all(&self) -> bool {
+        let same = Self {
+            slices_cut: self.slices_cut,
+            ..Self::default()
+        };
+        *self == same
+    }
+
     /// Each change as a player reads it.
     pub fn texts(&self) -> Vec<String> {
         let mut texts = Vec::new();
@@ -275,6 +290,12 @@ pub struct Loaded {
     pub stamp: Option<Stamp>,
     /// What was changed on the way in.
     pub changes: Changes,
+    /// The audio as the bytes of its file in a patch, for a file the player
+    /// chose. One a patch names is in its file already.
+    pub encoded: Option<Arc<Encoded>>,
+    /// The digest of that file, for a file a patch names that holds exactly this
+    /// audio.
+    pub digest: Option<Digest>,
 }
 
 /// A file's size and modification time, to tell whether it is still the one
@@ -295,20 +316,26 @@ impl Stamp {
     }
 
     /// Of the regular file at `path`. A link is not one.
-    pub(crate) fn at(path: &Path) -> Option<Self> {
+    pub fn at(path: &Path) -> Option<Self> {
         let facts = std::fs::symlink_metadata(path).ok()?;
         facts.is_file().then(|| Self::of(&facts))?
     }
 }
 
-/// Loads a file the player chose. It may be reached through a link.
+/// Loads a file the player chose, and encodes its audio as the patch's own file
+/// will hold it. It may be reached through a link.
 ///
 /// # Errors
 ///
 /// [`LoadError`]. Nothing is kept.
 pub fn load_chosen(path: &Path, load: &Load<'_>) -> Result<Loaded, LoadError> {
     let file = open_regular(path, true)?;
-    read_audio(&file, path, load, None)
+    let loaded = read_audio(&file, path, load, None)?;
+    let encoded = encode(loaded.buffer.source(), load.stop)?;
+    Ok(Loaded {
+        encoded: Some(Arc::new(encoded)),
+        ..loaded
+    })
 }
 
 /// Loads the file a patch names.
@@ -399,7 +426,11 @@ fn read_audio(file: &File, path: &Path, load: &Load<'_>, scale: Option<Scale>) -
         Formats::All
     };
     let stop = load.stop;
-    let open = || Reader::open(BufReader::new(Stoppable { source: file, stop }), formats);
+    let digesting = Digesting::default();
+    let open = || {
+        let source = digesting.tap(file);
+        Reader::open(BufReader::new(Stoppable { source, stop }), formats)
+    };
     let mut reader = open()?;
     let facts = reader.facts();
     check_claim(&facts, facts_of_file.len())?;
@@ -432,11 +463,20 @@ fn read_audio(file: &File, path: &Path, load: &Load<'_>, scale: Option<Scale>) -
         slices_cut: slices.len() - buffer.source_slices().len(),
         to_24_bits: facts.is_wide(),
     };
+    drop(reader);
+    // Samples past the last whole frame are no change that is said.
+    let digest = if scale.is_some() && frames as u64 == in_file && changes.keeps_all() {
+        digesting.finish(file, facts_of_file.len(), stop)?
+    } else {
+        None
+    };
     Ok(Loaded {
         buffer: Arc::new(buffer),
         path: path.to_path_buf(),
         stamp: Stamp::of(&facts_of_file),
         changes,
+        encoded: None,
+        digest,
     })
 }
 
@@ -561,7 +601,11 @@ pub fn missing_text(module: &str, file: &AudioFile, error: LoadError) -> String 
     } else {
         "Missing audio"
     };
-    format!("{what} for \"{}\": {}{reason}", name::shown(module), file.file)
+    format!(
+        "{what} for \"{}\": {}{reason}",
+        name::shown(module),
+        name::shown(&file.file)
+    )
 }
 
 /// How many places of a patch name each file and play it: what a load of the

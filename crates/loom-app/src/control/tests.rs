@@ -91,14 +91,9 @@ fn step_audio() -> bool {
     })
 }
 
+/// Runs a command, and returns its answer.
 fn run(app: &mut App, line: &str) -> Answer {
-    let command: Command = serde_json::from_str(line).unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let call = Call {
-        command,
-        reply: Reply(Arc::new(Mutex::new(Some(sender)))),
-    };
-    let _ = app.send(Message::Control(call));
+    let receiver = start(app, line);
     // As the window would: answers wait for the change to be drawn, and
     // a `cc` for the engine to take it. Frames come about 60 a second.
     for _ in 0..u32::from(FRAMES_BEFORE_ANSWER) + u32::from(FRAMES_FOR_ENGINE) {
@@ -111,6 +106,18 @@ fn run(app: &mut App, line: &str) -> Answer {
         }
     }
     receiver.try_recv().expect("answered after drawing")
+}
+
+/// Sends a command, whose answer comes later.
+fn start(app: &mut App, line: &str) -> std::sync::mpsc::Receiver<Answer> {
+    let command: Command = serde_json::from_str(line).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let call = Call {
+        command,
+        reply: Reply(Arc::new(Mutex::new(Some(sender)))),
+    };
+    let _ = app.send(Message::Control(call));
+    receiver
 }
 
 /// In the runtime, a command waiting to be drawn asks for the frame after
@@ -1097,6 +1104,183 @@ fn the_open_command_opens_an_example_as_a_copy() {
     run(&mut app, &line).unwrap();
     assert!(app.session.document.file().is_none());
     assert_eq!(app.ui_snapshot().title, "subtractive (example) - LoomDSP");
+}
+
+/// `open` answers once the patch is open, or is not, also when its audio has to be
+/// checked first. One that another takes the place of fails.
+#[test]
+fn the_open_command_answers_after_the_check() {
+    use crate::whole_audio::tests::{empty_app, library};
+
+    /// The answer, once frames were shown. Nothing here waits for the engine.
+    fn drawn(app: &mut App, receiver: &std::sync::mpsc::Receiver<Answer>) -> Answer {
+        for _ in 0..FRAMES_BEFORE_ANSWER {
+            let _ = app.send(Message::ControlFrame(Instant::now()));
+        }
+        receiver.try_recv().expect("answered after drawing")
+    }
+
+    let dir = library("control-open");
+    let mut app = empty_app(&dir);
+    let path = dir.join("Linked.ron");
+    let line = serde_json::json!({ "cmd": "open", "path": path }).to_string();
+    let held = crate::dialogs::fake::hold_work();
+    let first = start(&mut app, &line);
+    let second = start(&mut app, &line);
+    assert_eq!(
+        first.try_recv(),
+        Ok(Err("the open was dropped for something newer".to_string())),
+        "a newer one"
+    );
+    assert!(app.run_held_work(1));
+    drawn(&mut app, &second).unwrap();
+    assert_eq!(app.session.document.file(), Some(&*path));
+
+    // A patch that does not load by then.
+    while app.run_held_work(0) {}
+    let third = start(&mut app, &line);
+    std::fs::write(&path, "Patch(").unwrap();
+    assert!(third.try_recv().is_err(), "not yet");
+    assert!(app.run_held_work(0));
+    let why = drawn(&mut app, &third).unwrap_err();
+    assert!(why.starts_with("Could not open the patch"), "{why}");
+
+    // An item that waits is not this command's. So one that fails answers at once.
+    let item = crate::browser::LibraryItem {
+        path: dir.join("Outer.ron"),
+        library: "Outer.ron".to_string(),
+        name: "Outer".to_string(),
+        roles: Vec::new(),
+    };
+    let place = loom_canvas::BrowserPlacement::Pointer(loom_ui_core::Point::new(0.0, 0.0));
+    app.insert_library_item(&item, false, place);
+    let _ = app.send(Message::Tick);
+    assert_eq!(held.len(), 1, "the item's check");
+    let failed = start(&mut app, &line);
+    let why = drawn(&mut app, &failed).unwrap_err();
+    assert!(why.starts_with("Could not open the patch"), "{why}");
+    while app.run_held_work(0) {}
+
+    // New takes its place too.
+    std::fs::write(&path, crate::audio_data::tests::sampler_host(true, 1)).unwrap();
+    let fourth = start(&mut app, &line);
+    start(&mut app, r#"{"cmd":"new"}"#);
+    assert!(fourth.try_recv().unwrap().is_err());
+    drop(held);
+}
+
+/// An app whose patch has audio that no file has yet, with work held from here on,
+/// and a command that saves it to `Song.ron`.
+fn app_with_audio(dir: &TempDir) -> (App, crate::dialogs::fake::HeldWork, String) {
+    use crate::audio_data::tests::{app_with_module, kick, load};
+    let (mut app, module) = app_with_module();
+    load(&mut app, module, 0, &kick(dir));
+    let line = serde_json::json!({ "cmd": "save", "path": dir.join("Song.ron") }).to_string();
+    (app, crate::dialogs::fake::hold_work(), line)
+}
+
+/// Shows the frames that an answer waits for. Nothing here waits for the engine.
+fn show_frames(app: &mut App) {
+    for _ in 0..FRAMES_BEFORE_ANSWER {
+        let _ = app.send(Message::ControlFrame(Instant::now()));
+    }
+}
+
+/// `save` answers once the patch is written, or the save failed, also when its audio
+/// has to be made first. One that joins a save answers with it.
+#[test]
+fn the_save_command_answers_when_the_save_has_ended() {
+    let dir = TempDir::new("control-save");
+    let (mut app, held, line) = app_with_audio(&dir);
+    let first = start(&mut app, &line);
+    let second = start(&mut app, &line);
+    show_frames(&mut app);
+    assert!(first.try_recv().is_err() && second.try_recv().is_err(), "not yet");
+    assert!(app.run_held_work(0));
+    show_frames(&mut app);
+    assert!(first.try_recv().unwrap().is_ok() && second.try_recv().unwrap().is_ok());
+    assert!(dir.join("Song.ron").is_file());
+    drop(held);
+
+    let (mut app, _held, line) = app_with_audio(&dir);
+    let third = start(&mut app, &line);
+    std::fs::remove_dir_all(dir.join("Song.audio")).unwrap();
+    std::fs::write(dir.join("Song.audio"), "in the way").unwrap();
+    assert!(app.run_held_work(0));
+    show_frames(&mut app);
+    let why = third.try_recv().unwrap().unwrap_err();
+    assert!(why.starts_with("Could not save \"Song.ron\""), "{why}");
+    assert!(!app.run_held_work(0));
+}
+
+/// At most 16 commands wait for one save. One more fails, and the others are answered.
+#[test]
+fn at_most_sixteen_commands_wait_for_a_save() {
+    let dir = TempDir::new("control-save-many");
+    let (mut app, _held, line) = app_with_audio(&dir);
+    let calls: Vec<_> = (0..16).map(|_| start(&mut app, &line)).collect();
+    let refused = start(&mut app, &line);
+    let why = "16 commands wait for this save already".to_string();
+    assert_eq!(refused.try_recv(), Ok(Err(why)));
+    assert!(app.run_held_work(0));
+    show_frames(&mut app);
+    assert!(calls.iter().all(|call| call.try_recv().unwrap().is_ok()));
+}
+
+/// `save` fails at once during a drag, which a script can then release.
+#[test]
+fn the_save_command_fails_during_a_drag() {
+    use loom_canvas::CanvasEvent;
+    let dir = TempDir::new("control-save-drag");
+    let (mut app, held, line) = app_with_audio(&dir);
+    let _ = app.send(Message::Canvas(CanvasEvent::GestureStart));
+    let refused = start(&mut app, &line);
+    assert_eq!(refused.try_recv(), Ok(Err("cannot save during a drag".to_string())));
+    assert_eq!(held.len(), 0);
+
+    let _ = app.send(Message::Canvas(CanvasEvent::GestureEnd));
+    let saved = start(&mut app, &line);
+    assert!(app.run_held_work(0));
+    show_frames(&mut app);
+    assert!(saved.try_recv().unwrap().is_ok());
+}
+
+/// `new`, `open`, and `quit` stop a save that a button started, and leave nothing of
+/// it.
+#[test]
+fn commands_that_drop_the_patch_stop_its_save() {
+    let dir = TempDir::new("control-stop");
+    std::fs::write(dir.join("Choir.ron"), "Patch(version: 1)").unwrap();
+    let open = serde_json::json!({ "cmd": "open", "path": dir.join("Choir.ron") }).to_string();
+    for line in [r#"{"cmd":"new"}"#, &open, r#"{"cmd":"quit"}"#] {
+        let (mut app, _held, save) = app_with_audio(&dir);
+        let _ = app.begin_save(crate::saving::Target::known(dir.join("Song.ron")), None);
+        // Its command, when it was one, has an answer too.
+        let saving = start(&mut app, &save);
+        let _ = start(&mut app, line);
+        assert_eq!(saving.try_recv(), Ok(Err("the save was stopped".to_string())), "{line}");
+        while app.run_held_work(0) {}
+        assert!(!dir.join("Song.ron").exists(), "{line}");
+        assert!(!dir.join("Song.audio").exists(), "{line}");
+        assert_eq!(app.alerts.status().find("Saving"), None, "{line}");
+    }
+}
+
+/// `quit` stops a save to the library too. `new` does not.
+#[test]
+fn only_quit_stops_a_save_to_the_library() {
+    let dir = TempDir::new("control-library");
+    for (line, kept) in [(r#"{"cmd":"new"}"#, true), (r#"{"cmd":"quit"}"#, false)] {
+        let (mut app, _held, _) = app_with_audio(&dir);
+        let file = app.current_patch();
+        let target = crate::saving::Target::known(dir.join("library/Voice.ron"));
+        assert!(app.save_library_file(file, target, "Voice".to_string()));
+        let _ = start(&mut app, line);
+        while app.run_held_work(0) {}
+        assert_eq!(dir.join("library/Voice.ron").exists(), kept, "{line}");
+        assert_eq!(dir.join("library/Voice.audio").exists(), kept, "{line}");
+        let _ = std::fs::remove_dir_all(dir.join("library"));
+    }
 }
 
 /// `panic` and `toolbar` with `button: "panic"` run panic, also with no
@@ -2449,7 +2633,10 @@ fn a_failed_scripted_replace_answer_is_an_error() {
     let (mut app, _dir, folder) = scripted_with_a_file("control-answer-replace");
     let path = folder.join("mine.ron");
     std::fs::remove_dir_all(&folder).unwrap();
-    app.overlays.question = Some(Question::replace(path, Some(AfterDiscard::Close)));
+    app.overlays.question = Some(Question::replace(
+        crate::saving::Target::known(path),
+        Some(AfterDiscard::Close),
+    ));
     let error = run(&mut app, r#"{"cmd": "toolbar", "button": "replace"}"#).unwrap_err();
     assert!(error.starts_with("Could not save"), "{error}");
     assert!(!app.quit, "the next step did not run");
