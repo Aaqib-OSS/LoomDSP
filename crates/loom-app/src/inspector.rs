@@ -12,6 +12,7 @@ use serde::Serialize;
 
 pub(crate) mod access;
 pub(crate) mod chooser;
+pub(crate) mod exposure;
 pub(crate) mod ids;
 pub(crate) mod panel;
 
@@ -56,6 +57,15 @@ pub(crate) enum Message {
     /// Takes the `index`th surface item off the sub-patch tile `module`,
     /// and off every surface above that re-exposed it.
     Unexpose { module: u32, index: usize },
+    /// Expose (when `expose`) or Unexpose on widget `widget` of tile
+    /// `tile`, from its canvas menu: on the tile's own surface when `own`,
+    /// else on the enclosing one (panels.md, Canvas context menu).
+    WidgetExposure {
+        tile: u32,
+        widget: usize,
+        own: bool,
+        expose: bool,
+    },
     /// Edit a sub-patch's name without changing the patch yet.
     SubPatchNameDraft { module: u32, value: String },
     /// Apply the sub-patch's name as one undo step.
@@ -242,6 +252,17 @@ pub struct ExposedRow {
 /// What the Expose button calls the patch's own surface (panels.md, Adding
 /// and removing).
 const FRONT_PANEL_NAME: &str = "front panel";
+
+/// What a button or a status line calls a sub-patch's surface: its name,
+/// or "this sub-patch" where a patch file gave it none, so no button reads
+/// "Expose on " with nothing after it.
+pub(crate) fn surface_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        "this sub-patch".to_string()
+    } else {
+        name.to_string()
+    }
+}
 
 /// The Expose or Unexpose button on a parameter's or a display's row
 /// (sub-patches.md, Exposing). The button names the surface it acts on: "Expose on Voice",
@@ -800,6 +821,12 @@ impl App {
             Message::Expose { module, index } => self.expose(module, index),
             Message::ExposeDisplay { module, item } => self.expose_display(module, &item),
             Message::Unexpose { module, index } => self.keeping_row_focus(|app| app.unexpose(module, index)),
+            Message::WidgetExposure {
+                tile,
+                widget,
+                own,
+                expose,
+            } => self.widget_exposure(tile, widget, own, expose),
             Message::SubPatchNameDraft { module, value } => self.session.gestures.draft_label(module, value),
             Message::SubPatchNameApply { module } => {
                 if let Some(value) = self.session.gestures.take_label(module) {
@@ -1091,7 +1118,7 @@ impl App {
         let hierarchy = &self.session.hierarchy;
         let level = hierarchy.level_of(ModuleId(tile));
         let surface = match hierarchy.definition_at(&level) {
-            Some(definition) => definition.metadata.name.clone(),
+            Some(definition) => surface_name(&definition.metadata.name),
             None if level.is_root() => FRONT_PANEL_NAME.to_string(),
             None => return None,
         };
@@ -1792,7 +1819,7 @@ fn spread_rows(hierarchy: &loom_patch::Hierarchy, instance: ModuleId) -> Vec<Spr
 /// button says it. A tile inside a sub-patch of the same name says which is
 /// which, on the enclosing button `outer` too.
 fn surface_names(hierarchy: &loom_patch::Hierarchy, id: ModuleId, outer: Option<&mut ExposureRow>) -> String {
-    let mut surface = hierarchy.tile_name(id).unwrap_or_default();
+    let mut surface = surface_name(&hierarchy.tile_name(id).unwrap_or_default());
     if let Some(outer) = outer
         && outer.surface == surface
     {

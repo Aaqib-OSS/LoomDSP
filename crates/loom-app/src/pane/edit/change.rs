@@ -115,6 +115,18 @@ impl Done {
         })
     }
 
+    /// What a drop that exposes `dropped` did: [`Done::of`], where a derived
+    /// panel is a designed one now even where nothing else moved, and the
+    /// dropped items are not counted as moved to fit (panels.md, Expose by
+    /// drag, One step of Undo).
+    pub(super) fn of_drop(arranging: &Arranging, arranged: &Arranged, dropped: &[String]) -> Self {
+        let mut done = Self::of(arranging, arranged).unwrap_or_default();
+        done.by_hand = arranging.was_derived();
+        let dropped = |name: &&String| dropped.contains(name);
+        done.moved = arranged.moved.iter().filter(|name| !dropped(name)).count();
+        done
+    }
+
     /// This, and then `more`.
     fn and(self, more: Self) -> Self {
         Self {
@@ -126,7 +138,7 @@ impl Done {
     }
 
     /// `text`, and what else there is to say.
-    fn said(&self, text: &str) -> String {
+    pub(super) fn said(&self, text: &str) -> String {
         let fit = (self.moved > 0).then(|| format!("{} moved to fit.", count(self.moved, "control")));
         let room = (self.no_room > 0).then(|| {
             let kept = if self.no_room == 1 { "It is" } else { "They are" };
@@ -145,7 +157,7 @@ impl Done {
 }
 
 /// `more` after `said`, as sentences.
-fn joined(said: &str, more: &str) -> String {
+pub(super) fn joined(said: &str, more: &str) -> String {
     let dot = if said.is_empty() || said.ends_with('.') {
         ""
     } else {
@@ -208,7 +220,7 @@ impl App {
 
     /// Runs `change`, which other words of the app can follow in the status
     /// line, and gives those words back.
-    pub(super) fn words_of(&mut self, change: impl FnOnce(&mut Self)) -> Option<(String, Severity)> {
+    pub(crate) fn words_of(&mut self, change: impl FnOnce(&mut Self)) -> Option<(String, Severity)> {
         let before = self.alerts.status().to_string();
         change(self);
         let after = self.alerts.status();
@@ -475,16 +487,18 @@ impl App {
         });
         match (text, open.refused) {
             (Some(text), None) => self.say_with(&text, words),
-            (Some(text), Some(refusal)) => {
-                // What came of it, such as a tile that is now a copy, is
-                // said with it.
+            // A drag says its refusal when it ends, with what it did and
+            // what came of that, such as a tile that is now a copy.
+            (Some(text), Some(refusal)) if dragged => {
                 let text = match words {
                     Some((words, _)) => joined(&text, &words),
                     None => text,
                 };
                 self.alerts.warn(joined(&refusal, &text));
             }
-            // A key says it at once.
+            // A key said its refusal as the items met the edge, so its
+            // release says only where they ended.
+            (Some(text), Some(_)) => self.say_with(&text, words),
             (None, Some(refusal)) if dragged => self.alerts.warn(refusal),
             _ => {}
         }

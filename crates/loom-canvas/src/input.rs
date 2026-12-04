@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 mod event;
+mod expose_hint;
 mod face_input;
 mod focus;
 mod frame;
@@ -56,8 +57,9 @@ mod typed_field;
 pub use map::{MapGraph, MapLine, MapLineKind, MapView};
 
 pub use event::{BrowserPlacement, CanvasEvent, ControlPart};
+pub use expose_hint::HINT_DELAY;
 pub use frame::FrameCache;
-pub use panel_edit::{EditEvent, EditGrab, EditItem, EditKind, PanelEdit, panel_grip, panel_room};
+pub use panel_edit::{EditEvent, EditGrab, EditItem, EditKind, PanelEdit, outline_dashes, panel_grip, panel_room};
 // What the widget's text drawing needs from the files below.
 pub(crate) use overlay::learned_label;
 pub(crate) use typed_field::{FIELD_HEIGHT_PX, FIELD_PADDING_PX, FIELD_TEXT_PX, FIELD_WIDTH_PX, typed_reason_bounds};
@@ -106,6 +108,9 @@ pub struct LearnView {
 
 /// Says why typed text is not a value of a control: module, widget, text.
 type TypedCheck<'a> = Box<dyn Fn(u32, usize, &str) -> Result<(), String> + 'a>;
+
+/// The check for the expose tip. See [`CanvasModel::expose_check`].
+type ExposeCheck<'a> = Box<dyn Fn(u32, &[usize]) -> bool + 'a>;
 
 /// The canvas's view model: what the canvas shows this frame, as the app
 /// gives it. It holds the scene, the selection, the live values, and the
@@ -182,6 +187,14 @@ pub struct CanvasModel<'a> {
     /// What a panel shows of its items, and whether it is edited
     /// (panels.md, Edit).
     panel_edit: Option<&'a PanelEdit>,
+    /// The hover text's last line on a control a key-drag takes to the
+    /// panel, while the Panel pane is open: "Cmd-drag to the panel to
+    /// expose it." `None` while it is closed, which also turns off the hint
+    /// of a held key (panels.md, Expose by drag, How a player finds it).
+    expose_tip: Option<&'a str>,
+    /// Whether a drag with the key would expose something new. See
+    /// [`CanvasModel::expose_check`].
+    expose_check: Option<ExposeCheck<'a>>,
 }
 
 /// Everything a [`CanvasModel`] gives the canvas to show, as one value a
@@ -228,6 +241,7 @@ pub struct DrawKey {
     reduced_motion: bool,
     panel_zoom: f32,
     panel_edit: Option<PanelEdit>,
+    expose_tip: Option<String>,
 }
 
 /// The view a framing uses in place of fitting the whole scene. See
@@ -433,7 +447,9 @@ impl PointerDrag {
     /// The drag an interaction is, or `None` when idle.
     fn of(interaction: &Interaction) -> Option<Self> {
         Some(match interaction {
-            Interaction::Idle | Interaction::Scrolling { .. } => return None,
+            // An expose drag is drawn by the app, over the panels, so the
+            // canvas has no drag of its own to show for it.
+            Interaction::Idle | Interaction::Scrolling { .. } | Interaction::Expose { .. } => return None,
             Interaction::Panning { .. } => Self::Pan,
             Interaction::Moving { ids, .. } => Self::Move(ids.clone()),
             Interaction::Resizing { module, .. } => Self::Resize(*module),
@@ -516,6 +532,8 @@ impl<'a> CanvasModel<'a> {
             reduced_motion: false,
             panel_zoom: 1.0,
             panel_edit: None,
+            expose_tip: None,
+            expose_check: None,
         }
     }
 
@@ -563,6 +581,8 @@ impl<'a> CanvasModel<'a> {
             reduced_motion,
             panel_zoom,
             panel_edit,
+            expose_tip,
+            expose_check: _,
         } = self;
         DrawKey {
             scene: (scene.generation(), scene.overlay_generation()),
@@ -595,6 +615,7 @@ impl<'a> CanvasModel<'a> {
             reduced_motion: *reduced_motion,
             panel_zoom: *panel_zoom,
             panel_edit: panel_edit.cloned(),
+            expose_tip: expose_tip.map(str::to_string),
         }
     }
 
@@ -919,6 +940,29 @@ impl<'a> CanvasModel<'a> {
         self
     }
 
+    /// The hover text's last line on a control a key-drag takes to the
+    /// panel, while the Panel pane is open, or `None` while it is closed.
+    /// While it is set, the shortcut key held for half a second reports
+    /// [`CanvasEvent::ExposeHint`] (panels.md, Expose by drag, How a player
+    /// finds it).
+    pub fn expose_tip(mut self, tip: Option<&'a str>) -> Self {
+        self.expose_tip = tip;
+        self
+    }
+
+    /// Whether a drag with the key from these widgets of a module would
+    /// expose something not on the panel yet. The hover text shows the
+    /// expose tip only where it says yes, so the tip never promises a drag
+    /// that only says no, and a control exposed already keeps its note
+    /// alone. It is asked only for the control under the pointer, while
+    /// hover text shows. Without it, every control a drag with the key
+    /// takes shows the tip (panels.md, Expose by drag, How a player finds
+    /// it).
+    pub fn expose_check(mut self, check: impl Fn(u32, &[usize]) -> bool + 'a) -> Self {
+        self.expose_check = Some(Box::new(check));
+        self
+    }
+
     /// The zoom to show a panel scene at ([`Scene::panel`]). It does nothing
     /// on a patch's canvas, whose zoom is the player's.
     pub fn panel_zoom(mut self, zoom: f32) -> Self {
@@ -1004,6 +1048,7 @@ impl<'a> CanvasModel<'a> {
     ) {
         self.handle(state, event, pointer, bounds, now, out);
         self.sync_hover_text(state, now, out);
+        self.sync_expose_hint(state, now, out);
     }
 
     fn emit(&self, out: &mut Reaction, event: CanvasEvent) {
@@ -1020,6 +1065,15 @@ impl<'a> CanvasModel<'a> {
     /// the interaction is replaced or cut off, so a start always has an end.
     /// The edit group ends separately, with [`CanvasModel::end_edit_group`].
     fn end_gestures(&self, state: &mut CanvasInput, out: &mut Reaction) {
+        if let Interaction::Expose { moved, .. } = &state.interaction {
+            let moved = *moved;
+            // Only a drag that has begun has anything to cancel
+            // (panels.md, Expose by drag, What ends it).
+            if moved {
+                self.emit(out, CanvasEvent::ExposeCancel { escape: false });
+            }
+            state.interaction = Interaction::Idle;
+        }
         if matches!(
             state.interaction,
             Interaction::Wiring {
@@ -1239,6 +1293,23 @@ enum Interaction {
         /// The positions last sent.
         position: (f32, f32),
     },
+    /// A press with the shortcut key on a control or a display, to drag it
+    /// to the panel and expose it (panels.md, Expose by drag). The value is
+    /// never touched.
+    Expose {
+        module: u32,
+        /// The widget, or the controls a face's handle moves.
+        widgets: Vec<usize>,
+        /// Where the press was, in world coordinates.
+        start: Point,
+        /// True once the pointer has gone half a grid step from `start`, as
+        /// a tile move needs: from then on it is a drag.
+        moved: bool,
+        /// The frame key of the patch it was pressed in. A press not yet
+        /// dragged is dropped once another patch opens, so it never starts
+        /// a drag of the old patch's widget on the new one.
+        frame: u64,
+    },
     /// Dragging a knob's range arc or a fader's bar: its depth, not its value.
     Depth {
         module: u32,
@@ -1272,7 +1343,7 @@ impl Interaction {
     /// on hover.
     fn cursor(&self) -> Option<Cursor> {
         Some(match self {
-            Self::Panning { .. } | Self::Moving { .. } => Cursor::Grabbing,
+            Self::Panning { .. } | Self::Moving { .. } | Self::Expose { .. } => Cursor::Grabbing,
             Self::Resizing { .. } => Cursor::ResizeDiagonal,
             Self::Turning { drag, .. } | Self::Depth { drag, .. } | Self::Range { drag, .. } => drag_cursor(drag),
             Self::Scrolling { .. } => Cursor::Default,
@@ -1393,6 +1464,8 @@ pub struct CanvasInput {
     pub(crate) faces: crate::budget::MovingFaces,
     /// The time of the last event, for a tick due at once.
     last_now: Option<Instant>,
+    /// The held shortcut key and the expose hint it shows (`expose_hint.rs`).
+    expose_hint: expose_hint::HintState,
 }
 
 /// The moment an event arrives in: where the pointer is, where the canvas
@@ -1600,7 +1673,8 @@ impl CanvasInput {
     }
 
     /// When the canvas next needs to wake with no input, if it does: the
-    /// earliest of an edit group closing and hover text appearing.
+    /// earliest of an edit group closing, hover text appearing, a moving
+    /// face's tick, and the hint of a held shortcut key.
     ///
     /// This is a fact of the state, so it can be asked at any time and
     /// gives the same answer until an event changes it. The driver wakes
@@ -1613,7 +1687,11 @@ impl CanvasInput {
         let faces = (!model.reduced_motion && self.faces.waiting(&model.moving_faces(self)))
             .then(|| self.faces.budget.next_tick().or(self.last_now))
             .flatten();
-        [edit_group, self.hover_text.due(), faces].into_iter().flatten().min()
+        let hint = self.expose_hint.due().filter(|_| model.expose_tip.is_some());
+        [edit_group, self.hover_text.due(), faces, hint]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Notes the canvas's last frame: how long the shell measured it took

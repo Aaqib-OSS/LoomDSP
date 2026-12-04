@@ -135,3 +135,22 @@ fn canvas_text_meets_wcag_minimum_contrast() {
         assert!(ratio >= crate::floors::TEXT_CONTRAST, "{name}: {ratio:.2}:1");
     }
 }
+
+/// The ghost over the panel is the ghost's fill laid over the panel's fill
+/// at its alpha, as the window draws it, and it is opaque.
+#[test]
+fn the_ghost_on_the_tile_is_its_fill_over_the_tile() {
+    let s = &DARK;
+    let under = s.surfaces.tile;
+    let ghost = s.ghost_fill();
+    let over = |c: f32, u: f32| c * ghost.a + u * (1.0 - ghost.a);
+    let made = s.ghost_on_tile();
+    for (got, want) in [
+        (made.r, over(ghost.r, under.r)),
+        (made.g, over(ghost.g, under.g)),
+        (made.b, over(ghost.b, under.b)),
+        (made.a, 1.0),
+    ] {
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    }
+}

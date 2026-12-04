@@ -172,6 +172,20 @@ pub struct Alerts {
     status: String,
     /// Temporary keyboard help. A warning or a later message takes precedence.
     pub(crate) canvas_hint: Option<CanvasHint>,
+    /// What a drag with the held shortcut key would do, such as "Drag to
+    /// the panel to expose Cutoff". It shows over the line while it is
+    /// set, never over a warning, and is not spoken (panels.md, Expose by
+    /// drag, How a player finds it). The app sets it after every update,
+    /// through [`Alerts::set_expose_hint`].
+    pub(crate) expose_hint: Option<String>,
+    /// True once a spoken result came after the hint: the result keeps the
+    /// line, as a later message does over the canvas's keyboard help, until
+    /// the hint has new words in a later update or the key is held anew.
+    hint_covered: bool,
+    /// True once a result was spoken since the hint's words were last set:
+    /// in the update that is ending when they are set next. Such a result
+    /// keeps the line even when the hint's words change in that update.
+    spoken_since_hint: bool,
     /// How the status line reads: info, a warning, or an error.
     severity: Severity,
     /// The problems kept on screen, one per cause, oldest first.
@@ -219,11 +233,31 @@ impl Alerts {
         alerts
     }
 
+    /// Sets the expose hint's words, once at the end of every update. New
+    /// words, or a hint after none, show over a spoken result from an
+    /// earlier update. A result spoken in this update keeps the line, also
+    /// when the words change with it, as an Undo with the key held does, so
+    /// a screen reader hears what the line shows (WCAG 2.2, SC 4.1.3).
+    pub(crate) fn set_expose_hint(&mut self, words: Option<String>) {
+        if self.expose_hint != words {
+            self.expose_hint = words;
+            self.hint_covered = self.spoken_since_hint;
+        }
+        self.spoken_since_hint = false;
+    }
+
     /// The status line.
     pub fn status(&self) -> &str {
-        match self.canvas_hint {
-            Some(hint) if self.severity == Severity::Normal => hint.text(),
-            _ => &self.status,
+        if self.severity != Severity::Normal {
+            return &self.status;
+        }
+        match (
+            self.expose_hint.as_ref().filter(|_| !self.hint_covered),
+            self.canvas_hint,
+        ) {
+            (Some(hint), _) => hint,
+            (None, Some(hint)) => hint.text(),
+            (None, None) => &self.status,
         }
     }
 
@@ -289,6 +323,11 @@ impl Alerts {
     /// player waits for (WCAG 2.2, SC 4.1.3).
     pub fn announce(&mut self, status: impl Into<String>) {
         self.say(status);
+        // A spoken result takes the line from the expose hint, so a screen
+        // reader hears what the line shows (panels.md, Expose by drag, How
+        // a player finds it).
+        self.hint_covered = true;
+        self.spoken_since_hint = true;
         self.announced = Some((self.status.clone(), self.next_message()));
     }
 

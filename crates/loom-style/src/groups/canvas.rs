@@ -553,6 +553,24 @@ crate::group! {
         corner: Size,
         /// The room round the panel, for the marks of an item at its edge.
         margin: Spacing,
+        /// The solid outline of the place a dragged control would take on
+        /// the panel: its width.
+        drop: Stroke,
+        /// The two equal sides of the filled arrow on that outline's
+        /// top-left corner, which points into the place.
+        drop_arrow: Size,
+        /// The ring in the panel's fill round that outline and its arrow:
+        /// the width of a line on their edges, under them, so half of it
+        /// shows on each side of the outline and outside the arrow. They
+        /// then read where they cross anything else, such as the ghost's
+        /// dashes in the same colour.
+        drop_ring: Stroke,
+        /// How far outside an item that is exposed already its outline
+        /// sits, so it never lands on the item's selected edge.
+        drop_clear: Spacing,
+        /// The opacity of the dragged control's ghost: its fill, under its
+        /// dashed outline and its label.
+        ghost: Ratio,
     }
 }
 

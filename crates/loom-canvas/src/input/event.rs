@@ -113,6 +113,55 @@ pub enum CanvasEvent {
     AssignDrop { from: PortRef, at: Option<Point> },
     /// The output drag ended without an inspector drop.
     AssignCancel,
+    /// A control or a display is dragged off its tile with Cmd held (Ctrl
+    /// where Cmd is not the shortcut key), to expose it on the panel
+    /// (panels.md, Expose by drag). Sent on each move once the drag has
+    /// begun. `at` is the pointer in window coordinates, or `None` when it
+    /// left the window. The value is never touched.
+    ///
+    /// The app may cancel a drag the canvas does not know has ended: a
+    /// closed pane, another level, or another change to the patch. The
+    /// canvas keeps sending this event and then a drop. So after it cancels
+    /// a drag itself, the app ignores `ExposeDrag` and `ExposeDrop` until
+    /// the next `ExposeDrop` or `ExposeCancel`. Once a drag has begun, the
+    /// canvas always ends it with exactly one of those two.
+    ExposeDrag {
+        /// Module ID of the tile.
+        module: u32,
+        /// What is dragged, as indices in the module's panel widgets: the
+        /// widget, or the one or two controls a face's handle moves.
+        widgets: Vec<usize>,
+        /// Where the pointer is, in window coordinates.
+        at: Option<Point>,
+    },
+    /// The expose drag was let go. The app exposes the widget where `at`
+    /// is on the panel, or says why it did not.
+    ExposeDrop {
+        /// Module ID of the tile.
+        module: u32,
+        /// What is dropped, as in [`CanvasEvent::ExposeDrag`].
+        widgets: Vec<usize>,
+        /// Where the pointer was let go, in window coordinates, or `None`
+        /// outside the window.
+        at: Option<Point>,
+    },
+    /// The expose drag ended with no drop: Escape, a lost pointer, a lost
+    /// window focus, or a pop-up that took the keys.
+    ExposeCancel {
+        /// True when the player pressed Escape. Only then does the app say
+        /// that the drag was cancelled (panels.md, Expose by drag).
+        escape: bool,
+    },
+    /// What a drag with the shortcut key would take to the panel from
+    /// under the pointer: module ID and widget indices, as in
+    /// [`CanvasEvent::ExposeDrag`]. It is set once the key has been held
+    /// for half a second while the Panel pane is open
+    /// ([`CanvasModel::expose_tip`](crate::CanvasModel::expose_tip)), and
+    /// `None` again when the key is let go, the pointer leaves the control,
+    /// or a gesture starts. Sent only when it changes. The app shows the
+    /// grab pointer and the status line from it (panels.md, Expose by drag,
+    /// How a player finds it).
+    ExposeHint(Option<(u32, Vec<usize>)>),
     /// Delete modules.
     Delete(Vec<u32>),
     /// Set a control on a module's panel to a value, as a screen reader's
@@ -275,6 +324,10 @@ pub enum CanvasEvent {
     TileMenu {
         /// The module whose menu opens.
         module: u32,
+        /// The widget of its panel the menu is for: the control or display
+        /// under the pointer, or the focused control when a key asked.
+        /// `None` for the tile itself.
+        widget: Option<usize>,
         /// Menu position in window coordinates.
         at: Point,
         /// Canvas area for positioning the menu.

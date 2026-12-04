@@ -812,7 +812,8 @@ impl Message {
                     | M::DropRow(_)
                     | M::Expose { .. }
                     | M::ExposeDisplay { .. }
-                    | M::Unexpose { .. } => false,
+                    | M::Unexpose { .. }
+                    | M::WidgetExposure { .. } => false,
                 };
                 from(field, InputOwner::Canvas)
             }
@@ -983,6 +984,7 @@ impl Message {
                     | CanvasEvent::GestureEnd
                     | CanvasEvent::EditGroupEnd
                     | CanvasEvent::AssignCancel
+                    | CanvasEvent::ExposeCancel { .. }
             ),
             // A close asks over the browser, and Cancel returns to it: rows
             // read meanwhile must not go missing.

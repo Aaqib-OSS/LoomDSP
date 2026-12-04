@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) mod access;
 pub(crate) mod change;
 pub(crate) mod choices;
+pub(crate) mod expose;
 pub(crate) mod inspect;
 pub(crate) mod keys;
 pub(crate) mod menu;
@@ -339,7 +340,7 @@ fn grows(kind: &WidgetViewKind) -> bool {
 }
 
 /// True for an event of the pane's canvas that Edit takes. The rest would
-/// change a value.
+/// change a value. The camera's changes none: an expose drag follows it.
 pub(super) fn takes(event: &CanvasEvent) -> bool {
     matches!(
         event,
@@ -354,6 +355,7 @@ pub(super) fn takes(event: &CanvasEvent) -> bool {
             | CanvasEvent::VisibleDisplays(_)
             | CanvasEvent::VisibleControls(_)
             | CanvasEvent::TraceDetail(_)
+            | CanvasEvent::Camera(_)
     )
 }
 

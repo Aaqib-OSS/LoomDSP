@@ -61,6 +61,17 @@ pub(crate) struct Pane {
     names: Vec<Option<String>>,
     /// Its Edit mode.
     pub(crate) edit: edit::Edit,
+    /// A control or a display being dragged onto it from a tile
+    /// (panels.md, Expose by drag).
+    pub(crate) expose: Option<edit::expose::ExposeDrag>,
+    /// What a drag with the held shortcut key would take from under the
+    /// pointer on the canvas, as the canvas last reported it (panels.md,
+    /// Expose by drag, How a player finds it).
+    pub(crate) hint: Option<(u32, Vec<usize>)>,
+    /// A line said as the app moved the keys to a control: the control and
+    /// the line. The report of that one focus move shows no key help over
+    /// the line, so the player sees it and a screen reader hears it.
+    pub(crate) said_with_focus: Option<((u32, usize), String)>,
 }
 
 impl Default for Pane {
@@ -72,6 +83,9 @@ impl Default for Pane {
             last: None,
             names: Vec::new(),
             edit: edit::Edit::default(),
+            expose: None,
+            hint: None,
+            said_with_focus: None,
         }
     }
 }
@@ -86,6 +100,10 @@ impl Pane {
     /// one before.
     pub(crate) fn level_changed(&mut self) {
         self.last = None;
+        // Another level cancels an expose drag (panels.md, Expose by drag).
+        if let Some(drag) = &mut self.expose {
+            drag.end();
+        }
     }
 
     /// The controls the keys reach, in the order Tab takes them.
@@ -245,6 +263,8 @@ impl App {
     /// Closes the pane. What is held in it ends first, as its element goes
     /// with no word of its own, and what only it showed stops.
     fn close_pane(&mut self) {
+        // A closed pane ends a drag onto it (panels.md, Expose by drag).
+        self.end_expose_drag();
         self.leave_edit();
         self.release_view(View::Pane);
         if std::mem::take(&mut self.session.pane.gesture) {
@@ -301,6 +321,15 @@ impl App {
                 self.view_event(View::Pane, event);
             }
             CanvasEvent::Edit(event) => self.edit_event(event),
+            // The pane's camera moved, as its zoom follows the canvas's. The
+            // pointer may be over another cell now, so an expose drag works
+            // out its marks again, and the outline, the pointer, and the drop
+            // stay on one place (panels.md, Expose by drag).
+            CanvasEvent::Camera(_) => {
+                if self.session.pane.expose.is_some() {
+                    self.drop_change(Self::show_drop);
+                }
+            }
             CanvasEvent::MeterMenu { widget, at, .. } => self.open_meter_menu(widget, at),
             CanvasEvent::TabOut { .. }
             | CanvasEvent::ButtonPressed { .. }
@@ -333,11 +362,14 @@ impl App {
             | CanvasEvent::AssignDrag { .. }
             | CanvasEvent::AssignDrop { .. }
             | CanvasEvent::AssignCancel
+            | CanvasEvent::ExposeDrag { .. }
+            | CanvasEvent::ExposeDrop { .. }
+            | CanvasEvent::ExposeCancel { .. }
+            | CanvasEvent::ExposeHint(_)
             | CanvasEvent::Delete(_)
             | CanvasEvent::OpenBrowser { .. }
             | CanvasEvent::ProbeMenu { .. }
             | CanvasEvent::OpenTile(_)
-            | CanvasEvent::Camera(_)
             | CanvasEvent::TileMenu { .. }
             | CanvasEvent::Paste { .. }
             | CanvasEvent::ToggleRun

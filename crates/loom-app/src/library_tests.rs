@@ -10,6 +10,7 @@ use crate::{App, Loaded, Message, Source, browser};
 use loom_core::{EngineConfig, ModuleId, ModuleNames};
 use loom_patch::{ModulePath, Patch};
 use loom_test::TempDir;
+use loom_ui_core::{Modifiers, Point};
 use std::path::{Path, PathBuf};
 
 /// A library item: a pitch port into a sine through a multiply whose gain
@@ -1485,6 +1486,57 @@ fn a_range_that_unlinks_the_tile_moves_the_value() {
     assert_eq!(now(&ui), (linked, range, value));
 }
 
+/// A knob dragged with the shortcut key onto the pane of a linked tile is
+/// exposed there, and the tile becomes a copy, in one step: one Undo
+/// brings back the link and takes the knob off the surface.
+#[test]
+fn an_expose_drag_in_a_linked_tile_unlinks_it_in_one_step() {
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    ui.resize(1800.0, 900.0);
+    let tile = insert(&mut ui, "Voice", true);
+    let level = ui.app().session.hierarchy.path_of(ModuleId(tile));
+    ui.send(Message::TogglePane);
+    ui.send(Message::OpenLevel(level.clone()));
+    ui.redraw();
+    let snapshot = ui.app().ui_snapshot();
+    let (label, bounds) = (snapshot.tiles.iter())
+        .flat_map(|tile| &tile.widgets)
+        .find_map(|widget| {
+            let free = widget.kind == "knob" && !widget.exposed;
+            free.then(|| (widget.label.clone(), widget.bounds))
+                .and_then(|(label, at)| Some((label, at?)))
+        })
+        .expect("a knob that is not exposed");
+    let canvas = ui.canvas();
+    let at = canvas.camera.to_screen(Point::new(
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ));
+    let from = Point::new(canvas.bounds.x + at.x, canvas.bounds.y + at.y);
+    let pane = ui.pane().expect("the pane is open");
+    let to = Point::new(
+        pane.bounds.x + pane.bounds.width / 2.0,
+        pane.bounds.y + pane.bounds.height / 2.0,
+    );
+    let linked = |ui: &Ui| ui.app().session.hierarchy.library_of(ModuleId(tile)).is_some();
+    let exposed = |ui: &Ui| {
+        let items = ui.app().session.hierarchy.surface_items(&level);
+        items.iter().any(|item| item.name == label)
+    };
+    assert!(linked(&ui) && !exposed(&ui));
+    let before = ui.app().session.edits.history.len();
+    let _ = ui.hold(Modifiers::platform_shortcut());
+    let _ = ui.drag(from, to, 8);
+    let _ = ui.hold(Modifiers::NONE);
+    ui.redraw();
+    assert!(exposed(&ui), "{}", ui.app().ui_snapshot().status);
+    assert!(!linked(&ui), "the tile is a copy now");
+    assert_eq!(ui.app().session.edits.history.len(), before + 1, "in one step");
+    ui.send(Message::Undo);
+    assert!(linked(&ui) && !exposed(&ui), "one Undo takes both back");
+}
+
 /// An arrow that was refused leaves the tile linked, and the press that joins
 /// its step and moves the item unlinks it in that one step.
 #[test]
@@ -1583,8 +1635,9 @@ fn reading_a_library_file_ends_a_drag_first() {
 }
 
 /// A held arrow in the panel of a linked sub-patch that moves an item and
-/// then meets the edge says the refusal, where the item is, and that the
-/// tile is now a copy (sub-patches.md, Copies and editing).
+/// then meets the edge says, on release, where the item is and that the
+/// tile is now a copy (sub-patches.md, Copies and editing). The refusal was
+/// said as the item met the edge.
 #[test]
 fn a_held_arrow_refused_in_a_linked_panel_says_it_is_a_copy() {
     use crate::pane::edit::Message as Edit;
@@ -1607,7 +1660,7 @@ fn a_held_arrow_refused_in_a_linked_panel_says_it_is_a_copy() {
     }
     ui.send(Message::PanelEdit(Edit::ArrowUp(Way::Right)));
     let status = ui.app().ui_snapshot().status;
-    assert!(status.starts_with("No room to the right. gain, column"), "{status}");
+    assert!(status.starts_with("gain, column"), "{status}");
     assert!(status.ends_with(&crate::levels::now_a_copy("Voice")), "{status}");
     assert_eq!(ui.app().session.hierarchy.library_of(ModuleId(voice)), None);
 }
@@ -1615,4 +1668,142 @@ fn a_held_arrow_refused_in_a_linked_panel_says_it_is_a_copy() {
 /// The panel widget of the Voice's gain, which a screen reader's text names.
 fn gain() -> loom_patch::arrange::PanelPart {
     loom_patch::arrange::PanelPart::Widget("gain".into())
+}
+
+/// A control dropped in Edit on the surface of a linked sub-patch says
+/// what was exposed, then that the tile is now a copy, and ends with the
+/// new widget's place (panels.md, Expose by drag, What is said).
+#[test]
+fn an_expose_drop_in_a_linked_panel_ends_with_the_place() {
+    use crate::pane::edit::Message as Edit;
+    use loom_canvas::CanvasEvent;
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    ui.resize(1800.0, 900.0);
+    let voice = insert(&mut ui, "Voice", true);
+    let inside = ui.app().session.hierarchy.path_of(ModuleId(voice));
+    ui.app_mut().show_level(&inside);
+    let _ = ui.redraw();
+    crate::pane::tests::toggle(&mut ui);
+    ui.send(Message::PanelEdit(Edit::Toggle));
+    // A knob inside that is not exposed yet.
+    let snapshot = ui.app().ui_snapshot();
+    let (module, widget) = (snapshot.tiles.iter())
+        .find_map(|tile| {
+            let found = tile.widgets.iter().position(|w| w.kind == "knob" && !w.exposed);
+            found.map(|widget| (tile.id, widget))
+        })
+        .expect("a knob that is not exposed");
+    let at = ui.pane().expect("the pane is open").bounds.center();
+    let widgets = vec![widget];
+    let drag = CanvasEvent::ExposeDrag {
+        module,
+        widgets: widgets.clone(),
+        at: Some(at),
+    };
+    ui.send(Message::Canvas(drag));
+    ui.send(Message::Canvas(CanvasEvent::ExposeDrop {
+        module,
+        widgets,
+        at: Some(at),
+    }));
+    let status = ui.app().ui_snapshot().status;
+    let copy = crate::levels::now_a_copy("Voice");
+    let (said, place) = status.split_once(&copy).unwrap_or_else(|| panic!("{status}"));
+    assert!(said.contains("is exposed on Voice"), "{status}");
+    assert!(place.contains("column") && place.contains("row"), "{status}");
+    assert_eq!(ui.app().session.hierarchy.library_of(ModuleId(voice)), None);
+}
+
+/// Expose from the inspector inside a linked sub-patch says what it exposed
+/// and that the tile is now a copy, as one spoken message (panels.md,
+/// Expose by drag, What is said; sub-patches.md, Copies and editing).
+#[test]
+fn exposing_inside_a_linked_tile_says_both() {
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    let tile = insert(&mut ui, "Voice", true);
+    let inside = ui.app().session.hierarchy.path_of(ModuleId(tile));
+    let sine = ui.app().session.hierarchy.id_at(&inside, 3).expect("the sine");
+    ui.app_mut().show_level(&inside);
+    let _ = ui.redraw();
+    let mut listener = crate::ui_test::announced::Listener::starts(&mut ui);
+    let _ = listener.hears(&mut ui);
+    let label = ui.app().exposure_target(sine.0, 0).expect("the sine's first value").3;
+    ui.send(Message::Inspector(crate::inspector::Message::Expose {
+        module: sine.0,
+        index: 0,
+    }));
+    let said = format!("{label} is exposed on Voice. Voice is now a copy. It no longer follows the library.");
+    assert_eq!(ui.app().alerts.status(), said);
+    assert_eq!(listener.hears(&mut ui), [said]);
+}
+
+/// Unexpose on a linked tile says what went and that the tile is now a
+/// copy, as one spoken message.
+#[test]
+fn unexposing_on_a_linked_tile_says_both() {
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    let tile = insert(&mut ui, "Voice", true);
+    let _ = ui.redraw();
+    let mut listener = crate::ui_test::announced::Listener::starts(&mut ui);
+    let _ = listener.hears(&mut ui);
+    ui.send(Message::Inspector(crate::inspector::Message::Unexpose {
+        module: tile,
+        index: 0,
+    }));
+    let said = "gain is no longer exposed on Voice. Voice is now a copy. It no longer follows the library.";
+    assert_eq!(ui.app().alerts.status(), said);
+    assert_eq!(listener.hears(&mut ui), [said]);
+}
+
+/// A control dragged with the key held from inside a linked sub-patch to
+/// the pane, with the expose hint on the line when the press came, says
+/// both what was exposed and that the tile is now a copy: the hint, which
+/// goes while the drag runs, hides neither (panels.md, Expose by drag, What
+/// is said).
+#[test]
+fn an_expose_drag_from_under_the_hint_says_both() {
+    use loom_ui_core::{Modifiers, Point};
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    ui.resize(1800.0, 900.0);
+    let voice = insert(&mut ui, "Voice", true);
+    let inside = ui.app().session.hierarchy.path_of(ModuleId(voice));
+    ui.app_mut().show_level(&inside);
+    let _ = ui.redraw();
+    crate::pane::tests::toggle(&mut ui);
+    let _ = ui.redraw();
+    let snapshot = ui.app().ui_snapshot();
+    let (label, bounds) = (snapshot.tiles.iter())
+        .find_map(|tile| {
+            let found = tile
+                .widgets
+                .iter()
+                .find(|w| w.kind == "knob" && !w.exposed && w.bounds.is_some());
+            found.map(|w| (w.label.clone(), w.bounds.expect("its bounds")))
+        })
+        .expect("a knob that is not exposed");
+    let view = ui.canvas();
+    let at = view.camera.to_screen(Point::new(
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    ));
+    let knob = Point::new(view.bounds.x + at.x, view.bounds.y + at.y);
+    let _ = ui.move_to(knob);
+    let _ = ui.hold(Modifiers::platform_shortcut());
+    let _ = ui.wake_after(loom_canvas::HINT_DELAY);
+    assert_eq!(ui.app().alerts.status(), format!("Drag to the panel to expose {label}"));
+    let mut listener = crate::ui_test::announced::Listener::starts(&mut ui);
+    let _ = listener.hears(&mut ui);
+    // Dropped on the pane with the key still held.
+    let pane = ui.pane().expect("the pane is open").bounds.center();
+    let _ = ui.drag(knob, pane, 8);
+    let _ = ui.redraw();
+    let status = ui.app().alerts.status().to_string();
+    let copy = crate::levels::now_a_copy("Voice");
+    assert!(status.contains(&format!("{label} is exposed on Voice")), "{status}");
+    assert!(status.contains(&copy), "{status}");
+    assert_eq!(listener.hears(&mut ui), [status]);
 }

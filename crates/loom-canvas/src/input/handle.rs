@@ -61,10 +61,7 @@ impl CanvasModel<'_> {
     ) {
         let over = pointer.is_some_and(|at| bounds.contains(at));
         let screen = relative(pointer, bounds);
-        state.size = bounds.size();
-        if self.hold_panel(state, bounds.size()) {
-            out.redraw();
-        }
+        self.follow_view(state, bounds.size(), out);
 
         let keys_elsewhere = match event {
             Some(Event::Key(KeyEvent::Pressed { key, modifiers, .. })) => {
@@ -87,7 +84,7 @@ impl CanvasModel<'_> {
             // Modifiers still count, so Shift held while the pop-up closes
             // is known on the next click.
             if let Some(Event::Key(KeyEvent::ModifiersChanged(modifiers))) = event {
-                state.modifiers = *modifiers;
+                state.set_modifiers(*modifiers, now);
             }
             // A pop-up has the keys. Nothing may stay held or half dragged
             // behind it. This runs on any event, redraws too, because the
@@ -134,8 +131,17 @@ impl CanvasModel<'_> {
 
         match event {
             Event::Key(KeyEvent::Pressed { key: Key::Escape, .. })
-                if matches!(state.interaction, Interaction::Wiring { .. }) =>
+                if matches!(
+                    state.interaction,
+                    Interaction::Wiring { .. } | Interaction::Expose { .. }
+                ) =>
             {
+                // Escape is the one cancel the player asked for, so the app
+                // says it.
+                if let Interaction::Expose { moved: true, .. } = state.interaction {
+                    self.emit(out, CanvasEvent::ExposeCancel { escape: true });
+                    state.interaction = Interaction::Idle;
+                }
                 self.end_gestures(state, out);
                 self.end_edit_group(out, false);
                 out.redraw();
@@ -320,7 +326,7 @@ impl CanvasModel<'_> {
                 }
             }
             Event::Key(KeyEvent::ModifiersChanged(modifiers)) => {
-                state.modifiers = *modifiers;
+                state.set_modifiers(*modifiers, now);
             }
             Event::Key(KeyEvent::Pressed {
                 key,
@@ -530,6 +536,29 @@ impl CanvasModel<'_> {
                         state.camera.pan(delta);
                         redraw = true;
                     }
+                    Interaction::Expose {
+                        moved: false, frame, ..
+                    } if *frame != self.frame_key => {
+                        // Pressed in a patch that is gone: no drag starts.
+                        state.interaction = Interaction::Idle;
+                    }
+                    Interaction::Expose {
+                        module,
+                        widgets,
+                        start,
+                        moved,
+                        ..
+                    } => {
+                        // The same distance that starts a tile move.
+                        let total = world - *start;
+                        *moved |= total.x.abs() >= GRID / 2.0 || total.y.abs() >= GRID / 2.0;
+                        if *moved {
+                            let at =
+                                (!state.outside_window).then(|| Point::new(bounds.x + screen.x, bounds.y + screen.y));
+                            let (module, widgets) = (*module, widgets.clone());
+                            self.emit(out, CanvasEvent::ExposeDrag { module, widgets, at });
+                        }
+                    }
                     Interaction::Moving {
                         ids, start, applied, ..
                     } => {
@@ -682,9 +711,15 @@ impl CanvasModel<'_> {
                 }
             }
             Event::Pointer(PointerEvent::Released(button)) => {
-                // The left button is what started the hold. Releasing another
-                // button, one that was already down, must not end it.
-                if *button != PointerButton::Left && matches!(state.interaction, Interaction::Holding { .. }) {
+                // The left button is what started a hold or an expose drag.
+                // Releasing another button, one that was already down, must
+                // not end it.
+                if *button != PointerButton::Left
+                    && matches!(
+                        state.interaction,
+                        Interaction::Holding { .. } | Interaction::Expose { .. }
+                    )
+                {
                     return;
                 }
                 // Only the right button's own release ends a right click. A
@@ -708,6 +743,17 @@ impl CanvasModel<'_> {
                 );
                 let world = screen.map(|s| state.camera.to_world(s));
                 match interaction {
+                    Interaction::Expose {
+                        module,
+                        widgets,
+                        moved: true,
+                        ..
+                    } => {
+                        let at = if state.outside_window { None } else { pointer };
+                        self.emit(out, CanvasEvent::ExposeDrop { module, widgets, at });
+                    }
+                    // A press with the key and no drag does nothing.
+                    Interaction::Expose { moved: false, .. } => {}
                     Interaction::Resizing {
                         module,
                         original,
@@ -838,6 +884,26 @@ impl CanvasModel<'_> {
                 {
                     self.assign_drag(from, None, state.camera, bounds, out);
                 }
+                // An expose drag that has begun has no point now, so the
+                // app stops drawing its ghost and outline where the pointer
+                // last was. A press not yet dragged reports nothing.
+                if let Interaction::Expose {
+                    module,
+                    widgets,
+                    moved: true,
+                    ..
+                } = &state.interaction
+                {
+                    let (module, widgets) = (*module, widgets.clone());
+                    self.emit(
+                        out,
+                        CanvasEvent::ExposeDrag {
+                            module,
+                            widgets,
+                            at: None,
+                        },
+                    );
+                }
                 self.release_pointer_hold(state, out);
                 if state.hover.take().is_some() {
                     out.redraw();
@@ -876,7 +942,9 @@ impl CanvasModel<'_> {
             }
             Event::WindowUnfocused => {
                 // A key release never arrives if the window loses focus
-                // while Space or Enter is held. End every hold here.
+                // while Space or Enter is held. End every hold here, the
+                // shortcut key's hint too.
+                state.expose_hint.release();
                 self.release_pointer_hold(state, out);
                 self.release_every_key_hold(state, out);
                 self.end_gestures(state, out);
@@ -916,6 +984,40 @@ impl CanvasModel<'_> {
         }
         let shift = state.modifiers.shift;
         let hit = self.hit(state, world);
+        // With the shortcut key a control or a display is dragged to the
+        // panel. This comes before a depth ring, a face handle, a
+        // double-click, a button, and MIDI learn, and the press touches no
+        // value. Like any press it selects the tile and focuses what is
+        // under it, so the keys never lose their place (panels.md, Expose
+        // by drag).
+        if state.modifiers.shortcut()
+            && let Some((module, widgets)) = self.expose_target(state, &hit, world)
+        {
+            state.focus.pressed();
+            state.focus_first = false;
+            self.select_for_edit(module, out);
+            match hit {
+                Hit::Handle { module, widget, handle } => {
+                    state.focus.set(module, widget, false);
+                    state
+                        .focus
+                        .set_face_handle(Some(focus::FaceFocus { handle, grab: false }));
+                }
+                _ => {
+                    if let [widget] = widgets[..] {
+                        state.focus.set(module, widget, false);
+                    }
+                }
+            }
+            state.interaction = Interaction::Expose {
+                module,
+                widgets,
+                start: world,
+                moved: false,
+                frame: self.frame_key,
+            };
+            return;
+        }
         // A press ends the keyboard's inside of a composite widget and any
         // grab (panel-widgets.md, rule 4).
         state.focus.pressed();
@@ -1297,7 +1399,8 @@ impl CanvasModel<'_> {
     /// tile. With no such tile it does nothing and returns false, so the
     /// key is left for whatever else may use it.
     pub(super) fn open_tile_menu_by_key(&self, state: &CanvasInput, bounds: Rect, out: &mut Reaction) -> bool {
-        let module = state.focus.control().map(|(module, _)| module).or_else(|| {
+        let control = state.focus.control();
+        let module = control.map(|(module, _)| module).or_else(|| {
             (self.selection.len() == 1)
                 .then(|| self.selection.iter().next().copied())
                 .flatten()
@@ -1310,6 +1413,7 @@ impl CanvasModel<'_> {
             out,
             CanvasEvent::TileMenu {
                 module: tile.id,
+                widget: control.map(|(_, widget)| widget),
                 at: Point::new(bounds.x + corner.x, bounds.y + corner.y),
                 area: bounds,
                 by_key: true,
@@ -1357,11 +1461,28 @@ impl CanvasModel<'_> {
                 ),
                 None => return,
             },
+            // On a control, or a display (which the tile takes for a drag),
+            // the menu is for that widget too (panels.md, Canvas context
+            // menu).
+            Hit::Widget { module, widget } => {
+                self.emit(
+                    out,
+                    CanvasEvent::TileMenu {
+                        module,
+                        widget: Some(widget),
+                        at: Point::new(bounds.x + screen.x, bounds.y + screen.y),
+                        area: bounds,
+                        by_key: false,
+                    },
+                );
+                return;
+            }
             Hit::Module(module) => {
                 self.emit(
                     out,
                     CanvasEvent::TileMenu {
                         module,
+                        widget: self.scene.widget_under(module, world, self.steps(state)),
                         at: Point::new(bounds.x + screen.x, bounds.y + screen.y),
                         area: bounds,
                         by_key: false,

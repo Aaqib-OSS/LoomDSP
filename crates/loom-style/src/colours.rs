@@ -132,6 +132,23 @@ impl Style {
         with_alpha(self.chrome.raised, self.chrome.card_alpha)
     }
 
+    /// The fill of a dragged control's ghost: the control's body at
+    /// `canvas.panel_edit.ghost` (visual-system.md, Selection and focus).
+    pub const fn ghost_fill(&self) -> Color {
+        with_alpha(self.surfaces.control_body, self.canvas.panel_edit.ghost)
+    }
+
+    /// The ghost of a dragged control over the panel: [`Style::ghost_fill`]
+    /// laid over `surfaces.tile`. The drop outline and its arrow are checked
+    /// on it (visual-system.md, Selection and focus).
+    pub fn ghost_on_tile(&self) -> Color {
+        mix(
+            self.surfaces.tile,
+            self.surfaces.control_body,
+            self.canvas.panel_edit.ghost,
+        )
+    }
+
     /// A modulation card's border: the edge at `chrome.card_alpha`.
     pub const fn card_border(&self) -> Color {
         with_alpha(self.chrome.edge, self.chrome.card_alpha)

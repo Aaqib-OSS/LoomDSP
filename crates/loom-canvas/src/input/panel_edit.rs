@@ -17,6 +17,8 @@ use loom_ui_core::UiId;
 
 mod marks;
 
+pub use marks::outline_dashes;
+
 /// What kind of item it is: what is drawn on top, and how a click reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditKind {
@@ -324,10 +326,7 @@ impl CanvasModel<'_> {
         if !on {
             return false;
         }
-        state.size = moment.bounds.size();
-        if self.hold_panel(state, moment.bounds.size()) {
-            out.redraw();
-        }
+        self.follow_view(state, moment.bounds.size(), out);
         if !self.focus_policy.interactive || matches!(event, Some(Event::WindowUnfocused)) {
             self.let_go(state, out);
             return false;

@@ -85,6 +85,16 @@ impl App {
                 }
             }
             CanvasEvent::AssignCancel => self.session.gestures.cancel_drag(),
+            // Expose by drag (panels.md; `pane/edit/expose.rs`).
+            CanvasEvent::ExposeDrag { module, widgets, at } => {
+                self.drop_change(|app| app.expose_drag(module, widgets, at));
+            }
+            CanvasEvent::ExposeDrop { module, widgets, at } => {
+                self.drop_change(|app| app.expose_drop(module, widgets, at));
+            }
+            CanvasEvent::ExposeCancel { escape } => self.drop_change(|app| app.expose_cancel(escape)),
+            // The status line and the pointer follow it after the update.
+            CanvasEvent::ExposeHint(hint) => self.session.pane.hint = hint,
             CanvasEvent::HandleFocused(handle) => self.a11y.handle = handle,
             // The status line says once that faces are simplified, and the
             // note goes when the last steps back up, if it still shows
@@ -111,7 +121,10 @@ impl App {
                 // group (ui-layer.md, section 7, rule 6), and the tree
                 // reports the new focus.
                 self.reader_event(crate::edits::ReaderEvent::Close);
-                if let Some((id, index)) = control {
+                // The line said as the app moved the keys here stays.
+                let said = self.session.pane.said_with_focus.take();
+                let keeps = said.is_some_and(|(asked, line)| control == Some(asked) && self.alerts.status() == line);
+                if let Some((id, index)) = control.filter(|_| !keeps) {
                     let editable = !self.session.learn.is_on()
                         && self
                             .shown_tile(id)
@@ -362,12 +375,14 @@ impl App {
             }
             CanvasEvent::TileMenu {
                 module,
+                widget,
                 at,
                 area,
                 by_key,
             } => {
                 self.overlays.open(Overlay::Menu(ContextMenu::Tile {
                     module,
+                    widget,
                     at: Point::new(
                         at.x.min(area.x + area.width - 140.0).max(area.x),
                         at.y.min(area.y + area.height - 36.0).max(area.y),

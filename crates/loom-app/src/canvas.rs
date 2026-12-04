@@ -476,6 +476,14 @@ impl Custom<App> for CanvasElement {
     }
 
     fn cursor(&self, app: &App, moment: &Moment) -> Cursor {
+        // An expose drag holds the canvas's capture wherever the pointer
+        // goes, so the canvas gives the pointer over the pane too.
+        // The grab hand while the held key's hint shows (panels.md,
+        // Expose by drag, How a player finds it).
+        let expose = app.expose_cursor().or_else(|| app.hint_cursor());
+        if let Some(cursor) = expose.filter(|_| self.view == View::Canvas) {
+            return cursor;
+        }
         let over = moment.pointer.is_some_and(|at| moment.bounds.contains(at));
         self.input.cursor(&app.view_model(self.view), over)
     }
@@ -936,6 +944,8 @@ impl App {
             .matrix_line(self.matrix_line())
             .overview(self.map_view())
             .centre_request(self.session.outline.centre.0, self.session.outline.centre.1)
+            .expose_tip(self.pane_open.then_some(crate::pane::edit::expose::EXPOSE_TIP))
+            .expose_check(|module, widgets| self.shows_expose_tip(module, widgets))
             .animate(self.animating);
         if let Some(still) = self.still {
             model = model.still(still);
