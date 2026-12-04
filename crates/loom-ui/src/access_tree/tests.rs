@@ -401,3 +401,157 @@ fn a_relation_into_an_overlay_left_out_goes() {
 }
 
 mod replay;
+
+/// A bar whose line is a node with `role`, saying `words`, with a button in
+/// it, and whose second status says the message `kept`, its number and
+/// words, when it has words. The line says message 1 in the word "one", and
+/// 2 in any other.
+fn status_parts(ids: &mut IdTable, role: Role, words: &str, kept: (u64, &str), covered: bool) -> Parts {
+    let mut id = |name: &str| NodeId(ids.number(&name.parse().expect("a UI ID")));
+    let (top, line, close, field) = (id("bar"), id("bar/line"), id("bar/line/close"), id("bar/kept"));
+    let mut status = Node::new(role);
+    if role == Role::Status {
+        status.set_label(words);
+        status.set_live(Live::Polite);
+    } else {
+        status.set_value(words);
+    }
+    status.set_children(vec![close]);
+    let mut group = Node::new(Role::Group);
+    group.set_children(vec![line]);
+    let mut nodes = AccessNodes::default();
+    nodes.nodes.push((line, status));
+    nodes.nodes.push((close, Node::new(Role::Button)));
+    if role == Role::Status {
+        nodes.messages.insert(line, if words == "one" { 1 } else { 2 });
+    }
+    let (number, kept) = kept;
+    if !kept.is_empty() {
+        let mut other = Node::new(Role::Status);
+        other.set_label(kept);
+        other.set_live(Live::Polite);
+        group.set_children(vec![line, field]);
+        nodes.nodes.push((field, other));
+        nodes.messages.insert(field, number);
+    }
+    nodes.nodes.insert(0, (top, group));
+    nodes
+        .roots
+        .push(("bar".parse().expect("a UI ID"), Layer::Panels, vec![top]));
+    Parts {
+        nodes,
+        title: "Window".into(),
+        input: if covered { Layer::Overlays } else { Layer::Canvas },
+        owner: None,
+        app_focus: None,
+        field_focused: false,
+        list: None,
+    }
+}
+
+/// The live settings of the line, its button, and the field after each of a
+/// run of sends of (role, words, kept message, covered).
+fn settings(steps: &[(Role, &str, (u64, &str), bool)]) -> Vec<[Option<Live>; 3]> {
+    let mut tree = AccessTree::default();
+    tree.activate();
+    let mut ids = IdTable::new();
+    steps
+        .iter()
+        .map(|(role, words, kept, covered)| {
+            let parts = status_parts(&mut ids, *role, words, *kept, *covered);
+            *tree.ids.get_mut() = std::mem::take(&mut ids);
+            let (whole, _) = tree.send(parts, Instant::now());
+            ids = std::mem::take(tree.ids.get_mut());
+            ["bar/line", "bar/line/close", "bar/kept"].map(|name| {
+                let id = NodeId(ids.number(&name.parse().expect("a UI ID")));
+                node(&whole, id).and_then(Node::live)
+            })
+        })
+        .collect()
+}
+
+/// No message in the field.
+const NONE: (u64, &str) = (0, "");
+
+/// A part inside a status is not live, though its parent is.
+#[test]
+fn a_part_inside_a_status_is_not_live() {
+    let sent = settings(&[(Role::Status, "Error: no", NONE, false)]);
+    assert_eq!(sent, [[Some(Live::Polite), Some(Live::Off), None]]);
+}
+
+/// A status that comes back from under an overlay with the words it has
+/// said is quiet until they change. With other words it is live as it comes
+/// back.
+#[test]
+fn a_status_that_was_covered_is_quiet_until_its_words_change() {
+    let line = |steps: &[(Role, &str, (u64, &str), bool)]| {
+        let sent = settings(steps);
+        sent.iter().map(|at| at[0]).collect::<Vec<_>>()
+    };
+    let status = Role::Status;
+    let sent = line(&[
+        (status, "one", NONE, false),
+        (status, "one", NONE, true),
+        (status, "two", NONE, true),
+        (status, "one", NONE, true),
+        (status, "one", NONE, false),
+        (status, "one", NONE, false),
+        (status, "two", NONE, false),
+    ]);
+    let (on, off) = (Some(Live::Polite), Some(Live::Off));
+    assert_eq!(sent[0], on);
+    assert_eq!(sent[4..], [off, off, on]);
+    let sent = line(&[
+        (status, "one", NONE, false),
+        (status, "one", NONE, true),
+        (status, "two", NONE, false),
+    ]);
+    assert_eq!(sent[2], on);
+}
+
+/// A field with the message the line said is quiet, also when another
+/// message took its place and it comes back. A new message with the same
+/// words is live, and so is one the line never said, and one whose words
+/// change.
+#[test]
+fn a_message_heard_before_is_quiet() {
+    let label = Role::Label;
+    let sent = settings(&[
+        (Role::Status, "one", NONE, false),
+        (label, "info", (1, "one"), false),
+        (label, "more info", (1, "one"), false),
+        (label, "more info", (3, "three"), false),
+        (label, "more info", (1, "one"), false),
+        (label, "more info", (4, "one"), false),
+        (label, "more info", (4, "one and more"), false),
+        (label, "more info", NONE, false),
+        (label, "more info", (4, "one and more"), false),
+    ]);
+    let field: Vec<_> = sent.iter().map(|at| at[2]).collect();
+    let (on, off) = (Some(Live::Polite), Some(Live::Off));
+    assert_eq!(field, [None, off, off, on, off, on, on, None, off]);
+}
+
+/// Of the messages that were heard, the newest are kept, and one still on
+/// screen however old it is: it stays quiet when its words come back. The
+/// count never goes past those.
+#[test]
+fn only_the_newest_messages_heard_are_kept() {
+    let mut tree = AccessTree::default();
+    tree.activate();
+    let mut ids = IdTable::new();
+    let last = 3 * HEARD as u64;
+    for number in 3..=last {
+        // Message 1 is on the line all the time.
+        let parts = status_parts(&mut ids, Role::Status, "one", (number, "words"), false);
+        *tree.ids.get_mut() = std::mem::take(&mut ids);
+        let _ = tree.send(parts, Instant::now());
+        ids = std::mem::take(tree.ids.get_mut());
+        assert!(tree.heard.len() <= HEARD + 1, "{} after {number}", tree.heard.len());
+        assert!(ids.len() <= 5, "the table keeps no node that is gone");
+    }
+    let mut kept: Vec<u64> = tree.heard.keys().copied().collect();
+    assert_eq!(kept.remove(0), 1, "on screen");
+    assert_eq!(kept, (last + 1 - HEARD as u64..=last).collect::<Vec<_>>());
+}

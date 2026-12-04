@@ -368,6 +368,8 @@ enum Message {
     },
     /// Escape goes from the Panel pane to the canvas.
     LeavePane,
+    /// The Panel pane's More, and the menus of its meters.
+    PaneMenu(pane::menu::Message),
     /// The runtime has updated the window's scale.
     WindowRescaled,
     /// The system's motion setting changed, as the window's driver read it.
@@ -847,6 +849,26 @@ impl Message {
         }
     }
 
+    /// True for what no player asked for: a check on a clock, or news from
+    /// the engine, a device, or another thread. A problem it finds again is
+    /// no new message (ui-layer.md, section 7, rule 33).
+    fn is_background(&self) -> bool {
+        // The player dropped the files a `DropsDone` collects.
+        let check = timers::Timer::of(self).is_some() && !matches!(self, Self::DropsDone);
+        check
+            || matches!(
+                self,
+                Self::InputAudio(_)
+                    | Self::Audio(_)
+                    | Self::Lights(_)
+                    | Self::Meters(_)
+                    | Self::Telemetry(_)
+                    | Self::Midi
+                    | Self::RetryCommit(_)
+                    | Self::Graphics(_)
+            )
+    }
+
     /// True for what still runs while a question is open: the question
     /// itself, and everything that keeps the music going and the screen
     /// honest. A hardware knob keeps working, and a stray click or key does
@@ -957,6 +979,7 @@ impl Message {
             | Self::TogglePane
             | Self::EnterPane { .. }
             | Self::LeavePane
+            | Self::PaneMenu(_)
             | Self::CanvasKey(_)
             | Self::EnterFields { .. }
             | Self::ToolbarFocus(_)
@@ -2112,6 +2135,13 @@ impl App {
 
     /// Applies one message at the time given by the runtime.
     fn apply_at(&mut self, message: Message, now: Instant) {
+        self.alerts.unasked = message.is_background() || self.window_now.repeat;
+        self.apply_message(message, now);
+        self.alerts.unasked = false;
+    }
+
+    /// [`App::apply_at`], between marking where the message came from.
+    fn apply_message(&mut self, message: Message, now: Instant) {
         use loom_canvas::stats::FrameCause;
         // First, before anything can return: a watcher's message is taken.
         // A reading queued from an engine that a new patch, New, or a device
@@ -2215,7 +2245,7 @@ impl App {
                     self.effect(loom_ui::Effects::after_draw(Message::FocusStep { back }));
                 }
             }
-            Message::FocusStep { back } => self.effect(loom_ui::Effects::focus_step(back)),
+            Message::FocusStep { back } => self.step_from_menu(back),
             Message::FocusCanvasPart(id) => self.focus_canvas_part(&id),
             Message::InputKind { key } => {
                 self.focus_by_key = key;
@@ -2753,6 +2783,7 @@ impl App {
                 self.enter_pane(back);
             }
             Message::LeavePane => self.leave_pane(),
+            Message::PaneMenu(message) => self.pane_menu_message(message),
             Message::SliderReleased => self.close_slider_gesture(),
             Message::Undo => self.undo(),
             Message::Redo => self.redo(),

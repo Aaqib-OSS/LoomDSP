@@ -65,7 +65,10 @@ pub enum Role {
     TabList,
     /// One tab.
     Tab,
-    /// A message meant to be announced.
+    /// A message meant to be announced: a screen reader says it politely
+    /// when it appears or its words change, after what it is saying. With
+    /// no name, its words are its text. With a name, its words are the
+    /// name, and its text can move with nothing said (section 7, rule 33).
     Status,
     /// A drawing, named, with its state in words in the description.
     Image,
@@ -262,6 +265,10 @@ pub struct Access {
     level: Option<usize>,
     /// It shows a live value, as a meter or a light (section 3, rule 7).
     live: bool,
+    /// The message its words say, as a status.
+    message: Option<u64>,
+    /// A click opens a menu.
+    opens_menu: bool,
     /// Words a screen reader hears after a live text's value, and the
     /// screen does not show ([`Access::value_suffix`]).
     suffix: Option<String>,
@@ -328,6 +335,8 @@ impl Access {
             size: None,
             level: None,
             live: false,
+            message: None,
+            opens_menu: false,
             suffix: None,
         }
     }
@@ -442,6 +451,30 @@ impl Access {
     pub fn live(mut self) -> Self {
         self.live = true;
         self
+    }
+
+    /// Says which message a status says, by the app's number for it. A
+    /// screen reader that has heard message `number` with these words, here
+    /// or in another status, does not hear it again: a problem that moves
+    /// from the status line to a field of its own is one message
+    /// (section 7, rule 33).
+    #[must_use]
+    pub fn message(mut self, number: u64) -> Self {
+        self.message = Some(number);
+        self
+    }
+
+    /// Says that a click opens a menu, as a menu button does: its node has
+    /// the menu popup of the WAI-ARIA menu button pattern (`aria-haspopup`).
+    #[must_use]
+    pub fn opens_menu(mut self) -> Self {
+        self.opens_menu = true;
+        self
+    }
+
+    /// The message it says ([`Access::message`]).
+    pub(crate) fn said_message(&self) -> Option<u64> {
+        self.message
     }
 
     /// Words a screen reader hears after the value of a live text, which
@@ -593,9 +626,18 @@ impl Access {
                     node.set_numeric_value_step(*step);
                 }
             }
+            // A status's text is its label: every platform's adapter
+            // announces a live node's label, and none its value (section 7,
+            // rule 33). One with a name of its own is announced by that.
+            Some(Value::Text(text)) if self.role == Role::Status && self.name.is_empty() => {
+                node.set_label(text.clone());
+            }
             Some(Value::Text(text)) => node.set_value(text.clone()),
             Some(Value::On(on)) => node.set_toggled(if *on { Toggled::True } else { Toggled::False }),
             None => {}
+        }
+        if self.role == Role::Status {
+            node.set_live(accesskit::Live::Polite);
         }
         if self.role == Role::Toolbar {
             node.set_orientation(accesskit::Orientation::Horizontal);
@@ -608,6 +650,9 @@ impl Access {
         }
         if let Some(expanded) = self.states.expanded {
             node.set_expanded(expanded);
+        }
+        if self.opens_menu {
+            node.set_has_popup(accesskit::HasPopup::Menu);
         }
         if self.states.modal {
             node.set_modal();

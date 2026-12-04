@@ -93,17 +93,20 @@ fn surface_widget(
         },
         kind => view_kind(kind, target.as_ref().map(|t| &t.spec)),
     };
+    // The peak hold readout of a meter on an output takes its caption's row,
+    // and a scope's frame fills the widget, as on the inner tile. Hover text
+    // then has the name first.
+    let captioned = !matches!(
+        kind,
+        WidgetViewKind::Meter { clips: true, .. } | WidgetViewKind::Scope { .. }
+    );
     WidgetView {
-        // The peak hold readout of a meter on an output takes its caption's
-        // row, and a scope's frame fills the widget, as on the inner tile.
-        label: match kind {
-            WidgetViewKind::Meter { clips: true, .. } | WidgetViewKind::Scope { .. } => String::new(),
-            _ => exposed.name.clone(),
-        },
+        label: if captioned { exposed.name.clone() } else { String::new() },
         kind,
         x: 0,
         y: 0,
         hover: HoverText {
+            title: if captioned { String::new() } else { exposed.name.clone() },
             description,
             name: None,
             note,

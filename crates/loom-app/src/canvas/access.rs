@@ -19,6 +19,7 @@
 
 use super::{View, canvas_id};
 use crate::a11y::tree::{Detail, Piece, WidgetIds, list_id, piece_id, pieces, tile_id};
+use crate::clip::Hold;
 use crate::snapshot::{Rect as WorldRect, UiSnapshot, Widget};
 use loom_canvas::{
     CanvasList, CanvasTyped, CanvasView, ControlPart, WidgetViewKind, arrow_share, option_bounds, part_bounds,
@@ -497,7 +498,11 @@ fn widget_access(widget: &Widget, detail: Option<&Detail>) -> Access {
                 description =
                     Some(description.map_or_else(|| "clipped".to_string(), |level| format!("{level}, clipped")));
             }
-            let access = Access::new(Role::Meter, detail.name.clone());
+            let mut access = Access::new(Role::Meter, detail.name.clone());
+            // With its light off and no peak there is nothing to reset.
+            if detail.resets_clip && (widget.clip || widget.hold != Hold::NO_PEAK) {
+                access = access.action(Action::Click);
+            }
             match detail.reading.filter(|reading| reading.value.is_finite()) {
                 Some(reading) => access.value(Value::Number {
                     value: f64::from(reading.value),

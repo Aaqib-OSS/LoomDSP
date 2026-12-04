@@ -225,6 +225,11 @@ impl<'a> A11yNode<'a> {
         self.raw().bounds()
     }
 
+    /// How a screen reader announces its words unasked, if it does.
+    pub fn live(&self) -> Option<accesskit::Live> {
+        self.raw().live()
+    }
+
     /// True when it is marked as the current item of its set, as the
     /// open level's breadcrumb entry is (`aria_current`, Page).
     pub fn is_current(&self) -> bool {
@@ -281,6 +286,11 @@ impl<'a> A11yNode<'a> {
     /// How deep it sits in a tree, from 0, when it says.
     pub fn level(&self) -> Option<usize> {
         self.raw().level()
+    }
+
+    /// Whether a click on it opens a menu, as a menu button says.
+    pub fn opens_menu(&self) -> bool {
+        self.raw().has_popup() == Some(accesskit::HasPopup::Menu)
     }
 
     /// True when it says it is open, false when shut, `None` when it

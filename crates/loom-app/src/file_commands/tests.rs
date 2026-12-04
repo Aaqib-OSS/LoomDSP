@@ -509,11 +509,20 @@ fn a_repaired_panel_is_announced() {
     let mut ui = Ui::with_app(app);
     let _ = ui.redraw();
     let tree = ui.a11y_tree();
-    let status = tree.node_by_id(&crate::stats_bar::stats_id().with("status"));
+    let status = tree.node_by_id(&crate::stats_bar::status_node(ui.app().alerts.spoken()));
     assert_eq!(status.role(), accesskit::Role::Status, "a screen reader speaks it");
-    let words = status.value().unwrap_or_default();
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+    let words = status.name().unwrap_or_default();
     assert!(words.contains("its panel was put right"), "{words}");
     assert!(ui.app().unsaved());
+
+    // Opened while a screen reader listens, it is announced, once.
+    let mut ui = Ui::open("subtractive.ron");
+    let mut listener = crate::ui_test::announced::Listener::starts(&mut ui);
+    assert!(ui.app_mut().replace(Source::File(&path)));
+    let heard = listener.hears(&mut ui);
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("its panel was put right"), "{heard:?}");
 }
 
 /// A patch whose saved panel had to be put right opens with a note that
