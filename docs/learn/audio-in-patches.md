@@ -4,7 +4,7 @@ Why audio sits in a folder beside the patch, what its 24 bits can hold, why it k
 
 - **Kind:** explainer.
 - **Used by:** [module data specification](../design/module-data.md), [undo](../design/undo.md#memory), [ADR-0060](../adr/0060-loaded-audio-keeps-its-original.md), [ADR-0063](../adr/0063-audio-in-a-patch-is-flac.md), [ADR-0064](../adr/0064-audio-in-a-patch-has-hard-limits.md).
-- **Related:** [How FLAC works](how-flac-works.md), [Real-time safety](real-time-safety.md), [Filters near half the sample rate](filters-near-half-the-sample-rate.md).
+- **Related:** [Wavetables](wavetables.md), [How FLAC works](how-flac-works.md), [Real-time safety](real-time-safety.md), [Filters near half the sample rate](filters-near-half-the-sample-rate.md).
 - **Code:** `data/buffer.rs` and `data/scale.rs` in `loom-core`, `resample.rs` in `loom-dsp`, `audio_file.rs` and `audio_folder.rs` in `loom-host-desktop`.
 
 ## Why a folder
@@ -69,7 +69,7 @@ Each trip loses a little. So a buffer holds two versions: the original, and the 
 
 A wavetable is a row of single cycles. Each has, say, 2,048 samples. An oscillator reads one cycle 440 times a second to play 440 Hz, whatever the engine's rate is.
 
-So its samples are points along a *shape*, not moments in time. Resampling it to 44.1 kHz would make each cycle 1,881.6 samples long. The frames would no longer line up, and the oscillator would read across the seams. That is why a slot with a **frame length** is never resampled.
+So its samples are points along a *shape*, not moments in time. Resampling it to 44.1 kHz would make each cycle 1,881.6 samples long. The frames would no longer line up, and the oscillator would read across the seams. That is why a slot with a **frame length** is never resampled. A frame of another length is brought to 2,048 samples through its spectrum. That changes no rate, and no harmonic that both lengths can hold: only the harmonic at two samples per cycle of the frame is dropped, and, from a longer frame, every harmonic above 1,023 ([wavetables](wavetables.md#the-frame-length)).
 
 ## Why a save never writes over audio
 
