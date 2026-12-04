@@ -1266,7 +1266,10 @@ fn a_frame_is_drawn_under_its_widgets() {
     let framed = Scene::new(vec![tile], Vec::new());
     let style = loom_style::DARK;
     let build = |scene: &Scene, zoom| {
-        let steps = crate::Steps { zoom, full: None };
+        let steps = crate::Steps {
+            zoom,
+            ..crate::Steps::default()
+        };
         ControlGeometry::build(scene, &PanelValues::new(), steps, &style)
     };
     let full = crate::Detail::Full;
@@ -1535,4 +1538,59 @@ fn a_toggle_and_a_light_beside_knobs_are_level_with_them() {
     assert_eq!(light_centre(tall, style).y, dial);
     assert!(toggle_track(own, style).center_y() < GRID);
     assert!(light_centre(own, style).y < GRID);
+}
+
+/// A line is cut in the same place at every zoom, for its pieces are built
+/// in the tile's own units and the zoom reaches none of them
+/// (module-faces.md, Past the axis).
+#[test]
+fn a_cut_does_not_move_with_the_zoom() {
+    let face = crate::face::FaceView {
+        archetype: crate::face::Archetype::ResponseCurve,
+        width: 9,
+        height: 6,
+        handles: Vec::new(),
+        readout_rows: 0,
+        legend: Vec::new(),
+        measured: false,
+        name: "Response curve".into(),
+    };
+    let scene = scene_with(vec![(WidgetViewKind::Face(Box::new(face.clone())), 0)]);
+    let rect = scene.module(1).unwrap().widget_bounds(0).unwrap();
+    let style = loom_style::DARK;
+    let half = style.faces.curve.width * 0.5 / crate::face::FaceLayout::new(rect, &face).plot.height;
+    let curve = crate::face::FaceCurve {
+        points: crate::face::FaceCurve::even(&[
+            0.5,
+            1.0 + half * 0.9,
+            1.0 + half * 1.1,
+            0.5,
+            -half * 0.9,
+            -half * 1.1,
+            0.5,
+        ]),
+        ..crate::face::FaceCurve::default()
+    };
+    let mut values = PanelValues::new();
+    values.set(
+        1,
+        0,
+        WidgetValue {
+            face: Some(crate::FaceValue {
+                curves: vec![curve],
+                ..crate::FaceValue::default()
+            }),
+            ..WidgetValue::default()
+        },
+    );
+    // The tile with the keyboard draws whole at any zoom.
+    let lines = |zoom: f32| {
+        let steps = crate::Steps::new(zoom, Some(1));
+        let built = ControlGeometry::build(&scene, &values, steps, &style);
+        built.lines.iter().map(crate::trace::Segment::ends).collect::<Vec<_>>()
+    };
+    assert!(!lines(1.0).is_empty());
+    for zoom in [0.7, 2.0, 4.0] {
+        assert_eq!(lines(zoom), lines(1.0), "{zoom}");
+    }
 }

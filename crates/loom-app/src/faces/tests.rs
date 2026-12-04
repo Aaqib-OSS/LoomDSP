@@ -4,6 +4,8 @@
 use super::*;
 use loom_core::{Controller, EngineConfig};
 
+mod readouts;
+
 /// A controller with one module of `id`, and its module ID.
 fn one(id: &str) -> (Controller, ModuleId) {
     let parts = loom_core::create_engine(loom_modules::registry(), EngineConfig::with_sample_rate(48_000.0));
@@ -90,8 +92,179 @@ fn a_handle_sits_at_its_frequency_on_the_axis() {
     let node = controller.graph().node(one_pole).unwrap();
     let value = value(node.descriptor, face_of(node), node, 48_000.0, &|_| false);
     assert_eq!(value.handles[0].x, 0.0, "1 Hz sits at the axis's left end");
-    let on_curve = value.curves[0].points[0];
+    let on_curve = value.curves[0].points[0][1];
     assert!((value.handles[0].y - on_curve).abs() < 1e-3, "on the curve");
+}
+
+/// A response past the axis keeps its height, so its line is cut at its own
+/// slope, and every sample is finite and at most one graph past an edge. A
+/// handle stays on the graph (module-faces.md, Past the axis).
+#[test]
+fn a_response_past_the_axis_keeps_its_height() {
+    for id in ["loom.filter.svf", "loom.filter.ladder"] {
+        let (mut controller, filter) = one(id);
+        controller.set_param_named(filter, "resonance", 1.0).unwrap();
+        let node = controller.graph().node(filter).unwrap();
+        let value = value(node.descriptor, face_of(node), node, 48_000.0, &|_| false);
+        let points = &value.curves[0].points;
+        if id == "loom.filter.svf" {
+            assert!(points.iter().any(|p| p[1] > 1.0), "its peak is over the top");
+        }
+        assert!(
+            points.iter().any(|p| p[1] < 0.0),
+            "{id}: its slope goes under the floor"
+        );
+        assert!(points.iter().all(|p| (-1.0..=2.0).contains(&p[1])), "{id}: {points:?}");
+        assert!(value.handles.iter().all(|h| (0.0..=1.0).contains(&h.y)), "{id}");
+    }
+    assert_eq!(height_at(&[[0.0, -1.0], [1.0, -1.0]], 0.5), 0.0);
+    assert_eq!(height_at(&[[0.0, 0.5], [1.0, 2.0]], 1.0), 1.0);
+    assert_eq!(height_at(&[[0.0, 2.0]], 0.0), 1.0);
+    assert_eq!(height_at(&[[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]], 0.25), 0.5);
+    // Every response of a filter at the end of the axis is finite too.
+    let (mut controller, svf) = one("loom.filter.svf");
+    controller.set_param_named(svf, "cutoff", 20_000.0).unwrap();
+    let node = controller.graph().node(svf).unwrap();
+    let all = value(node.descriptor, face_of(node), node, 48_000.0, &|_| true);
+    for curve in &all.curves {
+        assert!(curve.points.iter().flatten().all(|y| y.is_finite()), "{}", curve.name);
+    }
+}
+
+/// A level on the axis is at its place, one past it keeps its height up to
+/// one graph past the edge, and an infinite level or a NaN is finite
+/// (module-faces.md, Past the axis).
+#[test]
+fn every_level_has_a_finite_height() {
+    for (db, expected) in [
+        (-24.0, 0.0),
+        (0.0, 0.5),
+        (24.0, 1.0),
+        (36.0, 1.25),
+        (-48.0, -0.5),
+        (72.0, 2.0),
+        (1_000.0, 2.0),
+        (-1_000.0, -1.0),
+        (f32::INFINITY, 2.0),
+        (f32::NEG_INFINITY, -1.0),
+        (f32::NAN, -1.0),
+    ] {
+        assert_eq!(height(db, [-24.0, 24.0]), expected, "{db} dB");
+    }
+}
+
+/// EQ with `params` set, and what its face shows.
+fn eq(params: &[(&str, f32)]) -> FaceValue {
+    let (mut controller, eq) = one("loom.eq.eq");
+    for &(param, to) in params {
+        controller.set_param_named(eq, param, to).unwrap();
+    }
+    let node = controller.graph().node(eq).unwrap();
+    value(node.descriptor, face_of(node), node, 48_000.0, &|_| false)
+}
+
+/// Half a curve's stroke as a height on EQ's face, or less: the graph is
+/// lower than the face's box.
+fn half_a_stroke() -> f32 {
+    let (controller, eq) = one("loom.eq.eq");
+    let node = controller.graph().node(eq).unwrap();
+    let widget = &node.descriptor.panel.widgets[node.descriptor.face().unwrap().0];
+    let WidgetKind::Face { height, .. } = widget.kind else {
+        panic!("a face")
+    };
+    loom_style::DARK.faces.curve.width * 0.5 / (f32::from(height) * loom_canvas::GRID)
+}
+
+/// A shelf at exactly the axis's maximum is drawn to the graph's end, and so
+/// is one that a neighbour lifts over it by less than half a stroke
+/// (module-faces.md, Past the axis).
+#[test]
+fn a_shelf_at_the_top_of_the_axis_is_one_line() {
+    let alone = eq(&[("high_gain", 24.0), ("high_freq", 1_000.0)]);
+    let lifted = eq(&[
+        ("mid_gain", 24.0),
+        ("mid_q", 10.0),
+        ("high_gain", 24.0),
+        ("high_freq", 1_000.0),
+    ]);
+    let heights = |value: &FaceValue| value.curves[0].points.iter().map(|p| p[1]).collect::<Vec<_>>();
+    let top = |value: &FaceValue| heights(value).into_iter().fold(f32::MIN, f32::max);
+    // The last bits differ from one system's maths library to the next.
+    let rounding = 1e-5;
+    assert!((top(&alone) - 1.0).abs() <= rounding, "{}", top(&alone));
+    for (value, over) in [(alone, false), (lifted, true)] {
+        // The shelf's end, right of the mid band's peak.
+        let shelf = &heights(&value)[80..];
+        assert!(
+            shelf.iter().all(|y| *y > 0.97 && *y - 1.0 < half_a_stroke()),
+            "{shelf:?}"
+        );
+        assert_eq!(shelf.iter().any(|y| *y > 1.0 + rounding), over, "{shelf:?}");
+    }
+}
+
+/// A handle whose line is cut under it stays on the graph, and its readout
+/// and the spoken line still give its value (module-faces.md, Past the
+/// axis).
+#[test]
+fn a_handle_whose_line_is_cut_still_gives_its_value() {
+    let value = eq(&[
+        ("mid_gain", 24.0),
+        ("mid_q", 0.1),
+        ("high_gain", 12.0),
+        ("high_freq", 1_000.0),
+    ]);
+    let mid = value.handles[2];
+    let under = value.curves[0].points.iter().find(|p| p[0] == mid.x).unwrap()[1];
+    assert!(under > 1.0 + 2.0 * half_a_stroke(), "the line is cut there: {under}");
+    assert!((0.0..=1.0).contains(&mid.y), "{mid:?}");
+    for (label, words) in [("Mid freq", "1.0 kHz"), ("Mid gain", "+24.0 dB")] {
+        let readout = value.readouts.iter().find(|(of, _)| of == label);
+        assert_eq!(readout.map(|(_, words)| words.as_str()), Some(words));
+        let spoken = format!("{} {words}", label.to_lowercase());
+        assert!(value.line.contains(&spoken), "{spoken}: {}", value.line);
+    }
+}
+
+/// A curve has a point at each shown handle, so a peak much narrower than
+/// the even points' spacing reaches its handle, wherever it is
+/// (module-faces.md, The curve's points).
+#[test]
+fn a_narrow_peak_reaches_its_handle() {
+    for freq in [100.0, 1_000.0, 1_017.0, 9_876.0] {
+        for gain in [24.0, -24.0] {
+            let value = eq(&[("mid_freq", freq), ("mid_gain", gain), ("mid_q", 10.0)]);
+            let mid = value.handles[2];
+            let points = &value.curves[0].points;
+            let peak = points.iter().find(|p| p[0] == mid.x).expect("a point there");
+            assert!(
+                (peak[1] - mid.y).abs() < 0.01,
+                "{freq} Hz, {gain} dB: {peak:?}, {mid:?}"
+            );
+            assert!(points.windows(2).all(|pair| pair[0][0] < pair[1][0]), "left to right");
+            assert!((points[0][0], points[points.len() - 1][0]) == (0.0, 1.0));
+        }
+    }
+}
+
+/// A handle that does not show adds no point: Crossover's High split, with
+/// two bands.
+#[test]
+fn a_hidden_handle_adds_no_point() {
+    let (mut controller, crossover) = one("loom.filter.crossover");
+    let count = |controller: &Controller| {
+        let node = controller.graph().node(crossover).unwrap();
+        let value = value(node.descriptor, face_of(node), node, 48_000.0, &|_| false);
+        value.curves[0].points.len()
+    };
+    // Off the even points, which have no second point at their places.
+    for (split, hz) in [("low_split", 230.0), ("high_split", 2_300.0)] {
+        controller.set_param_named(crossover, split, hz).unwrap();
+    }
+    controller.set_param_named(crossover, "bands", 1.0).unwrap();
+    let three = count(&controller);
+    controller.set_param_named(crossover, "bands", 0.0).unwrap();
+    assert_eq!(count(&controller), three - 1);
 }
 
 /// Crossover draws every band its mode has, and with two bands no mid band
@@ -936,6 +1109,53 @@ fn svf_widget(app: &crate::App, svf: ModuleId, name: &str) -> usize {
 fn eq_param(app: &crate::App, eq: ModuleId, name: &str) -> usize {
     let d = app.session.controller.graph().node(eq).unwrap().descriptor;
     d.param_index(name).unwrap()
+}
+
+/// Every display of every module is large enough, at the size its module
+/// gives it, for its picture to keep more than half of its height over its
+/// age, and for an XY square of at least four grid units. A tile never gets
+/// smaller than that size (panels.md, Resizable tiles); a designed panel
+/// may, and a display too small for the row has none (module-faces.md, The
+/// age row).
+#[test]
+fn every_display_keeps_its_picture_over_its_age() {
+    let mut seen = 0;
+    for d in crate::registry(true).iter() {
+        for widget in d.panel.widgets {
+            let (width, height) = d.widget_size(widget);
+            let face = d.face().filter(|(_, face)| face.measured_output().is_some());
+            let kind = match widget.kind {
+                WidgetKind::Scope => loom_canvas::WidgetViewKind::Scope {
+                    signal: loom_style::SignalRole::Audio,
+                },
+                WidgetKind::LevelHistory => loom_canvas::WidgetViewKind::LevelHistory,
+                WidgetKind::Spectrum => loom_canvas::WidgetViewKind::Spectrum,
+                WidgetKind::XyScope { .. } => loom_canvas::WidgetViewKind::XyScope,
+                WidgetKind::Face { .. } if face.is_some() => {
+                    let (_, face) = face.unwrap();
+                    let values: Vec<f32> = d.params.iter().map(|p| p.default).collect();
+                    loom_canvas::WidgetViewKind::Face(Box::new(view(d, face, width, height, &values)))
+                }
+                _ => continue,
+            };
+            seen += 1;
+            let rect = loom_ui_core::Rect::new(
+                loom_ui_core::Point::ORIGIN,
+                loom_ui_core::Size::new(
+                    f32::from(width) * loom_canvas::GRID,
+                    f32::from(height) * loom_canvas::GRID,
+                ),
+            );
+            let whole = loom_canvas::trace_draw_area(rect, &kind, false);
+            let aged = loom_canvas::trace_draw_area(rect, &kind, true);
+            assert!(aged.height < whole.height, "{}: it has the row", d.id);
+            assert!(aged.height > whole.height * 0.5, "{}: {aged:?} of {whole:?}", d.id);
+            if kind == loom_canvas::WidgetViewKind::XyScope {
+                assert!(aged.width >= 4.0 * loom_canvas::GRID, "{}: {aged:?}", d.id);
+            }
+        }
+    }
+    assert!(seen >= 5, "{seen}");
 }
 
 /// With reduced motion on, the scope, the level history, the XY Scope, the

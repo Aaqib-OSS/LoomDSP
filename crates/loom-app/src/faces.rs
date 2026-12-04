@@ -243,15 +243,13 @@ pub(crate) fn value(
         ..
     } = face.draws
     {
-        let height = |db: f32| ((db - range_db[0]) / (range_db[1] - range_db[0])).clamp(0.0, 1.0);
+        let places = curve_places(d, face, params);
         for index in drawn(face, params, sample_rate, patched) {
-            let last = (CURVE_POINTS - 1) as f32;
-            let points: Vec<f32> = (0..CURVE_POINTS)
-                .map(|i| {
-                    let db = magnitude(params, index, axis_hz(i as f32 / last), sample_rate);
-                    // +inf is above the axis and -inf below it, as height
-                    // clamps them; only a NaN, no value, sits at the floor.
-                    if db.is_nan() { 0.0 } else { height(db) }
+            let points: Vec<[f32; 2]> = places
+                .iter()
+                .map(|&x| {
+                    let db = magnitude(params, index, axis_hz(x), sample_rate);
+                    [x, height(db, range_db)]
                 })
                 .collect();
             // A module with one output needs no name on its one curve.
@@ -316,15 +314,47 @@ pub(crate) fn value(
     }
 }
 
-/// A curve's height at `x` on the axis, between its samples.
-fn height_at(points: &[f32], x: f32) -> f32 {
-    let Some(last) = points.len().checked_sub(1).filter(|&last| last > 0) else {
-        return points.first().copied().unwrap_or(0.5);
+/// A level's height on a face whose axis is `range_db`, from 0 at its floor
+/// to 1 at its top. A level past the axis keeps its height, so its line is
+/// cut where it crosses the edge, at its own slope, as far as one graph past
+/// the edge: that keeps an infinite level finite, and its slope is less
+/// steep. A NaN is one graph below the floor, so a response that is all NaN
+/// draws no line. One NaN among levels would draw a slope down to the floor
+/// on both sides; no response has one, for `drawn` leaves out a response
+/// with no level.
+fn height(db: f32, range_db: [f32; 2]) -> f32 {
+    if db.is_nan() {
+        return -1.0;
+    }
+    ((db - range_db[0]) / (range_db[1] - range_db[0])).clamp(-1.0, 2.0)
+}
+
+/// Where a curve's points are across the axis, left to right: evenly
+/// spaced, and one at each shown handle, so that a peak narrower than the
+/// spacing reaches its handle (module-faces.md, The curve's points).
+fn curve_places(d: &ModuleDescriptor, face: &FaceSpec, params: &[f32]) -> Vec<f32> {
+    let last = (CURVE_POINTS - 1) as f32;
+    let handles = face.handles.iter().filter_map(|handle| d.param_index(handle.along));
+    let handles = handles.filter(|&i| d.is_shown(i, params));
+    let mut places: Vec<f32> = (0..CURVE_POINTS)
+        .map(|i| i as f32 / last)
+        .chain(handles.map(|i| axis_position(params[i])))
+        .collect();
+    places.sort_by(f32::total_cmp);
+    places.dedup();
+    places
+}
+
+/// A curve's height at `x` on the axis, between its points, and on the
+/// graph: past an edge, the edge.
+fn height_at(points: &[[f32; 2]], x: f32) -> f32 {
+    let after = points.partition_point(|point| point[0] < x);
+    let height = match (after.checked_sub(1).map(|i| points[i]), points.get(after)) {
+        (Some([x0, y0]), Some(&[x1, y1])) => y0 + (y1 - y0) * (x - x0) / (x1 - x0),
+        (Some([_, y]), None) | (None, Some(&[_, y])) => y,
+        (None, None) => 0.5,
     };
-    let at = x.clamp(0.0, 1.0) * last as f32;
-    let i = (at.floor() as usize).min(last - 1);
-    let t = at - i as f32;
-    points[i] + (points[i + 1] - points[i]) * t
+    height.clamp(0.0, 1.0)
 }
 
 /// The spoken line in sentences: the name, then the responses drawn, then
