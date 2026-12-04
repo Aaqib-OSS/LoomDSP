@@ -4,7 +4,8 @@
 //! at index 0.
 
 use crate::files::fake::{self, Asked};
-use crate::pane::edit::{self, menu::Command};
+use crate::inspector::Inspector;
+use crate::pane::edit::{self, inspect::Row, menu::Command};
 use crate::question::{Answer, Message as QuestionMessage};
 use crate::ui_test::Ui;
 use crate::{FileAction, Message};
@@ -17,18 +18,27 @@ const FILTER: u32 = 4;
 /// Its cutoff parameter.
 const CUTOFF: usize = 0;
 
-/// The four kinds of draft. A label's text stands for a frame's title too,
-/// which no save refuses.
+/// The kinds of draft. A label's text stands for a frame's title and a
+/// widget's caption too, which no save refuses.
 #[derive(Clone, Copy, Debug)]
 enum Draft {
     Tag,
     Value,
     Range,
     Label,
+    Ends,
+    Name,
 }
 
 /// Every kind of draft.
-const DRAFTS: [Draft; 4] = [Draft::Tag, Draft::Value, Draft::Range, Draft::Label];
+const DRAFTS: [Draft; 6] = [
+    Draft::Tag,
+    Draft::Value,
+    Draft::Range,
+    Draft::Label,
+    Draft::Ends,
+    Draft::Name,
+];
 
 /// Text that commits, or text that cannot.
 #[derive(Clone, Copy, Debug)]
@@ -38,8 +48,8 @@ enum Text {
 }
 
 /// The subtractive example, clean and saved, with the filter's cutoff
-/// mapped to a MIDI control and a label on its front panel, and saved that
-/// way, so a range draft and a label's have something to edit.
+/// mapped to a MIDI control and on its front panel beside a label, and saved
+/// that way, so every draft has something to edit.
 fn clean() -> Ui {
     let mut ui = Ui::open("subtractive.ron");
     ui.app_mut()
@@ -55,6 +65,10 @@ fn clean() -> Ui {
         )
         .unwrap();
     ui.app_mut().commit();
+    ui.send(Message::Inspector(crate::inspector::Message::Expose {
+        module: FILTER,
+        index: CUTOFF,
+    }));
     arrange(&mut ui);
     ui.send(Message::PanelEdit(edit::Message::Command(Command::AddLabel)));
     ui.send(Message::PanelEdit(edit::Message::Toggle));
@@ -143,26 +157,66 @@ fn type_draft(ui: &mut Ui, kind: Draft, text: Text) -> UiId {
             low
         }
         Draft::Label => {
-            arrange(ui);
-            let shown = ui.app().ui_snapshot().pane.and_then(|pane| pane.edit);
-            let items = shown.expect("Edit is on").items;
-            let label = items.iter().find(|item| item.said.ends_with(", label"));
-            ui.a11y_action(&label.expect("the label").id, accesskit::Action::Click);
-            let _ = ui.redraw();
-            let field = ui.app().item_field_id().expect("its field");
-            let at = ui.field(&field);
-            let _ = ui.move_to(at);
-            let _ = ui.press();
-            let _ = ui.release();
-            ui.tap(Key::Character('a'), Modifiers::platform_shortcut());
-            let _ = ui.typewrite(match text {
-                Text::Good => "drafted",
-                Text::Bad => " ",
-            });
-            assert!(ui.app().session.pane.edit.has_draft());
-            field
+            let field = item_field(ui, ", label", Row::Text);
+            retype(
+                ui,
+                &field,
+                match text {
+                    Text::Good => "drafted",
+                    Text::Bad => " ",
+                },
+            )
+        }
+        Draft::Ends => {
+            let field = item_field(ui, ", knob", Row::Low);
+            retype(
+                ui,
+                &field,
+                match text {
+                    Text::Good => "200",
+                    Text::Bad => "30000",
+                },
+            )
+        }
+        Draft::Name => {
+            let field = item_field(ui, ", knob", Row::Name);
+            retype(
+                ui,
+                &field,
+                match text {
+                    Text::Good => "drafted",
+                    Text::Bad => " ",
+                },
+            )
         }
     }
+}
+
+/// Selects the first item in Edit whose words end with `kind`, and returns
+/// the field of `row`.
+fn item_field(ui: &mut Ui, kind: &str, row: Row) -> UiId {
+    arrange(ui);
+    let shown = ui.app().ui_snapshot().pane.and_then(|pane| pane.edit);
+    let items = shown.expect("Edit is on").items;
+    let item = items.iter().find(|item| item.said.ends_with(kind)).expect("the item");
+    ui.a11y_action(&item.id, accesskit::Action::Click);
+    let _ = ui.redraw();
+    match ui.app().inspector_model() {
+        Inspector::PanelItem(rows) => rows.row_id(row),
+        other => panic!("no item: {other:?}"),
+    }
+}
+
+/// Types `text` in `field` in place of what it has.
+fn retype(ui: &mut Ui, field: &UiId, text: &str) -> UiId {
+    let at = ui.field(field);
+    let _ = ui.move_to(at);
+    let _ = ui.press();
+    let _ = ui.release();
+    ui.tap(Key::Character('a'), Modifiers::platform_shortcut());
+    let _ = ui.typewrite(text);
+    assert!(ui.app().session.pane.edit.has_draft());
+    field.clone()
 }
 
 /// The filter's cutoff in the patch.
@@ -194,6 +248,11 @@ fn holds(path: &Path, kind: Draft) -> bool {
         Draft::Label => (saved.panel.iter())
             .flat_map(|panel| &panel.labels)
             .any(|label| label.text == "drafted"),
+        Draft::Ends => saved
+            .exposed
+            .iter()
+            .any(|item| item.range.is_some_and(|range| range.0 == 200.0)),
+        Draft::Name => saved.exposed.iter().any(|item| item.name == "drafted"),
     }
 }
 
@@ -459,6 +518,49 @@ fn no_draft_commits_nothing() {
     assert!(!ui.app().unsaved());
 }
 
+/// A label of a hidden character alone is no text. It stops a save, and stays
+/// in its field with the reason.
+#[test]
+fn a_hidden_character_is_no_text_of_a_label() {
+    let mut ui = clean();
+    let field = item_field(&mut ui, ", label", Row::Text);
+    for text in ["\u{200b}", "\u{202e}\u{feff} "] {
+        retype(&mut ui, &field, text);
+        ui.send(Message::File(FileAction::Save));
+        assert_refused(&mut ui, &field, Draft::Label);
+        assert_eq!(ui.app().alerts.status(), "Patch not saved: fix Text first");
+        let tree = ui.a11y_tree();
+        let said = tree.node_by_id(&field).description().map(str::to_string);
+        assert!(said.is_some_and(|said| said.starts_with("A label needs text.")));
+    }
+}
+
+/// With no field to see, the line says what to put right once.
+#[test]
+fn a_field_that_is_not_shown_is_named_once() {
+    let status = |label: &str, reason: &str| {
+        let refused = crate::drafts::Refused {
+            field: None,
+            label: label.to_string(),
+            reason: reason.to_string(),
+        };
+        refused.status()
+    };
+    assert_eq!(
+        status("Low", "Low: type a number"),
+        "Patch not saved: Low: type a number"
+    );
+    assert_eq!(
+        status("Low", "Low must be below High."),
+        "Patch not saved: Low must be below High."
+    );
+    assert_eq!(status("Low", "Lower it"), "Patch not saved: Low. Lower it");
+    assert_eq!(
+        status("Text", "A label needs text."),
+        "Patch not saved: Text. A label needs text."
+    );
+}
+
 /// A refused label's reason is in one place too, its field's warning line,
 /// and typing takes it away. Leaving the field then keeps the old text, and
 /// the status line says why.
@@ -527,4 +629,23 @@ fn a_refused_values_reason_is_said_in_one_place() {
     assert!(warnings(&mut ui).is_empty(), "the line is gone");
     let status = ui.app().alerts.status().to_string();
     assert!(status.ends_with(&reason), "the status line carries it now: {status}");
+}
+
+/// A save that stops on a widget's draft names the row to put right, and its
+/// reason is at the field alone.
+#[test]
+fn a_refused_row_is_named() {
+    for (kind, label, reason) in [
+        (Draft::Ends, "Low", "Low must be below High."),
+        (Draft::Name, "Name", "A name needs text."),
+    ] {
+        let mut ui = clean();
+        let field = type_draft(&mut ui, kind, Text::Bad);
+        ui.send(Message::File(FileAction::Save));
+        assert_refused(&mut ui, &field, kind);
+        assert_eq!(ui.app().alerts.status(), format!("Patch not saved: fix {label} first"));
+        let tree = ui.a11y_tree();
+        let said = tree.node_by_id(&field).description().map(str::to_string);
+        assert!(said.is_some_and(|said| said.starts_with(reason)), "{kind:?}");
+    }
 }

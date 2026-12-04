@@ -13,19 +13,24 @@ use crate::alerts::Severity;
 use crate::canvas::View;
 use crate::snapshot::{EditItemShown, EditShown};
 use loom_canvas::{CanvasEvent, EditItem, EditKind, PanelEdit, WidgetViewKind};
+use loom_patch::PanelKind;
 use loom_patch::arrange::{PanelPart, PlacedPart};
 use loom_patch::panel::Area;
 use loom_ui::Effects;
 use loom_ui_core::{Rect, UiId};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod access;
 pub(crate) mod change;
+pub(crate) mod choices;
 pub(crate) mod inspect;
 pub(crate) mod keys;
 pub(crate) mod menu;
 mod pointer;
+mod range;
 mod remove;
+pub(crate) mod rename;
 mod texts;
 
 /// What turning Edit on says.
@@ -59,8 +64,12 @@ pub(crate) enum Message {
     Command(menu::Command),
     /// A command of an item's menu.
     OnItem(PanelPart, menu::Command),
-    /// What happened to the inspector's field of a label or a frame.
-    Field(inspect::Field),
+    /// What happened to the inspector's field of a row of an item.
+    Field(inspect::Row, inspect::Field),
+    /// Goes to the row of an item that its menu names.
+    GoTo(PanelPart, inspect::Row),
+    /// A choice in the inspector's list of a row of an item.
+    Chose(inspect::Row, usize),
     /// A click on Arrange, by the pointer or the keys, or a screen reader's.
     Arrange {
         /// A screen reader's.
@@ -92,6 +101,9 @@ pub(crate) struct Item {
     pub(crate) part: PanelPart,
     /// Its UI ID, made from what holds it.
     pub(crate) id: UiId,
+    /// The number of a widget's rows in the inspector. It stays through a
+    /// rename. 0 for a label and a frame, whose keys never change.
+    pub(super) row: u64,
     /// What the player calls it: its caption, its text, or its title. Empty
     /// for a frame with no title.
     pub(crate) name: String,
@@ -109,6 +121,12 @@ pub(crate) struct Item {
     grows: bool,
     /// It is a meter with a clip light.
     pub(crate) clips: bool,
+    /// What a widget can be shown as. Empty where there is one choice.
+    kinds: Vec<PanelKind>,
+    /// What a widget is shown as.
+    kind: Option<PanelKind>,
+    /// The controller slot a widget is fixed to.
+    slot: Option<i64>,
 }
 
 impl Item {
@@ -309,6 +327,12 @@ fn item_id(tile: u32, part: &PanelPart) -> UiId {
     }
 }
 
+/// A number for the rows of a widget that no other widget's have.
+fn next_row() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// True for a widget that can be made larger than its own size.
 fn grows(kind: &WidgetViewKind) -> bool {
     matches!(kind, WidgetViewKind::Meter { .. } | WidgetViewKind::Scope { .. })
@@ -389,7 +413,9 @@ impl App {
             Message::OnItem(part, command) => self.item_command(&part, command),
             Message::Arrange { reader } => self.press_arrange(reader),
             Message::OpenArrange { by_key } => self.open_arrange(by_key),
-            Message::Field(event) => self.edit_field(event),
+            Message::Field(row, event) => self.edit_field(row, event),
+            Message::GoTo(part, row) => self.go_to_row(&part, row),
+            Message::Chose(row, index) => self.edit_chose(row, index),
         }
     }
 
@@ -566,13 +592,22 @@ impl App {
         let shown_at: HashMap<&str, usize> = (pane.names.iter().enumerate())
             .filter_map(|(at, name)| Some((name.as_deref()?, at)))
             .collect();
+        let facts: HashMap<&str, _> = (arranging.items().iter())
+            .map(|(name, facts)| (name.as_str(), facts))
+            .collect();
         let shown = |placed: PlacedPart| {
             let mut widget = None;
+            let mut kinds = Vec::new();
+            let mut slot = None;
             let (bounds, word, grows, clips) = match &placed.part {
                 PanelPart::Widget(name) => {
                     let at = *shown_at.get(name.as_str())?;
                     let view = tile.panel.widgets.get(at)?;
                     widget = Some(at);
+                    kinds = facts
+                        .get(name.as_str())
+                        .map_or_else(Vec::new, |facts| menu::kinds(facts));
+                    slot = panel.widget(name).and_then(|widget| widget.slot);
                     (
                         tile.widget_bounds(at)?,
                         menu::kind_words(placed.kind?).1,
@@ -586,6 +621,7 @@ impl App {
             let frame = placed.frame.and_then(|frame| panel.frames.get(frame));
             Some(Item {
                 id: item_id(tile.id, &placed.part),
+                row: 0,
                 name: placed.name,
                 word,
                 within: frame.map(|frame| frame.title.clone().unwrap_or_default()),
@@ -594,6 +630,9 @@ impl App {
                 widget,
                 grows,
                 clips,
+                kinds,
+                kind: placed.kind,
+                slot,
                 part: placed.part,
             })
         };
@@ -613,6 +652,12 @@ impl App {
         let size = pane.tile().map_or((0, 0), |tile| (tile.panel.width, tile.panel.height));
         let edit = &mut pane.edit;
         let before = std::mem::replace(&mut edit.items, items);
+        let rows: HashMap<&PanelPart, u64> = before.iter().map(|old| (&old.part, old.row)).collect();
+        for item in &mut edit.items {
+            if matches!(item.part, PanelPart::Widget(_)) {
+                item.row = rows.get(&item.part).copied().unwrap_or_else(next_row);
+            }
+        }
         edit.size = size;
         let here = |part: &PanelPart| edit.items.iter().any(|item| item.part == *part);
         edit.selected.retain(|part| here(part));

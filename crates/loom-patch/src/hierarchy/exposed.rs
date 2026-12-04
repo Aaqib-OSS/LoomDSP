@@ -151,36 +151,52 @@ impl Hierarchy {
                 node.descriptor.saved_values(&node.params)[index]
             }
         };
-        Some(
-            self.range_chain(instance, exposed)
-                .into_iter()
-                .fold(value, |value, range| clamp_exposed(value, Some(range))),
-        )
+        Some(self.clamp_through(instance, exposed, value))
+    }
+
+    /// `value` clamped to each level's range on the way in to `exposed` of
+    /// the instance at `instance`, outer first, as the flattener writes it
+    /// (flattening rule 12). Every write of a value through levels uses
+    /// this, so what plays is what a save and an open give.
+    pub(super) fn clamp_through(&self, instance: &ModulePath, exposed: &Exposed, value: f32) -> f32 {
+        self.range_chain(instance, exposed)
+            .into_iter()
+            .fold(value, |value, range| clamp_exposed(value, Some(range)))
     }
 
     /// Every finite range on the way from an exposed entry of the instance
     /// at `instance` to the flat parameter, outer first.
     fn range_chain(&self, instance: &ModulePath, exposed: &Exposed) -> Vec<(f32, f32)> {
-        let mut chain = Vec::new();
-        if let Some(range) = exposed.range.filter(|r| is_span(*r)) {
-            chain.push(range);
-        }
-        let member = instance.child(exposed.module);
-        if let Some(definition) = self.definition_at(&member)
-            && let Some(through) = definition.exposed.iter().find(|e| e.name == exposed.item.name)
-        {
-            chain.extend(self.range_chain(&member, through));
-        }
+        let own = exposed.range.filter(|r| is_span(*r));
+        let mut chain: Vec<_> = own.into_iter().collect();
+        chain.extend(self.further_ranges(instance, exposed));
         chain
+    }
+
+    /// The ranges of [`Hierarchy::range_chain`] a level further in, where
+    /// the item is a nested sub-patch's, or that of one that fills a slot.
+    pub(super) fn further_ranges(&self, instance: &ModulePath, exposed: &Exposed) -> Vec<(f32, f32)> {
+        let mut member = instance.child(exposed.module);
+        if let Some(slot) = self.slots.get(&member) {
+            let Some(part) = slot.part else { return Vec::new() };
+            member = instance.child(part);
+        }
+        self.definition_at(&member)
+            .and_then(|definition| definition.exposed.iter().find(|e| e.name == exposed.item.name))
+            .map_or_else(Vec::new, |through| self.range_chain(&member, through))
     }
 
     /// The range a surface control for `exposed` spans: the overlap of
     /// every level's range on the way in, or `None` when no level narrows
-    /// it. Clamping to each range in turn (as [`Hierarchy::exposed_value`]
-    /// does) gives the same value as clamping to the overlap, so the
-    /// control and the saved value agree. Ranges that do not overlap, which
-    /// only a hand-written file can make, give the innermost one, because
-    /// its clamp is applied last.
+    /// it. Where the ranges overlap, clamping to each in turn (as
+    /// [`Hierarchy::exposed_value`] does) gives the same value as clamping
+    /// to the overlap, so the control and the saved value agree. Ranges
+    /// that do not overlap, as another part in a slot can leave them, give
+    /// the innermost one. A value clamped in turn then lands on the end of
+    /// the innermost range nearest the outer ones, which clamping to this
+    /// span alone does not give: 400 through 1000 to 3000, then 200 to 800,
+    /// is 800. So a value to set is clamped with `clamp_through`, never to
+    /// this span.
     pub fn exposed_range(&self, instance: &ModulePath, exposed: &Exposed) -> Option<(f32, f32)> {
         fold_ranges(self.range_chain(instance, exposed))
     }
@@ -479,55 +495,6 @@ impl Hierarchy {
         match label {
             Some(label) if shown => Ok(label.to_string()),
             _ => Err(format!("{} shows no {item}", descriptor.name)),
-        }
-    }
-
-    /// Renames the item called `from` on the surface of `level` to `to`, and
-    /// everything that names it follows: its spread, its widget, and, one
-    /// level out, the surface that exposes it again with its stored value.
-    /// Assignments and MIDI mappings follow by themselves, since the file
-    /// writes them by the name the surface has. The Member control is not
-    /// renamed. `to` must be free.
-    pub(super) fn rename_item(&mut self, level: &ModulePath, from: &str, to: &str) {
-        let Some(key) = self.instances.get(level).map(|i| i.key.clone()) else {
-            return;
-        };
-        let Some(definition) = self.definitions.get_mut(&key) else {
-            return;
-        };
-        let renamed = definition
-            .exposed
-            .iter_mut()
-            .filter(|e| e.name == from && !Self::is_member_entry(e));
-        for exposed in renamed {
-            exposed.name = to.to_string();
-        }
-        if let Some(amount) = definition.modes.spread.remove(from) {
-            definition.modes.spread.insert(to.to_string(), amount);
-        }
-        if let Some(panel) = &mut definition.panel {
-            panel.rename(from, to);
-        }
-        let Some(parent) = level.parent() else { return };
-        let member = level.last();
-        let follow = |exposed: &mut Vec<Exposed>| {
-            for exposed in exposed.iter_mut().filter(|e| e.module == member && e.item.name == from) {
-                exposed.item.name = to.to_string();
-            }
-        };
-        if parent.is_root() {
-            follow(&mut self.top.exposed);
-            return;
-        }
-        let Some(key) = self.instances.get(&parent).map(|i| i.key.clone()) else {
-            return;
-        };
-        let Some(outer) = self.definitions.get_mut(&key) else {
-            return;
-        };
-        follow(&mut outer.exposed);
-        if let Some(stored) = outer.defaults.remove(&(member, from.to_string())) {
-            outer.defaults.insert((member, to.to_string()), stored);
         }
     }
 

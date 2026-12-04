@@ -11,6 +11,8 @@ use super::{
     ParamMode, ParamRow, SubPatchRows, UnknownLink, encoding_of, ids,
 };
 use crate::Message as AppMessage;
+use crate::pane::edit::Message as PanelEdit;
+use crate::pane::edit::inspect::ItemRow;
 use crate::panel_actions::{Item, SetNumber, SetText};
 use loom_core::{MidiEncoding, MidiMappingOptions, MidiMode};
 use loom_ui_core::UiId;
@@ -20,10 +22,22 @@ pub(crate) fn items(model: &Inspector) -> Vec<Item> {
     match model {
         Inspector::Patch(rows) => vec![patch(rows)],
         Inspector::Several(_) | Inspector::PanelItems(_) => Vec::new(),
-        Inspector::PanelItem(rows) => match &rows.field {
-            Some(_) => vec![field(rows.field_id(), SetText::PanelText)],
-            None => Vec::new(),
-        },
+        Inspector::PanelItem(rows) => {
+            let item = |row: &ItemRow| match row {
+                ItemRow::Field(typed) => {
+                    field(rows.row_id(typed.row), SetText::PanelText(rows.part.clone(), typed.row))
+                }
+                ItemRow::Choice(list) => {
+                    let choose = |index: usize| AppMessage::PanelEdit(PanelEdit::Chose(list.row, index));
+                    let (next, back) = list.beside();
+                    Item {
+                        step: (next.map(choose), back.map(choose)),
+                        ..Item::new(rows.row_id(list.row))
+                    }
+                }
+            };
+            rows.rows.iter().map(item).collect()
+        }
         Inspector::Empty => Vec::new(),
         Inspector::Unknown(m) => {
             let panel = ids::panel(m.id);
@@ -371,11 +385,8 @@ fn param_row(module: u32, p: &ParamRow, own: Option<&ExposureRow>) -> Item {
             }
             if let Some(range) = &p.range {
                 let set = |at: usize| {
-                    (at < range.choices.len()).then_some(AppMessage::Inspector(Message::Range {
-                        module,
-                        index,
-                        range: at,
-                    }))
+                    let &range = range.places.get(at)?;
+                    Some(AppMessage::Inspector(Message::Range { module, index, range }))
                 };
                 parts.push(Item {
                     // "Full" is shown while no listed range holds the value;

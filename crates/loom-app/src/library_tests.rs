@@ -1388,6 +1388,103 @@ fn arranging_a_linked_tiles_panel_unlinks_it() {
     assert!(linked(&ui), "in one step");
 }
 
+/// A widget's caption, its range, and its name each unlink a linked tile, in
+/// the same step. A refused one does not.
+#[test]
+fn a_row_of_a_widget_unlinks_the_tile() {
+    use crate::pane::edit::inspect::{Field, Row};
+    for (row, typed, refused) in [
+        (Row::Caption, "Bright", None),
+        (Row::High, "0.5", Some("abc")),
+        (Row::Name, "Tone", Some(" ")),
+        (Row::ShowAs, "", None),
+    ] {
+        let dir = library();
+        let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+        ui.resize(1800.0, 900.0);
+        let tile = insert(&mut ui, "Voice", true);
+        let level = ui.app().session.hierarchy.path_of(ModuleId(tile));
+        ui.send(Message::TogglePane);
+        ui.send(Message::OpenLevel(level));
+        ui.send(Message::PanelEdit(crate::pane::edit::Message::Toggle));
+        ui.redraw();
+        let at = ui.pane_control("gain");
+        ui.move_to(at);
+        ui.press();
+        ui.release();
+        let linked = |ui: &Ui| ui.app().session.hierarchy.library_of(ModuleId(tile)).is_some();
+        let before = ui.app().session.edits.history.len();
+        let set = |ui: &mut Ui, text: &str| {
+            ui.send(Message::PanelEdit(match row {
+                Row::ShowAs => crate::pane::edit::Message::Chose(row, 1),
+                _ => crate::pane::edit::Message::Field(
+                    row,
+                    Field::Set {
+                        part: gain(),
+                        text: text.into(),
+                    },
+                ),
+            }));
+        };
+        if let Some(refused) = refused {
+            set(&mut ui, refused);
+            assert!(linked(&ui), "{row:?}");
+        }
+        set(&mut ui, typed);
+        assert!(!linked(&ui), "{row:?}");
+        assert_eq!(ui.app().session.edits.history.len(), before + 1, "{row:?}");
+        let said = ui.app().ui_snapshot().status;
+        assert!(
+            said.ends_with("Voice is now a copy. It no longer follows the library."),
+            "{said}"
+        );
+        ui.send(Message::Undo);
+        assert!(linked(&ui), "{row:?}: in one step");
+    }
+}
+
+/// A range that unlinks a linked tile moves the value too, and all of it is
+/// one step: Undo brings back the link, the range, and the value.
+#[test]
+fn a_range_that_unlinks_the_tile_moves_the_value() {
+    use crate::pane::edit::inspect::{Field, Row};
+    let dir = library();
+    let mut ui = Ui::with_app(app_with(HOST, &dir.0));
+    ui.resize(1800.0, 900.0);
+    let tile = insert(&mut ui, "Voice", true);
+    let level = ui.app().session.hierarchy.path_of(ModuleId(tile));
+    ui.send(Message::TogglePane);
+    ui.send(Message::OpenLevel(level.clone()));
+    ui.send(Message::PanelEdit(crate::pane::edit::Message::Toggle));
+    ui.redraw();
+    let at = ui.pane_control("gain");
+    ui.move_to(at);
+    ui.press();
+    ui.release();
+    let now = |ui: &Ui| {
+        let session = &ui.app().session;
+        let graph = session.controller.graph();
+        let item = session.hierarchy.item_range(graph, &level, "gain").expect("its range");
+        let value = graph.node(item.module).expect("its module").params[item.index];
+        let linked = session.hierarchy.library_of(ModuleId(tile)).is_some();
+        (linked, item.range, value)
+    };
+    let before = now(&ui);
+    assert!(before.0 && before.2 > 0.25, "{before:?}");
+    let high = Field::Set {
+        part: gain(),
+        text: "0.25".into(),
+    };
+    ui.send(Message::PanelEdit(crate::pane::edit::Message::Field(Row::High, high)));
+    let (linked, range, value) = now(&ui);
+    assert!(!linked);
+    assert_eq!((range.expect("a range").1, value), (0.25, 0.25));
+    ui.send(Message::Undo);
+    assert_eq!(now(&ui), before);
+    ui.send(Message::Redo);
+    assert_eq!(now(&ui), (linked, range, value));
+}
+
 /// An arrow that was refused leaves the tile linked, and the press that joins
 /// its step and moves the item unlinks it in that one step.
 #[test]
@@ -1513,4 +1610,9 @@ fn a_held_arrow_refused_in_a_linked_panel_says_it_is_a_copy() {
     assert!(status.starts_with("No room to the right. gain, column"), "{status}");
     assert!(status.ends_with(&crate::levels::now_a_copy("Voice")), "{status}");
     assert_eq!(ui.app().session.hierarchy.library_of(ModuleId(voice)), None);
+}
+
+/// The panel widget of the Voice's gain, which a screen reader's text names.
+fn gain() -> loom_patch::arrange::PanelPart {
+    loom_patch::arrange::PanelPart::Widget("gain".into())
 }

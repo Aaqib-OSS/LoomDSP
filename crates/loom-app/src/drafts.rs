@@ -3,10 +3,10 @@
 //!
 //! Four fields hold a draft, text typed but not yet in the patch: an
 //! inspector value field, patch info's Tags field, a MIDI mapping's Low and
-//! High pair, and the text of a panel's label or the title of its frame. A
-//! save commits each one first, as Enter would, so the file holds what the
-//! user typed. A draft that cannot commit stops the save, and its field gets
-//! the focus with its reason. An open draft also counts as unsaved, so the
+//! High pair, and a field of an item of the panel that is edited. A save
+//! commits each one first, as Enter would, so the file holds what the user
+//! typed. A draft that cannot commit stops the save, and its field gets the
+//! focus with its reason. An open draft also counts as unsaved, so the
 //! title's mark and the unsaved-changes question agree.
 //!
 //! Commits happen only here, at a save. `App::finish_edits` never commits a
@@ -33,12 +33,23 @@ impl Refused {
     /// while the window shows the field, whose warning line or note gives
     /// the reason, so the reason is said in one place; `Patch not saved:
     /// <field>. <reason>` when it does not (visual-system.md, The
-    /// inspector, a warning; files.md).
+    /// inspector, a warning; files.md). A reason that starts with the
+    /// field's name names it already.
     pub(crate) fn status(&self) -> String {
         match self.field {
             Some(_) => format!("Patch not saved: fix {} first", self.label),
+            None if self.reason_names_the_field() => format!("Patch not saved: {}", self.reason),
             None => format!("Patch not saved: {}. {}", self.label, self.reason),
         }
+    }
+}
+
+impl Refused {
+    /// True where the reason starts with the field's name, as in "Low: type a
+    /// number".
+    fn reason_names_the_field(&self) -> bool {
+        let rest = self.reason.strip_prefix(&self.label);
+        rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
     }
 }
 
@@ -123,7 +134,7 @@ impl App {
             Some(left) => Err(Refused {
                 field,
                 label: "MIDI range".to_string(),
-                reason: left.error.clone().unwrap_or_else(|| "not a range".to_string()),
+                reason: left.error.clone().unwrap_or_else(|| "Not a range".to_string()),
             }),
         }
     }

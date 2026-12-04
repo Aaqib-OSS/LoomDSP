@@ -17,6 +17,7 @@ use super::{
     Area, DesignedPanel, ItemFacts, MAX_SIDE, MOST_MARKS, MarkKey, PanelFrame, PanelItem, PanelKind, PanelLabel,
     PanelRepair,
 };
+use crate::hierarchy::clean_name;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use align::{Edge, Line};
@@ -64,6 +65,13 @@ pub enum Change {
     Ungroup,
     /// Shows the widget of this item as this kind.
     ShowAs(String, PanelKind),
+    /// What the widget of this item is called on this panel. A text with
+    /// nothing in it, or the item's name, is no caption.
+    Caption(String, String),
+    /// The controller slot that the widget of this item is fixed to, 1 to
+    /// 16, or `None` for the one it is given. A widget that has the slot
+    /// gives it up.
+    Slot(String, Option<u8>),
     /// Adds a label.
     AddLabel,
     /// Adds a frame.
@@ -196,6 +204,8 @@ impl Arranging {
                 arranged.panel.remove(&selected, false);
             }
             Change::ShowAs(name, kind) => self.show_as(name, *kind, &mut arranged.panel)?,
+            Change::Caption(name, text) => arranged.panel.set_caption(name, text),
+            Change::Slot(name, slot) => arranged.panel.set_slot(name, *slot),
             Change::AddLabel => self.add_label(&mut arranged)?,
             Change::AddFrame => self.add_frame(&mut arranged)?,
             Change::Text(key, text) => arranged.panel.set_text(*key, text)?,
@@ -520,16 +530,39 @@ impl DesignedPanel {
         }
     }
 
-    /// Sets what the label `key` says. It needs text.
+    /// Sets what the label `key` says, cleaned as a name is. It needs text.
     fn set_text(&mut self, key: MarkKey, text: &str) -> Result<(), Refusal> {
         let Some(label) = self.labels.iter_mut().find(|l| l.key == key) else {
             return Ok(());
         };
-        match text.trim() {
-            "" => Err(Refusal::LabelNeedsText(label.text.clone())),
-            text => {
-                label.text = text.to_string();
-                Ok(())
+        let text = clean_name(text);
+        if text.is_empty() {
+            return Err(Refusal::LabelNeedsText(label.text.clone()));
+        }
+        label.text = text;
+        Ok(())
+    }
+
+    /// Sets what the widget of the item `name` is called here, or takes its
+    /// caption away.
+    fn set_caption(&mut self, name: &str, text: &str) {
+        let caption = caption_for(name, text);
+        if let Some(widget) = self.widgets.iter_mut().find(|w| w.bind == name) {
+            widget.caption = caption;
+        }
+    }
+
+    /// Fixes the widget of the item `name` to a controller slot, or to none.
+    fn set_slot(&mut self, name: &str, slot: Option<u8>) {
+        if self.widget(name).is_none() {
+            return;
+        }
+        let slot = slot.map(i64::from);
+        for widget in &mut self.widgets {
+            if widget.bind == name {
+                widget.slot = slot;
+            } else if slot.is_some() && widget.slot == slot {
+                widget.slot = None;
             }
         }
     }
@@ -537,7 +570,7 @@ impl DesignedPanel {
     /// Sets what the frame `key` is called, or takes its title away.
     fn set_title(&mut self, key: MarkKey, title: &str) {
         if let Some(frame) = self.frames.iter_mut().find(|f| f.key == key) {
-            frame.title = Some(title.trim().to_string()).filter(|title| !title.is_empty());
+            frame.title = Some(clean_name(title)).filter(|title| !title.is_empty());
         }
     }
 }
@@ -709,3 +742,11 @@ fn around(areas: impl IntoIterator<Item = Area>) -> Option<Area> {
 
 #[cfg(test)]
 mod tests;
+
+/// The caption that `text`, typed for the widget of the item `name`, gives:
+/// the text cleaned as a name, or none when that is empty or the name
+/// itself. The inspector asks it too, so its Undo hover text agrees with
+/// what a commit stores.
+pub fn caption_for(name: &str, text: &str) -> Option<String> {
+    Some(clean_name(text)).filter(|text| !text.is_empty() && *text != name)
+}

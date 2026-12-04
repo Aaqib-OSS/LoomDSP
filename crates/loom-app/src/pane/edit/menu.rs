@@ -2,6 +2,7 @@
 //! The Arrange menu; An item's menu).
 
 use super::change::What;
+use super::inspect::Row;
 use super::{Stop, arrange_id};
 use crate::App;
 use crate::menus::{MenuItem, MenuKind, MenuModel};
@@ -9,6 +10,7 @@ use crate::overlays::{ContextMenu, Overlay};
 use crate::pane::menu::{Message as PaneMessage, PaneMenu, menu_id};
 use loom_patch::PanelKind;
 use loom_patch::arrange::{Arranging, Change, Edge, Line, PanelPart, PlacedPart, Way};
+use loom_patch::panel::ItemFacts;
 use loom_ui_core::{Point, UiId};
 
 /// A command of Edit.
@@ -43,8 +45,11 @@ pub(crate) enum Command {
     Unexpose,
     /// Removes the selection.
     Delete,
-    /// Goes to the field of the label's text, or of the frame's title.
+    /// Goes to the field of the label's text, of the frame's title, or of
+    /// the widget's caption.
     EditText,
+    /// Goes to the list of the widget's controller slot.
+    Slot,
     /// Adds a label.
     AddLabel,
     /// Adds a frame.
@@ -310,7 +315,12 @@ impl App {
             Command::Delete | Command::Unexpose => self.remove_selected(),
             Command::EditText => {
                 if let [part] = parts.as_slice() {
-                    self.edit_text_of(part);
+                    self.menu_goes_to(part.clone(), Row::first(part));
+                }
+            }
+            Command::Slot => {
+                if let [part] = parts.as_slice() {
+                    self.menu_goes_to(part.clone(), Row::Slot);
                 }
             }
             Command::AddLabel => self.add_mark(&Change::AddLabel, "add label", "Label added. Type its text."),
@@ -373,13 +383,19 @@ impl App {
     }
 
     /// Shows the widget `part` as `kind`.
-    fn show_as(&mut self, part: &PanelPart, name: &str, kind: PanelKind) {
+    pub(super) fn show_as(&mut self, part: &PanelPart, name: &str, kind: PanelKind) {
         let called = self.parts_called(std::slice::from_ref(part));
         let word = kind_words(kind).1;
         let one = if kind == PanelKind::Radio { "" } else { "a " };
         let step = format!("show {called} as {word}");
         let change = Change::ShowAs(name.to_string(), kind);
         self.change_panel(step, &[], &change, |_, _| format!("{called} is now {one}{word}."));
+    }
+
+    /// Goes to the `row` of `part` on the next turn: a menu that closes gives
+    /// the keys back to what it opened over first.
+    fn menu_goes_to(&mut self, part: PanelPart, row: Row) {
+        self.post(message(super::Message::GoTo(part, row)));
     }
 
     /// Adds a label or a frame. It is selected, and its field has the focus.
@@ -516,6 +532,10 @@ impl App {
                     let reset = crate::Message::PaneMenu(PaneMessage::ResetClip(name.clone()));
                     items.push(item(menu_id().with("reset-clip"), "Reset clip", reset));
                 }
+                items.push(command("caption", "Caption…", Command::EditText).with_key("Enter"));
+                if self.has_slot(name) {
+                    items.push(command("slot", "Controller slot…", Command::Slot));
+                }
                 items.push(command("unexpose", "Unexpose", Command::Unexpose).with_key("Delete"));
             }
             PanelPart::Label(_) => {
@@ -541,12 +561,6 @@ fn kind_items(part: &PanelPart, name: &str, arranging: &Arranging) -> Vec<MenuIt
         return Vec::new();
     };
     let now = loom_patch::panel::kinds::kind_of(&widget.shown(facts));
-    let kinds: Vec<PanelKind> = (KINDS.into_iter())
-        .filter(|kind| facts.shown_as(*kind).is_some())
-        .collect();
-    if kinds.len() < 2 {
-        return Vec::new();
-    }
     let row = |kind: PanelKind| {
         let sent = super::Message::OnItem(part.clone(), Command::ShowAs(kind));
         let id = menu_id().with(SHOW_AS).with(kind_key(kind));
@@ -555,7 +569,16 @@ fn kind_items(part: &PanelPart, name: &str, arranging: &Arranging) -> Vec<MenuIt
             ..item(id, kind_words(kind).0, message(sent))
         }
     };
-    kinds.into_iter().map(row).collect()
+    kinds(facts).into_iter().map(row).collect()
+}
+
+/// What the widget of an item can be shown as. Empty where there is one
+/// choice.
+pub(super) fn kinds(facts: &ItemFacts) -> Vec<PanelKind> {
+    let kinds: Vec<PanelKind> = (KINDS.into_iter())
+        .filter(|kind| facts.shown_as(*kind).is_some())
+        .collect();
+    if kinds.len() < 2 { Vec::new() } else { kinds }
 }
 
 /// The key of the group of Show as.

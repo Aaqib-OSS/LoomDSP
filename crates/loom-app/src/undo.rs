@@ -213,6 +213,29 @@ impl Snapshot {
 
 type Pair<T> = (Option<T>, Option<T>);
 
+/// An exposed item that a step renamed. What the player has on it, such as
+/// the focus, goes by its name, so the app moves that along with the step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    /// The sub-patch on whose surface it is, or the root for the front panel.
+    pub level: ModulePath,
+    /// Its name before.
+    pub from: String,
+    /// Its name after.
+    pub to: String,
+}
+
+impl Renamed {
+    /// The name it has before the step runs, and the one it has then.
+    pub fn sides(&self, forward: bool) -> (&str, &str) {
+        if forward {
+            (&self.from, &self.to)
+        } else {
+            (&self.to, &self.from)
+        }
+    }
+}
+
 /// What a pair goes from and to: new values going forward (redo), old ones
 /// going back (undo).
 fn sides<T>(pair: &Pair<T>, forward: bool) -> (&Option<T>, &Option<T>) {
@@ -240,6 +263,8 @@ pub struct Step {
     /// The level the edit was made on, which undo and redo show
     /// (sub-patches.md, Undo across levels).
     level: ModulePath,
+    /// The exposed items that it renamed, in order.
+    renamed: Vec<Renamed>,
     /// The audio the step holds, each load once.
     audio: Vec<std::sync::Arc<Buffer>>,
     /// What was dropped for memory that the step needs.
@@ -256,6 +281,26 @@ impl Step {
     /// "paste Filter", in place of the name read from what changed.
     pub fn rename(&mut self, name: String) {
         self.name = name;
+    }
+
+    /// Says which exposed items the step renamed, in order.
+    pub fn note_renamed(&mut self, renamed: Vec<Renamed>) {
+        self.renamed = renamed;
+    }
+
+    /// The names that the step changes when it runs this way, in order: the
+    /// surface's level, the name there is, and the name it has then.
+    pub fn renames(&self, forward: bool) -> Vec<(&ModulePath, &str, &str)> {
+        let mut renames: Vec<_> = (self.renamed.iter())
+            .map(|renamed| {
+                let (from, to) = renamed.sides(forward);
+                (&renamed.level, from, to)
+            })
+            .collect();
+        if !forward {
+            renames.reverse();
+        }
+        renames
     }
 
     /// The tiles the step touched: modules whose state changed, instance
@@ -343,6 +388,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, touched: &BTreeSet<(u32, usize)
         layouts: BTreeMap::new(),
         moved: BTreeSet::new(),
         level: before.level.clone(),
+        renamed: Vec::new(),
         audio: Vec::new(),
         lost: audio::Lost::default(),
     };
@@ -669,10 +715,14 @@ pub fn check(step: &Step, forward: bool, controller: &Controller, hierarchy: &Hi
         return Err(no_room_text(step, forward, controller, hierarchy));
     }
     if commands_needed(step, forward, &swapped, hierarchy) > controller.free_commands() {
-        return Err("the audio engine is still busy with earlier edits. Try again".to_string());
+        return Err(BUSY.to_string());
     }
     Ok(needed)
 }
+
+/// Why an edit or a step of Undo that must be whole is refused, where the
+/// engine's queue has no room for all of it.
+pub(crate) const BUSY: &str = "the audio engine is still busy with earlier edits. Try again";
 
 /// The most commands one side of a step sends before it is committed: one for
 /// each value or range it changes in a module that stays, and one for all of

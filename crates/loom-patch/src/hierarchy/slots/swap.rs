@@ -289,13 +289,15 @@ impl Hierarchy {
         controller.add_module_with_id(new_id, kind)?;
         let mut added = vec![new_id];
         if let Some(held) = &restore {
-            for (name, &value) in &held.params {
-                let _ = controller.set_param_named(new_id, name, value);
-            }
+            // Ranges before values, so a range never clamps a value the
+            // part held (control-ranges.md, rule 6).
             for (name, &(min, max)) in &held.ranges {
                 if let Some(index) = descriptor.param_index(name) {
                     let _ = controller.set_range(new_id, index, ParamRange::new(min, max));
                 }
+            }
+            for (name, &value) in &held.params {
+                let _ = controller.set_param_named(new_id, name, value);
             }
             // The new module is not in the engine yet, so its data needs no
             // room in the queue.
@@ -443,12 +445,19 @@ impl Hierarchy {
         let notes = left_out.chain(inserted.notes.iter().cloned()).collect();
         // A held entry for this definition would be keyed by the key the
         // insert gave it; a fresh insert has none. The role values land on
-        // the exposed items by role name.
+        // the exposed items by role name, inside the ranges these have, as
+        // every write does (sub-patches.md, Exposing).
         for (role_name, value) in &old_values {
             if let Some((id, own)) = self.slot_param_target_for_part(&new_path, role_name)
                 && let Some(index) = controller.graph().node(id).and_then(|n| n.parameter_index(&own))
             {
-                let _ = controller.set_param(id, index, *value);
+                // Each level's range in turn, outer first, as a save and an
+                // open clamp it.
+                let mut items = self.surface_items(&new_path).iter();
+                let value = items
+                    .find(|item| item.name == *role_name)
+                    .map_or(*value, |item| self.clamp_through(&new_path, item, *value));
+                let _ = controller.set_param(id, index, value);
             }
         }
         {

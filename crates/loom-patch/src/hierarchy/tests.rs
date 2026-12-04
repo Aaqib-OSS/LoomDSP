@@ -151,4 +151,6 @@ mod editing;
 mod files;
 mod front;
 mod panels;
+mod ranges;
+mod rename;
 mod surfaces;

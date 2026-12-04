@@ -32,6 +32,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod control;
 mod displays;
 mod front;
 
@@ -338,7 +339,7 @@ pub struct Flat {
     /// as the surface control spans it (sub-patches.md, Exposing). Not in
     /// the file as such; the loader hands it to
     /// [`Controller::set_limits`].
-    pub limits: BTreeMap<(ModuleId, String), (f32, f32)>,
+    pub limits: Limits,
     /// What flattened differently from the file.
     pub warnings: Vec<LoadWarning>,
     /// The top-level Transport, if the file has one.
@@ -413,7 +414,7 @@ struct Inner {
     /// to the flat graph.
     shown: BTreeSet<ItemRef>,
     /// Flat parameter to the range MIDI sweeps on it. See [`Flat::limits`].
-    limits: BTreeMap<(ModuleId, String), (f32, f32)>,
+    limits: Limits,
     /// See [`Flat::followers`].
     followers: BTreeMap<(ModuleId, String), Vec<(ModuleId, String)>>,
     /// See [`Flat::copies`].
@@ -457,7 +458,14 @@ struct Context<'a> {
     /// What a `seed` parameter gains in the copy being flattened: 0 in
     /// copy 0 of every stack (sub-patches.md, Copies in the editor).
     seed_offset: u32,
+    /// The parameters that load with the control range the file saves.
+    kept_ranges: BTreeSet<(ModuleId, String)>,
+    /// The warnings of each module, by their place in [`Context::warnings`].
+    range_notes: Vec<(usize, ModuleId)>,
 }
+
+/// The range a surface gives each flat parameter it narrows.
+pub type Limits = BTreeMap<(ModuleId, String), (f32, f32)>;
 
 /// A module of one level, sorted into what flattening does with it.
 enum Member {
@@ -511,9 +519,14 @@ impl Patch {
             in_copy: 0,
             seed_offset: 0,
             seed_stride: 1,
+            kept_ranges: BTreeSet::new(),
+            range_notes: Vec::new(),
         };
-        let inner = flatten_level(&mut ctx, self.level(), &ModulePath(Vec::new()), None)?;
+        let mut inner = flatten_level(&mut ctx, self.level(), &ModulePath(Vec::new()), None)?;
+        control::hold_limits(&mut inner.modules, &inner.limits, &ctx.kept_ranges);
+        control::follow_first_copy(&mut inner.modules, &inner.copies, |_| None);
         let mut warnings = ctx.warnings;
+        control::say_what_loads(&mut warnings, &ctx.range_notes, &inner.modules);
         warnings.extend(self.refused_data());
         if !ctx.unknown_kinds.is_empty() {
             warnings.push(LoadWarning::UnknownModules {
@@ -809,7 +822,6 @@ fn flatten_level(
                 .resolve_module(module, ctx.registry, ResolveOptions::FILE, &mut warnings)
                 .map_err(PatchError::from)?;
             offset_seed(&mut resolved, ctx.seed_offset);
-            ctx.warnings.extend(warnings);
             if let Some(unknown) = &resolved.unknown {
                 ctx.unknown_kinds.push(unknown.kind.clone());
             }
@@ -818,6 +830,10 @@ fn flatten_level(
             } else {
                 ctx.ids.id_of(&path.child(module.id))?
             };
+            let at = ctx.warnings.len();
+            ctx.range_notes.extend((at..at + warnings.len()).map(|at| (at, id)));
+            ctx.warnings.extend(warnings);
+            ctx.kept_ranges.extend(control::kept(id, module, &resolved));
             Member::Module(id, resolved)
         };
         members.insert(module.id, member);
@@ -931,11 +947,7 @@ fn flatten_level(
             let target = exposed_target(&members, exposed, param)?;
             // This level's range, then the ranges further in.
             let mut chain: Vec<(f32, f32)> = exposed.range.into_iter().collect();
-            if let Some(Member::Instance(child)) = members.get(&exposed.module)
-                && let Some(further) = child.chains.get(param)
-            {
-                chain.extend(further);
-            }
+            chain.extend(further_ranges(&members, exposed.module, param));
             if let Some(target) = target {
                 if let Some(limit) = fold_ranges(chain.iter().copied()) {
                     surface_limits.push((target.clone(), limit));
@@ -1184,8 +1196,9 @@ fn flatten_instance(ctx: &mut Context<'_>, module: &PatchModule, path: &ModulePa
     // The instance's values, written into the definition's modules before
     // they are resolved, clamped to the exposed range. A saved control
     // range on that parameter is dropped, so the loader picks one that
-    // holds the value (control-ranges.md, rule 7).
+    // holds the value and the narrower range (control-ranges.md, rule 7).
     let mut modules = definition.modules.clone();
+    let mut written = Vec::new();
     let mut member = None;
     for (name, &value) in &module.params {
         if definition.mode == Mode::Select && name == MEMBER_PARAM {
@@ -1233,7 +1246,9 @@ fn flatten_instance(ctx: &mut Context<'_>, module: &PatchModule, path: &ModulePa
         let inner = modules.iter_mut().find(|m| m.id == target).expect("found above");
         inner.params.insert(param.clone(), value);
         inner.ranges.remove(&param);
+        written.push((target, param));
     }
+    control::take_partners_range(&mut modules, &written, ctx.registry);
     let inside = LevelRef {
         modules: &modules,
         cables: &definition.cables,
@@ -1955,6 +1970,20 @@ fn exposed_target(
             name: exposed.name.clone(),
             reason: format!("there is no module {}", exposed.module),
         }),
+    }
+}
+
+/// The ranges a level further in gives the exposed parameter `param` of the
+/// member `id`, outer first: those of a nested sub-patch, also of one that
+/// fills a slot.
+fn further_ranges<'a>(members: &'a BTreeMap<u32, Member>, id: u32, param: &str) -> &'a [(f32, f32)] {
+    let member = match members.get(&id) {
+        Some(Member::Slot(slot)) => slot.part.and_then(|part| members.get(&part)),
+        member => member,
+    };
+    match member {
+        Some(Member::Instance(child)) => child.chains.get(param).map_or(&[], Vec::as_slice),
+        _ => &[],
     }
 }
 
