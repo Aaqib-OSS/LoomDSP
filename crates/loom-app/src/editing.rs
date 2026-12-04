@@ -201,7 +201,7 @@ impl App {
     /// recorded, so the unlink is part of the same step. An exposed value
     /// belongs to the instance, not the definition, so changing one keeps
     /// the link.
-    fn unlink_edited(&mut self) {
+    pub(crate) fn unlink_edited(&mut self) {
         if let Some(before) = self.session.linked_before.take() {
             self.unlink_changed(&before);
         }
@@ -317,6 +317,7 @@ impl App {
 
     /// Closes groups that another action can finish before it runs.
     pub(crate) fn close_slider_gesture(&mut self) {
+        self.end_panel_change();
         self.close_part_authors_edit();
         if self.session.edits.slider_gesture_open() {
             self.end_gesture();
@@ -403,6 +404,10 @@ impl App {
         let edits = &self.session.edits;
         if self.session.patch_info.part_authors_dirty() {
             Some(crate::patch_info::EDIT_PART_AUTHORS)
+        } else if self.panel_change_made() {
+            Some("the panel edit")
+        } else if let Some(step) = self.item_draft_step() {
+            Some(step)
         } else if edits.slider_gesture_open() {
             Some("the slider edit")
         } else if matches!(edits.arrow_group(), crate::edits::ArrowGroup::Released { .. }) {
@@ -420,20 +425,25 @@ impl App {
     fn history_waits(&self) -> bool {
         self.session.edits.gesture_open()
             && !self.session.patch_info.part_authors_edit_open()
+            && !self.panel_change_open()
             && self.edit_undo_closes().is_none()
     }
 
+    /// Undoes a step. A text that is still typed in the field of a panel's
+    /// item becomes a step first, so it is what Undo takes back; one that is
+    /// refused is all that goes (panels.md, The inspector in Edit).
     pub(crate) fn undo(&mut self) {
         self.close_slider_gesture();
-        if !self.session.edits.gesture_open() {
-            self.keeping_row_focus(|app| app.step(false));
+        if !self.session.edits.gesture_open() && self.end_field() {
+            self.keeping_edit_focus(true, |app| app.keeping_row_focus(|app| app.step(false)));
         }
     }
 
+    /// Redoes a step, after what is typed is taken as in [`App::undo`].
     pub(crate) fn redo(&mut self) {
         self.close_slider_gesture();
-        if !self.session.edits.gesture_open() {
-            self.keeping_row_focus(|app| app.step(true));
+        if !self.session.edits.gesture_open() && self.end_field() {
+            self.keeping_edit_focus(true, |app| app.keeping_row_focus(|app| app.step(true)));
         }
     }
 

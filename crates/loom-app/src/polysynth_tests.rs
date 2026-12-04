@@ -384,7 +384,7 @@ fn the_polysynth_has_a_front_panel_of_six_knobs() {
     let rows: Vec<f32> = KNOBS.iter().map(|(name, ..)| ui.pane_control(name).y).collect();
     assert!(rows.iter().all(|y| *y == rows[0]), "one row: {rows:?}");
     let mut visited = Vec::new();
-    ui.send(crate::Message::EnterPane { back: false });
+    crate::pane::tests::into_panel(&mut ui);
     for _ in KNOBS {
         let _ = ui.redraw();
         visited.push(ui.a11y_tree().focused().name().unwrap_or_default().to_string());
@@ -457,12 +457,14 @@ fn each_front_panel_knob_turns_its_parameter() {
     }
 }
 
-/// The pane is as wide as its panel and its scrollbar's gutter, up to half
-/// the window, and leaves the canvas 400 pixels: each rule in turn, and exactly.
+/// The pane is as wide as its panel, the room round it, and its scrollbar's
+/// gutter, up to half the window, and leaves the canvas 400 pixels: each rule in turn, and exactly.
 #[test]
 fn the_pane_is_as_wide_as_its_panel_with_room_for_the_canvas() {
     let mut ui = panel();
-    let panel = ui.app().session.pane.scene.panel_area().expect("a panel").width;
+    let style = crate::canvas::canvas_style();
+    let room = loom_canvas::panel_room(&ui.app().session.pane.scene, style, false, 1.0);
+    let panel = room.expect("a panel").width;
     let width = |ui: &mut Ui, zoom: f32, window: f32| {
         ui.resize(window, 760.0);
         let _ = ui.redraw();

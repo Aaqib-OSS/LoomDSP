@@ -493,7 +493,9 @@ impl Window {
             // layer was placed earlier in this pass.
             let anchor = match &placement {
                 crate::element::Placement::At(point) => Some(*point),
-                crate::element::Placement::Under(id) => self.bounds(id).map(|at| Point::new(at.x, at.y + at.height)),
+                crate::element::Placement::Under(id) | crate::element::Placement::Below { under: id, .. } => {
+                    self.bounds(id).map(|at| Point::new(at.x, at.y + at.height))
+                }
                 // Its corner waits for its size, just below.
                 crate::element::Placement::Centred => Some(Point::ORIGIN),
             };
@@ -504,6 +506,13 @@ impl Window {
                 // settles.
                 self.compute_hidden(&root, size, text, &mut laid);
                 continue;
+            };
+            let size = match &placement {
+                crate::element::Placement::Below { above, gap, .. } => {
+                    let end = self.bounds(above).map_or(size.height, |at| at.y - gap);
+                    Size::new(size.width, (end - anchor.y).max(0.0))
+                }
+                _ => size,
             };
             self.compute(&root, size, text, &mut laid);
             let content = self
@@ -521,7 +530,7 @@ impl Window {
             };
             let origin = Point::new(
                 anchor.x.min(size.width - content.width).max(0.0),
-                anchor.y.min(size.height - content.height).max(0.0),
+                anchor.y.min(window.height - content.height).max(0.0),
             );
             // Cut only by the window, so its shadow shows (rule 15).
             self.place(&root, origin, size, window, text, &mut laid);
@@ -1035,7 +1044,9 @@ impl Window {
             .iter()
             .filter_map(|root| Some((root, self.records.get(root)?)))
             .filter_map(|(root, record)| match record.layout.placement() {
-                Some(crate::element::Placement::Under(anchor)) if !self.shows(anchor) => Some(root.clone()),
+                Some(
+                    crate::element::Placement::Under(anchor) | crate::element::Placement::Below { under: anchor, .. },
+                ) if !self.shows(anchor) => Some(root.clone()),
                 _ => None,
             })
             .collect()

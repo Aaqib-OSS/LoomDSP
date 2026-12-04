@@ -242,14 +242,19 @@ impl crate::App {
     /// window, in logical pixels. `None` when the canvas gives no such
     /// node. The control channel's `locate` reads it, so a script and a
     /// screen reader find one element in one place. It builds the canvas's
-    /// nodes as the canvas does (`canvas/access.rs`), with no screen reader
-    /// needed and nothing sent.
+    /// nodes as the canvas does (`canvas/access.rs`, and in Edit the pane's
+    /// `pane/edit/access.rs`), with no screen reader needed and nothing sent.
     pub(crate) fn a11y_bounds(&self, id: &loom_ui_core::UiId, places: &Places) -> Option<loom_ui_core::Rect> {
         let shown = View::of(id)?;
         let view = places.of(shown)?;
+        let mut nodes = loom_ui::CustomNodes::default();
+        if shown == View::Pane && self.panel_edited() {
+            // In Edit the pane gives its items and its grip instead.
+            crate::pane::edit::access::edit_nodes(self, &view, &mut nodes);
+            return nodes.bounds_of(&id.keys()[shown.id().keys().len()..]);
+        }
         let snapshot = self.ui_snapshot();
         let ids = self.a11y_canvas_ids(&snapshot, Some(view));
-        let mut nodes = loom_ui::CustomNodes::default();
         // An open list's rows are not located: a script picks by `set`.
         crate::canvas::canvas_nodes(shown, &snapshot, &view, places.typed.as_ref(), None, &ids, &mut nodes);
         nodes.bounds_of(&id.keys()[shown.id().keys().len()..])
@@ -619,7 +624,7 @@ impl crate::App {
             return self.bar_click(id);
         }
         if id.is_under(&crate::pane::surface_id()) {
-            return self.more_click(id);
+            return self.header_click(id, true);
         }
         self.tabs_click(id)
     }
@@ -708,6 +713,15 @@ impl crate::App {
         if !self.pointer_reaches_window() {
             return Vec::new();
         }
+        // In Edit, the items of the pane's panel and its grip are what can
+        // have the focus, and no control (section 7, rule 33).
+        if self.is_edited_part(target) {
+            if request.action == accesskit::Action::Focus {
+                self.reader_event(ReaderEvent::Close);
+                self.edit_access_focus(target);
+            }
+            return Vec::new();
+        }
         let snapshot = self.ui_snapshot();
         let ids = self.a11y_widget_ids(&snapshot);
         if let Some(id) = Some(target.clone()) {
@@ -764,7 +778,11 @@ impl crate::App {
         if request.action == accesskit::Action::Focus && *target == View::Pane.id() {
             self.reader_event(crate::edits::ReaderEvent::Close);
             self.pane_event(loom_canvas::CanvasEvent::PointerDown);
-            self.a11y.request_in(View::Pane, None);
+            if self.panel_edited() {
+                self.focus_edit(None);
+            } else {
+                self.a11y.request_in(View::Pane, None);
+            }
             return Vec::new();
         }
         // Focus on the canvas itself enters it as Tab from nothing does:
@@ -872,6 +890,10 @@ impl crate::App {
         }
         if !self.pointer_reaches_window() {
             return Vec::new();
+        }
+        if self.is_edited_part(id) {
+            self.reader_event(ReaderEvent::Close);
+            return self.edit_access_message(id, request).into_iter().collect();
         }
         let snapshot = self.ui_snapshot();
         let ids = self.a11y_widget_ids(&snapshot);
@@ -1061,6 +1083,9 @@ impl crate::App {
     pub(crate) fn canvas_part_takes_focus(&self, id: &loom_ui_core::UiId) -> bool {
         if !self.pointer_reaches_window() {
             return false;
+        }
+        if self.is_edited_part(id) {
+            return self.session.pane.edit_stop_of(id).is_some();
         }
         let snapshot = self.ui_snapshot();
         let ids = self.a11y_widget_ids(&snapshot);

@@ -383,6 +383,18 @@ pub enum Placement {
     /// Under the element with this UI ID, in another panel, its left edge
     /// at that element's, read from the layout already made.
     Under(UiId),
+    /// As [`Placement::Under`] an element, but never over it: it is cut to
+    /// the room down to `gap` above another, or to the window's bottom edge
+    /// when that one is not there, so a scroll container inside it shrinks
+    /// and scrolls.
+    Below {
+        /// The element it goes under.
+        under: UiId,
+        /// The element it stops above.
+        above: UiId,
+        /// The room left between the two, in logical pixels.
+        gap: f32,
+    },
     /// Centred in the window, for a panel that belongs to no one place.
     Centred,
 }
@@ -785,6 +797,14 @@ impl Element {
         group
     }
 
+    /// The mark of a radio alone, `size` across, for a menu's radio item,
+    /// whose row is a menu item and no radio of a group.
+    pub fn radio_mark(selected: bool, size: f32) -> Self {
+        Self::new(Kind::RadioMark { selected }, Vec::new())
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+    }
+
     /// A radio named `label`, set in `style`, chosen when `selected`, its
     /// mark sized by `mark`, for [`Element::radio_group`]. A press on it, or
     /// a key that chooses it, reaches the app as
@@ -795,9 +815,7 @@ impl Element {
         let size = mark.size;
         // The mark sits on the middle of the label's first line.
         let lift = ((style.size * style.line_height - size) / 2.0).max(0.0);
-        let mark_element = Self::new(Kind::RadioMark { selected }, Vec::new())
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size));
+        let mark_element = Self::radio_mark(selected, size);
         let gap = mark.gap;
         let mark = Self::column([mark_element]).padding(Padding {
             top: lift,

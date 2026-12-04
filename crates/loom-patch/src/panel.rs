@@ -17,13 +17,20 @@ use serde::de::{self, EnumAccess, VariantAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
+pub mod arrange;
+mod flow;
 mod front;
 mod grid;
+mod keys;
 pub mod kinds;
 mod order;
 mod settle;
+#[cfg(any(test, feature = "test-follows"))]
+pub mod test_support;
 
+pub use flow::flow_places;
 pub use grid::Area;
+pub use keys::MarkKey;
 pub use kinds::ItemFacts;
 pub use order::Reading;
 pub use settle::{PanelItem, PanelRepair};
@@ -39,6 +46,10 @@ pub const MOST_MARKS: usize = 256;
 /// The width a panel flows its widgets in, in grid units: four knobs
 /// (panels.md, Default panels, Layout).
 pub const FLOW_WIDTH: u8 = 12;
+
+/// The least a panel is shown as, in grid units: an empty surface, so a
+/// tile's name and ports fit.
+pub const LEAST_PANEL: (u8, u8) = (10, 2);
 
 /// A designed panel: the saved layout of a surface.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -83,7 +94,7 @@ pub struct PanelWidget {
 }
 
 /// Static text on a designed panel.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename = "Label")]
 pub struct PanelLabel {
     /// Its top-left corner.
@@ -92,11 +103,21 @@ pub struct PanelLabel {
     /// What it says.
     #[serde(default)]
     pub text: String,
+    /// What holds it while the patch is open. Not saved and not compared.
+    #[serde(skip)]
+    pub key: MarkKey,
+}
+
+impl PartialEq for PanelLabel {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { at, text, key: _ } = self;
+        (at, text) == (&other.at, &other.text)
+    }
 }
 
 /// A group on a designed panel. The widgets inside its rectangle belong to
 /// it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename = "Frame")]
 pub struct PanelFrame {
     /// Its top-left corner.
@@ -108,6 +129,21 @@ pub struct PanelFrame {
     /// What the group is called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// What holds it while the patch is open. Not saved and not compared.
+    #[serde(skip)]
+    pub key: MarkKey,
+}
+
+impl PartialEq for PanelFrame {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            at,
+            size,
+            title,
+            key: _,
+        } = self;
+        (at, size, title) == (&other.at, &other.size, &other.title)
+    }
 }
 
 impl PanelLabel {
