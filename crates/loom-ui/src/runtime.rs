@@ -317,6 +317,17 @@ impl<A: App> Runtime<A> {
     /// `None` when it asks for none, as over a plain part of a panel: a
     /// driver then shows what its layers asked for, or the plain arrow. A driver reads it after each turn and frame.
     pub fn cursor(&self) -> Option<Cursor> {
+        // A drag source's drag, wherever the pointer is, then one under the
+        // pointer (section 5, rule 20).
+        if let Some(id) = self.pointer.drags.dragging() {
+            return self.app.drag_cursor(id, true);
+        }
+        if let Some((_, id)) = &self.pointer.hovered
+            && crate::pointer::drags_from(&self.panels, &self.customs, id)
+            && let Some(cursor) = self.app.drag_cursor(id, false)
+        {
+            return Some(cursor);
+        }
         let ask = |id: &UiId| {
             let moment = crate::Moment {
                 pointer: self.pointer.at,
@@ -2045,6 +2056,10 @@ impl<A: App> Runtime<A> {
                 batch.extend(always);
                 let (mut taken, changed) = if heard {
                     (true, false)
+                } else if self.escape_drag(&event) {
+                    // Escape cancels a drag from a drag source, and is
+                    // taken (section 5, rule 20).
+                    (true, false)
                 } else if composing {
                     (false, false)
                 } else {
@@ -2323,6 +2338,9 @@ impl<A: App> Runtime<A> {
         loop {
             let layer = self.app.input().layer;
             self.panels().cancel_capture_below(layer);
+            // So is a drag from a drag source (section 5, rule 20).
+            let cancelled = self.pointer.drags.cancel_below(layer);
+            self.panels().report_dragged(cancelled);
             if *updates > 0 {
                 self.panels().tick_due(now, true);
             }
@@ -2379,8 +2397,13 @@ impl<A: App> Runtime<A> {
     fn route(&mut self, event: &Event, pointer: Option<Point>, batch: &mut Vec<A::Message>) -> bool {
         // A press of the pointer cancels a held Space, wherever it is, even
         // with no position to route by (section 3, rule 4).
-        if let Event::Pointer(PointerEvent::Pressed(_)) = event {
+        if let Event::Pointer(PointerEvent::Pressed(button)) = event {
             self.pointer.space = None;
+            // A new left press forgets a press on a drag source that never
+            // dragged, wherever it lands (section 5, rule 20).
+            if *button == loom_ui_core::PointerButton::Left {
+                self.pointer.drags.forget_press();
+            }
             // A press closes a slider's group of keys, wherever it is
             // (section 5, rule 16).
             let closed = self.pointer.slide.close_keys();
@@ -2401,6 +2424,21 @@ impl<A: App> Runtime<A> {
         // (section 5, rule 16). It reaches no element.
         if let Event::Pointer(PointerEvent::Lost) = event {
             return self.end_pointer_holds();
+        }
+        // A drag source's drag goes on outside the window with no point,
+        // and a release there, which has no position, ends it (section 5,
+        // rule 20).
+        if let Event::Pointer(PointerEvent::LeftWindow) = event {
+            let left = self.pointer.drags.left();
+            self.panels().report_dragged(left);
+        }
+        if let (Event::Pointer(PointerEvent::Released(loom_ui_core::PointerButton::Left)), None) = (event, pointer)
+            && self.pointer.drags.holds()
+        {
+            let ended = self.pointer.drags.released(None);
+            self.pointer.pressed = None;
+            self.panels().report_dragged(ended);
+            return false;
         }
         let point = match (event, pointer) {
             (Event::Pointer(PointerEvent::LeftWindow), _) => return self.pointer.clear(),
@@ -2640,6 +2678,20 @@ impl<A: App> Runtime<A> {
         self.customs.let_stick = true;
     }
 
+    /// Cancels a drag from a drag source on a press of Escape. Returns true
+    /// when it did, so the key is taken.
+    fn escape_drag(&mut self, event: &Event) -> bool {
+        if !matches!(event, Event::Key(KeyEvent::Pressed { key: Key::Escape, .. })) {
+            return false;
+        }
+        if self.pointer.drags.dragging().is_none() {
+            return false;
+        }
+        let cancelled = self.pointer.drags.cancel(true);
+        self.panels().report_dragged(cancelled);
+        true
+    }
+
     /// Ends what the pointer holds on the runtime's own elements, as a lost
     /// pointer does: a press ends with no click, a scroll thumb stops, and
     /// a slider's drag ends where it is, with its one End (section 5, rule
@@ -2653,6 +2705,9 @@ impl<A: App> Runtime<A> {
         let ended = self.pointer.slide.released();
         let slid = ended.is_some();
         self.panels().report_slid(ended);
+        // A drag from a drag source is cancelled (section 5, rule 20).
+        let cancelled = self.pointer.drags.cancel(false);
+        self.panels().report_dragged(cancelled);
         self.panels().shown_pressed() != pressed || slid
     }
 

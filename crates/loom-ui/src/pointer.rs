@@ -29,10 +29,12 @@
 //! [`App::slid`] ([`crate::slider`]).
 
 use crate::app::{App, InputState};
+use crate::custom::Customs;
+use crate::drag_source::ClickFocus;
 use crate::draw::Panels;
 use crate::hit::Hit;
 use crate::view::Layer;
-use crate::window::ThumbDrag;
+use crate::window::{ThumbDrag, Window};
 use loom_ui_core::{Event, Modifiers, Point, PointerButton, PointerEvent, ScrollDelta, UiId};
 use std::time::Instant;
 
@@ -73,6 +75,8 @@ pub(crate) struct Pointer {
     /// The sliders' drag, group of keys, and last press (section 5, rule
     /// 16).
     pub(crate) slide: crate::slider::Sliding,
+    /// The press held on a drag source, and its drag (section 5, rule 20).
+    pub(crate) drags: crate::drag_source::DragSources,
     /// The moment of the latest turn, for a double-click on a slider. The
     /// runtime sets it at the start of each turn, since it never reads the
     /// clock.
@@ -226,9 +230,7 @@ impl<A: App> Panels<'_, A> {
     /// button, which a click does nothing on, though it may be a focus stop
     /// ([`Element::focusable_while_off`](crate::Element::focusable_while_off)).
     fn is_turned_off(&self, id: &UiId) -> bool {
-        self.window
-            .access_of(id)
-            .is_some_and(|access| access.acts_on_a_click() && access.is_disabled())
+        turned_off(self.window, id)
     }
 
     /// True when the element with UI ID `id` is a button, a switch, a
@@ -260,6 +262,16 @@ impl<A: App> Panels<'_, A> {
         }
         for (id, position, phase) in reports {
             if let Some(message) = self.app.slid(&id, position, phase) {
+                self.waker.send(message);
+            }
+        }
+    }
+
+    /// Sends the app's message for each of `reports` from a drag source,
+    /// for the next turn ([`App::dragged`]).
+    pub(crate) fn report_dragged(&mut self, reports: impl IntoIterator<Item = crate::drag_source::Dragged>) {
+        for (id, phase, at) in reports {
+            if let Some(message) = self.app.dragged(&id, phase, at) {
                 self.waker.send(message);
             }
         }
@@ -383,6 +395,56 @@ impl<A: App> Panels<'_, A> {
                 redraw: false,
             };
         }
+        // A press held on a drag source starts its drag past the slop, and
+        // the drag has the pointer until it is let go (section 5, rule 20).
+        // Before the drag starts, the press is a click's as any other.
+        let mut click_focus = false;
+        if self.pointer.drags.holds() {
+            match pointer {
+                PointerEvent::Moved => {
+                    if let Some(report) = self.pointer.drags.moved(point) {
+                        // A drag is no click.
+                        self.pointer.pressed = None;
+                        self.report_dragged(Some(report));
+                    }
+                }
+                PointerEvent::Released(PointerButton::Left) => {
+                    // A release with no drag is a click's: the focus moves
+                    // as a press on a plain element moves it, which the
+                    // press held back (rule 20). The first step that hears
+                    // the release ends the press, wherever it lands, and
+                    // looks for the stop on the press's own side, as the
+                    // press would have.
+                    // The stop was found when the press went down, so a
+                    // layout that moved under the still pointer, as a
+                    // scroll by the wheel does, changes nothing. The stop
+                    // holds the source, or is it, so it cannot leave while
+                    // the press waits: a source that leaves the layout ends
+                    // its press there (`DragSources::cancel_gone`).
+                    if let Some(focus) = self.pointer.drags.pending_click() {
+                        let before = self.focus.id().cloned();
+                        if let Some(to) = focus {
+                            self.focus_to(to);
+                        }
+                        click_focus = self.focus.id() != before.as_ref();
+                        let _ = self.pointer.drags.released(Some(point));
+                    } else if let Some(report) = self.pointer.drags.released(Some(point)) {
+                        self.report_dragged(Some(report));
+                        return Heard {
+                            taken: true,
+                            redraw: false,
+                        };
+                    }
+                }
+                _ => {}
+            }
+            if self.pointer.drags.dragging().is_some() {
+                return Heard {
+                    taken: true,
+                    redraw: false,
+                };
+            }
+        }
         // The wheel goes to a custom element under the pointer first, as the
         // innermost element, then to the scroll containers around it.
         if let PointerEvent::Scrolled(_) = pointer
@@ -469,7 +531,10 @@ impl<A: App> Panels<'_, A> {
         });
         let Some((layer, id)) = hit else {
             if side == Side::Above {
-                return Heard::default();
+                return Heard {
+                    taken: false,
+                    redraw: click_focus,
+                };
             }
             let redraw = match pointer {
                 PointerEvent::Moved => {
@@ -494,14 +559,17 @@ impl<A: App> Panels<'_, A> {
                 }
                 _ => false,
             };
-            return Heard { taken: false, redraw };
+            return Heard {
+                taken: false,
+                redraw: redraw || click_focus,
+            };
         };
         let at = id.map(|id| (layer, id));
         // A custom element hears the event itself, after the hover and the
         // focus move as for any element, and takes no click.
         let custom = at.as_ref().filter(|(_, id)| self.customs.is_custom(id)).cloned();
         let mut used = crate::Used::No;
-        let mut redraw = false;
+        let mut redraw = click_focus;
         match pointer {
             PointerEvent::Moved => {
                 let moves = self.pointer.hover_moves;
@@ -550,7 +618,21 @@ impl<A: App> Panels<'_, A> {
                 // Over an overlay or a question, a press on no stop keeps
                 // the focus where it was (section 6, rule 3).
                 let modal = input.layer > Layer::Panels;
-                self.focus_in(point, modal, |layer| Side::of(layer) == side && layer >= input.layer);
+                // A press on a drag source keeps the focus where it is: it
+                // may become a drag, and a drag moves no focus. Its release
+                // moves it, when it was a click (rule 20).
+                // One that takes the press itself, a custom element, a
+                // slider, or a select, is no drag source.
+                let on_source = *button == PointerButton::Left
+                    && self.pointer.modifiers == Modifiers::NONE
+                    && at
+                        .as_ref()
+                        .is_some_and(|(_, id)| drags_from(self.window, self.customs, id));
+                let keep = |layer| Side::of(layer) == side && layer >= input.layer;
+                let click = on_source.then(|| self.focus_choice(point, modal, keep));
+                if !on_source {
+                    self.focus_in(point, modal, keep);
+                }
                 redraw |= self.focus.id() != before.as_ref();
                 // A new left press starts a new click: one pressed before,
                 // with no release yet, is no longer pending, wherever this
@@ -568,6 +650,11 @@ impl<A: App> Panels<'_, A> {
                         self.press_slider(&id, point) || self.press_select(&id)
                     });
                     if !slider {
+                        // A press on a drag source may become its drag, with
+                        // no modifier held.
+                        if let (Some(click), Some((layer, id))) = (click, &at) {
+                            self.pointer.drags.press(id.clone(), *layer, point, click);
+                        }
                         self.pointer.pressed = at;
                     }
                 }
@@ -703,6 +790,15 @@ impl<A: App> Panels<'_, A> {
     /// reader's Focus still reach it. A field, or a press on no stop,
     /// moves the focus as before.
     fn focus_in(&mut self, point: Point, modal: bool, keep: impl Fn(Layer) -> bool) {
+        if let Some(to) = self.focus_choice(point, modal, keep) {
+            self.focus_to(to);
+        }
+    }
+
+    /// Where a press at `point` moves the focus, by the rules of
+    /// [`Self::focus_in`]: `None` leaves it, else it moves to the stop
+    /// given, or to none.
+    fn focus_choice(&self, point: Point, modal: bool, keep: impl Fn(Layer) -> bool) -> ClickFocus {
         // A press in a select's open list leaves the focus on the select
         // (section 5, rule 18).
         if self.window.select.is_some()
@@ -711,7 +807,7 @@ impl<A: App> Panels<'_, A> {
                 .bounds(&crate::select::list_id())
                 .is_some_and(|list| list.contains(point))
         {
-            return;
+            return None;
         }
         // A press in a list whose keys come from the focused field, as a
         // combobox's list box does, leaves the focus in the field: the list
@@ -721,11 +817,11 @@ impl<A: App> Panels<'_, A> {
             .id()
             .is_some_and(|focused| self.window.in_keys_of(point, focused))
         {
-            return;
+            return None;
         }
         let to = self.window.focus_at_in(point, keep).flatten().cloned();
         if to.as_ref().is_some_and(|id| self.takes_no_press_focus(id)) {
-            return;
+            return None;
         }
         // While an overlay or a question owns the input, a press on no stop
         // (its backdrop, padding, or a label) keeps the focus where it was,
@@ -734,13 +830,38 @@ impl<A: App> Panels<'_, A> {
         // WAI-ARIA dialog pattern). A focus that is gone falls back by
         // section 6, rule 4.
         if modal && to.is_none() && self.focus.id().is_some() {
-            return;
+            return None;
         }
+        Some(to)
+    }
+
+    /// Moves the focus to `to`, or to none, as a press does.
+    fn focus_to(&mut self, to: Option<UiId>) {
         self.window.drop_caret_reveal_leaving(self.focus.id(), to.as_ref());
         self.focus.wanted = None;
         self.focus.set(to);
         self.focus.ring = false;
     }
+}
+
+/// True when the element with UI ID `id` is a turned-off menu item or
+/// button: see [`Panels::is_turned_off`].
+fn turned_off(window: &Window, id: &UiId) -> bool {
+    window
+        .access_of(id)
+        .is_some_and(|access| access.acts_on_a_click() && access.is_disabled())
+}
+
+/// True when a plain left press on `id` may start its drag, and its hover
+/// may show the app's drag pointer (section 5, rule 20): a drag source that
+/// is not turned off and takes no press of its own, as a custom element, a
+/// slider, or a select does.
+pub(crate) fn drags_from<A: App>(window: &Window, customs: &Customs<A>, id: &UiId) -> bool {
+    window.is_drag_source(id)
+        && !turned_off(window, id)
+        && !customs.is_custom(id)
+        && window.slider_of(id).is_none()
+        && window.select_of(id).is_none()
 }
 
 #[cfg(test)]

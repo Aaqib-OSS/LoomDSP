@@ -385,6 +385,11 @@ enum Message {
     Canvas(CanvasEvent),
     /// What the Panel pane's canvas reports (`pane.rs`).
     Pane(CanvasEvent),
+    /// A drag of an inspector row's label: on Start, the row's Expose
+    /// button for the enclosing surface; after it, none, since the drag
+    /// holds the row (panels.md, Expose by drag, From the inspector). The
+    /// pointer is `None` outside the window.
+    RowDrag(Option<inspector::ExposureRow>, loom_ui::DragPhase, Option<Point>),
     /// The toolbar's Panel button: opens the Panel pane, or closes it.
     TogglePane,
     /// Tab, or Shift+Tab (`back`), goes into the Panel pane.
@@ -978,6 +983,9 @@ impl Message {
             | Self::ReadingDone => true,
             // The canvas ends what it was doing when it loses input. Those
             // must land, or a button stays held behind the question.
+            // A row's drag ends as the question opens; its cancel is heard,
+            // as a tile's is.
+            Self::RowDrag(_, phase, _) => matches!(phase, loom_ui::DragPhase::Cancel { .. }),
             Self::Canvas(event) | Self::Pane(event) => matches!(
                 event,
                 CanvasEvent::ButtonReleased { .. }
@@ -2227,6 +2235,7 @@ impl App {
             | Message::Captured { .. } => FrameCause::Control,
             Message::Canvas(_)
             | Message::Pane(_)
+            | Message::RowDrag(..)
             | Message::Key(_)
             | Message::File(FileAction::Close)
             | Message::WindowRescaled => FrameCause::Input,
@@ -2870,6 +2879,7 @@ impl App {
             Message::AddProbe { probe, output, world } => self.add_probe(probe, output, world),
             Message::Canvas(event) => self.canvas_event(event),
             Message::Pane(event) => self.pane_event(event),
+            Message::RowDrag(row, phase, at) => self.row_drag(row, phase, at),
             Message::TogglePane => self.toggle_pane(),
             Message::EnterPane { back } => {
                 self.enter_pane(back);
