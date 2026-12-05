@@ -116,6 +116,7 @@ Some older ADRs use `Refines` where a sentence stopped holding, such as ADR-0041
 | [0064](0064-audio-in-a-patch-has-hard-limits.md) | Audio in a patch has hard limits | Accepted |
 | [0065](0065-wavetables-are-band-limited-by-levels-built-at-load.md) | Wavetables are band-limited by levels built at load | Accepted |
 | [0066](0066-a-patched-phase-cable-always-wins.md) | A patched phase cable always wins | Accepted |
+| [0067](0067-music-theory-lives-in-loom-theory.md) | Music theory lives in `loom-theory` | Accepted |
 | [0068](0068-gate-inputs-switch-with-hysteresis.md) | Gate inputs switch with hysteresis | Accepted |
 | [0069](0069-a-buffer-reader-owns-its-audio.md) | A buffer reader owns its audio | Accepted |
 | [0070](0070-a-module-can-widen-by-its-audio.md) | A module can widen by its audio | Accepted |
