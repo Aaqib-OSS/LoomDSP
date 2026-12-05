@@ -37,7 +37,8 @@ pub enum TextKind {
     Port(PortRef),
     /// The caption of a panel widget, by index.
     Caption(usize),
-    /// Option `.1` of the radio group at widget index `.0`.
+    /// Option `.1` of the radio group or segmented switch at widget index
+    /// `.0`, or the name of lane `.1` of the step grid there.
     Option(usize, usize),
     /// The live text in the box of the widget at this index: a number, or a
     /// select list's choice. The content is only a stand-in for the bar drawn
@@ -295,6 +296,25 @@ pub fn for_each<'a>(module: &'a ModuleView, style: &Style, mut f: impl FnMut(Tex
                 });
             }
         }
+        if let WidgetViewKind::Grid(view) = &widget.kind {
+            // Each lane's name, in the column left of its cells, cut with
+            // "…" to fit it: the app gives the whole name as hover text.
+            let width = view.name_width();
+            if width > 0.0 {
+                for lane in 0..view.lanes.len() {
+                    let start = view.lane_origin(Point::new(rect.x, rect.y), lane);
+                    let centre = start.y + f32::from(crate::CELL_UNITS) * GRID / 2.0;
+                    f(TextItem {
+                        kind: TextKind::Option(index, lane),
+                        content: view.lane_name(lane),
+                        anchor: Point::new(rect.x, centre),
+                        align: Align::Left,
+                        size: LABEL_SIZE,
+                        width,
+                    });
+                }
+            }
+        }
         if let WidgetViewKind::Radio { options } = &widget.kind {
             // Option text runs from just right of its button to the
             // widget's right edge. It is cut with "…" like a caption, never
@@ -522,7 +542,7 @@ fn panel_boxes(module: &ModuleView, style: &Style) -> Vec<PanelBox> {
 }
 
 /// Space kept between a label that grew and what is beside it.
-const GAP: f32 = DARK.chrome.space.small;
+pub(crate) const GAP: f32 = DARK.chrome.space.small;
 
 /// Where a radio option's text starts: past its dot and a little room.
 fn radio_text_start(centre: Point, style: &Style) -> f32 {
@@ -560,6 +580,9 @@ fn caption_y(kind: &WidgetViewKind, rect: Rect, style: &Style) -> f32 {
         WidgetViewKind::Number { .. } | WidgetViewKind::Readout { .. } | WidgetViewKind::Select { .. } => {
             rect.y + GRID * 0.5 - style.canvas.controls.box_caption_lift
         }
+        // A step grid of one lane has its lane's name as its caption, in its
+        // last row; one of more lanes names them in a column and has none.
+        WidgetViewKind::Grid(_) => rect.y + rect.height - GRID * 0.5,
         // A note's text is its caption, in its one row. A face has no
         // caption: its words are its own (module-faces.md).
         WidgetViewKind::Note { .. } | WidgetViewKind::Face(_) => rect.center_y(),

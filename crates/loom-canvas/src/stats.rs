@@ -33,6 +33,11 @@ pub struct RenderCounts {
     pub trace_builds: u64,
     /// Scope trace data uploaded to the GPU.
     pub trace_uploads: u64,
+    /// Step grid pictures built: one for each grid whose data, place, or
+    /// style changed (`data_view.rs`).
+    pub data_builds: u64,
+    /// Step grid pictures uploaded to the GPU: once for each new build key.
+    pub data_uploads: u64,
     /// Painted text and boxes (glyph quads, floating boxes) uploaded to the
     /// GPU. A still frame whose painted text did not change uploads none.
     pub text_uploads: u64,
@@ -146,6 +151,8 @@ impl RenderCounts {
             overlay_uploads: read(Counter::OverlayUploads),
             trace_builds: read(Counter::TraceBuilds),
             trace_uploads: read(Counter::TraceUploads),
+            data_builds: read(Counter::DataBuilds),
+            data_uploads: read(Counter::DataUploads),
             text_uploads: read(Counter::TextUploads),
             glyph_rasters: read(Counter::GlyphRasters),
             glyph_skips: read(Counter::GlyphSkips),
@@ -170,9 +177,11 @@ pub(crate) enum Counter {
     GlyphSkips,
     FaceDraws,
     FaceSkips,
+    DataBuilds,
+    DataUploads,
 }
 
-const COUNTERS: usize = 13;
+const COUNTERS: usize = 15;
 
 static GLOBAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 

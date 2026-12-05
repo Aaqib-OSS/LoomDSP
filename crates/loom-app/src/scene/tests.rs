@@ -2238,3 +2238,46 @@ fn tiles_and_inspector_rows_take_the_same_drops() {
         "every module's rows were checked: {checked} rows, {seen} of {modules} modules"
     );
 }
+
+/// A step grid of more than one lane draws as a grid with no caption: its
+/// hover text is its slot's, titled, since it draws no label. A grid of one
+/// lane has its lane's name as its caption (panel-widgets.md, Step grid).
+#[test]
+fn a_step_grid_is_drawn_with_its_slots_hover_text() {
+    let d = &loom_modules::test_modules::SEQUENCE;
+    let values: Vec<f32> = d.params.iter().map(|p| p.default).collect();
+    let tile = tile_of(d, &values);
+    let grid = &tile.panel.widgets[0];
+    let WidgetViewKind::Grid(view) = &grid.kind else {
+        panic!("a grid: {:?}", grid.kind)
+    };
+    assert_eq!(view.lanes.len(), 4);
+    assert_eq!(grid.label, "");
+    assert_eq!(grid.hover.title, "Steps");
+    assert_eq!(grid.hover.description, "Data for a test.");
+    assert!(!grid.is_control());
+    // A grid of one lane has its lane's name as its caption.
+    let scale = &tile.panel.widgets[1];
+    assert!(matches!(scale.kind, WidgetViewKind::Grid(_)));
+    assert_eq!(scale.label, "Scale");
+}
+
+/// A step grid has no panel value: its cells are the data views', so the
+/// values table holds the length knob beside it and nothing for the grid.
+#[test]
+fn a_step_grid_has_no_panel_value() {
+    let parts = loom_core::create_engine(crate::registry(true), loom_core::EngineConfig::default());
+    let mut controller = parts.controller;
+    let module = controller.add_module("test.sequence").unwrap();
+    controller.commit().unwrap();
+    let mut values = PanelValues::new();
+    update_panel_values(&mut values, &controller, &Hierarchy::flat(), &BTreeMap::new());
+    let widgets = loom_modules::test_modules::SEQUENCE.panel.widgets;
+    let knob = widgets.iter().position(|w| w.binds("length")).unwrap();
+    assert!(values.get(module.0, knob).is_some(), "the knob");
+    for (index, widget) in widgets.iter().enumerate() {
+        if widget.data_slot().is_some() {
+            assert!(values.get(module.0, index).is_none(), "grid {index}");
+        }
+    }
+}

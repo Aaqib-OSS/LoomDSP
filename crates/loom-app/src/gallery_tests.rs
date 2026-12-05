@@ -649,6 +649,61 @@ fn detail(g: &mut Gallery, zoom: f32) -> Recording {
     record(g)
 }
 
+/// `test.sequence` at `zoom`, its pattern holding every form a cell takes:
+/// in the lane of gates and values, an on gate with a value, an off gate
+/// with a value, an on gate at value 0, and an off gate at a low value; on
+/// and off gates; values, one of them tiny; and a chord. Its one-lane grid
+/// shows its default and its caption.
+fn step_grid(g: &mut Gallery, zoom: f32) -> Recording {
+    use loom_core::{Chord, ChordRoot, ChordShape, NoteName, Pattern, SlotData, Step};
+    let app = g.ui.app_mut();
+    let id = app
+        .session
+        .controller
+        .add_module("test.sequence")
+        .expect("the test modules");
+    // Clear of the patch's transport tile.
+    app.session.positions.insert(id.0, (600.0, 0.0));
+    app.commit();
+    let step = |on, value| Step {
+        on,
+        value,
+        ..Step::DEFAULT
+    };
+    let chord = Chord {
+        root: ChordRoot::Name(NoteName::parse("C").expect("a note")),
+        shape: ChordShape::Major,
+        inversion: None,
+        octave_spread: None,
+    };
+    let cells = [
+        (0, 0, step(true, 0.75)),
+        (0, 1, step(false, 0.5)),
+        (0, 2, step(true, 0.0)),
+        (0, 3, step(false, 0.15)),
+        (1, 0, step(true, 0.0)),
+        (1, 2, step(true, 0.0)),
+        (2, 0, step(false, 0.25)),
+        (2, 1, step(false, 1.0)),
+        (2, 2, step(false, 0.01)),
+    ];
+    let pattern = cells
+        .into_iter()
+        .try_fold(Pattern::empty(), |p, (lane, at, s)| p.with_step(lane, at, s))
+        .and_then(|p| p.with_chord(3, 1, Some(chord)))
+        .expect("a pattern that fits the slot");
+    let slot = loom_modules::test_modules::SEQUENCE
+        .data_index("pattern")
+        .expect("the slot");
+    app.session
+        .controller
+        .set_data_all(vec![(id, slot, SlotData::Pattern(std::sync::Arc::new(pattern)))])
+        .expect("the pattern");
+    app.refresh_values();
+    look(g, Point::new(580.0, -20.0), zoom);
+    record(g)
+}
+
 /// Focuses the tile `id` by key, as Tab and a screen reader's Focus do.
 fn focus_tile(g: &mut Gallery, id: u32) {
     g.ui.a11y_action(&crate::a11y::tree::tile_id(id), accesskit::Action::Focus);
@@ -1037,6 +1092,25 @@ fn views() -> Vec<View> {
                 );
                 record(g)
             },
+        },
+        View {
+            name: "step-grid",
+            shows: &[
+                "a step grid with every form of cell",
+                "a step grid of one lane, with its caption",
+            ],
+            patch: None,
+            test_modules: true,
+            reduced: false,
+            build: |g| step_grid(g, 1.0),
+        },
+        View {
+            name: "step-grid-reduced",
+            shows: &["a step grid at the Reduced step's edge: the strip, the hollow bar, and a tiny value"],
+            patch: None,
+            test_modules: true,
+            reduced: false,
+            build: |g| step_grid(g, DARK.detail_zooms().reduced),
         },
         View {
             name: "panel-row-drag",
@@ -1485,6 +1559,8 @@ fn the_gallery_holds_every_view_in_every_vision() {
         "the inspector of an item of a panel",
         "the rows of a widget, with a range that is refused",
         "the meter that a highlighted menu item names",
+        "a step grid with every form of cell",
+        "a step grid of one lane, with its caption",
     ];
     let views = views();
     for need in required {

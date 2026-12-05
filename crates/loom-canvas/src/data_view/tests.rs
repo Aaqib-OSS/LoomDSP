@@ -1,0 +1,385 @@
+use super::*;
+use crate::scene::{HoverText, ModuleView, PanelView, WidgetView};
+use crate::stats::RenderCounts;
+use crate::{CanvasInput, CanvasModel, FrameCache, PanelValues};
+use loom_style::DARK;
+use std::collections::BTreeSet;
+
+/// True when the two lists hold the same shapes, byte for byte.
+fn same(a: &[Shape], b: &[Shape]) -> bool {
+    bytemuck::cast_slice::<Shape, u8>(a) == bytemuck::cast_slice::<Shape, u8>(b)
+}
+
+/// A lane of `form` called `label`.
+fn lane(label: &str, form: LaneForm) -> GridLaneView {
+    GridLaneView {
+        label: label.into(),
+        form,
+    }
+}
+
+/// A grid of a gate lane and a value lane, 4 across.
+fn grid() -> GridView {
+    GridView {
+        lanes: vec![lane("Kick", LaneForm::Gates), lane("Level", LaneForm::Values)],
+        across: 4,
+        scrolls: false,
+    }
+}
+
+/// A tile `id` at `x` with a knob, then `grid` under it.
+fn tile(id: u32, x: f32, grid: GridView) -> ModuleView {
+    let widget = |kind, y| WidgetView {
+        kind,
+        x: 0,
+        y,
+        label: String::new(),
+        hover: HoverText::default(),
+        hidden: false,
+        exposed: false,
+        inert: false,
+        given_size: None,
+        takes_modulation: false,
+    };
+    ModuleView {
+        size: None,
+        unknown: false,
+        voices: 1,
+        id,
+        title: "Steps".into(),
+        hover: HoverText::default(),
+        icon: None,
+        position: Point::new(x, 0.0),
+        inputs: vec![],
+        outputs: vec![],
+        panel: PanelView {
+            width: 11,
+            height: 8,
+            widgets: vec![
+                widget(WidgetViewKind::Knob { steps: 0 }, 0),
+                widget(WidgetViewKind::Grid(Box::new(grid)), 3),
+            ],
+            ..PanelView::default()
+        },
+    }
+}
+
+/// A cell that is on, or at `value`.
+fn on() -> GridCell {
+    GridCell { on: true, value: 0.0 }
+}
+fn at(value: f32) -> GridCell {
+    GridCell { on: false, value }
+}
+
+/// Gates on the first and third step of two drawn, and two values.
+fn data(first: bool) -> GridData {
+    GridData {
+        lanes: vec![
+            vec![GridCell { on: first, value: 0.0 }, at(0.0), on()],
+            vec![at(0.5), at(1.0)],
+        ],
+    }
+}
+
+/// Two units a step and a lane, a marker row, a column of lane names only
+/// with more than one lane, and a scrollbar row only when it scrolls.
+#[test]
+fn a_grid_is_two_units_a_step_and_a_lane() {
+    assert_eq!(grid().size(), (LABEL_UNITS + 8, 5));
+    let scrolling = GridView {
+        scrolls: true,
+        ..grid()
+    };
+    assert_eq!(scrolling.size(), (LABEL_UNITS + 8, 6));
+    let alone = GridView {
+        lanes: vec![lane("Kick", LaneForm::Gates)],
+        ..grid()
+    };
+    assert_eq!(alone.size(), (8, 4), "one lane: no column, and a caption row");
+    let module = tile(1, 0.0, grid());
+    assert_eq!(module.panel.widgets[1].size(), (LABEL_UNITS + 8, 5));
+    assert!(!module.panel.widgets[1].is_control());
+}
+
+/// The same data again moves no generation; new data, or a grid forgotten,
+/// does.
+#[test]
+fn the_generation_moves_only_with_the_data() {
+    let mut views = DataViews::default();
+    assert!(views.set(1, 1, data(true)));
+    let generation = views.generation();
+    assert!(!views.set(1, 1, data(true)));
+    assert_eq!(views.generation(), generation);
+    views.retain(|_, _| true);
+    assert_eq!(views.generation(), generation);
+    assert!(views.set(1, 1, data(false)));
+    assert_ne!(views.generation(), generation);
+    let generation = views.generation();
+    views.retain(|_, _| false);
+    assert_ne!(views.generation(), generation);
+    assert!(views.grid(1, 1).is_none());
+}
+
+/// Two stores never share a generation, even with the same data, so a
+/// store put in another's place is never taken for it.
+#[test]
+fn no_two_stores_share_a_generation() {
+    let (mut first, mut second) = (DataViews::default(), DataViews::default());
+    assert_ne!(first.generation(), second.generation(), "new");
+    first.set(1, 1, data(true));
+    assert_ne!(first.generation(), second.generation(), "one moved");
+    second.set(1, 1, data(true));
+    assert_ne!(first.generation(), second.generation(), "the same data");
+    first.retain(|_, _| false);
+    assert_ne!(first.generation(), second.generation(), "one forgot");
+}
+
+/// Each form draws its cell so that its state shows by shape, not by
+/// colour alone: a filled box, an empty frame, a bar at least an edge line
+/// high, a hollow bar at least two strips high for an off gate's value, and
+/// a filled strip for an on gate with no value.
+#[test]
+fn each_form_draws_its_cell_by_shape() {
+    let style = &DARK;
+    let inner = Rect::new(Point::new(10.0, 20.0), Size::new(20.0, 20.0));
+    let (value, edge, none) = (style.roles.value, style.surfaces.control_edge, Color::TRANSPARENT);
+    let (radius, width) = (style.canvas.controls.cell_radius, style.canvas.controls.edge);
+    let frame = |fill, border| Shape::new(inner, radius, fill, border, width);
+    let half = Rect::new(Point::new(10.0, 30.0), Size::new(20.0, 10.0));
+    let bar = |fill, border| Shape::new(half, radius, fill, border, width);
+    let half_on = GridCell { on: true, value: 0.5 };
+    let strip = style.canvas.controls.cell_strip;
+    let base = Rect::new(Point::new(10.0, 40.0 - strip), Size::new(20.0, strip));
+    let strip = |fill, border| Shape::new(base, radius, fill, border, width);
+    let rise = |height: f32, fill| {
+        let rect = Rect::new(Point::new(10.0, 40.0 - height), Size::new(20.0, height));
+        Shape::new(rect, radius, fill, value, width)
+    };
+    let (line, hollow) = (width, 2.0 * style.canvas.controls.cell_strip);
+    let cases = [
+        (LaneForm::Gates, on(), vec![frame(value, value)]),
+        (LaneForm::Gates, at(0.5), vec![frame(none, edge)]),
+        (LaneForm::Chords, on(), vec![frame(value, value)]),
+        (LaneForm::Chords, at(0.0), vec![frame(none, edge)]),
+        (LaneForm::Values, at(0.5), vec![frame(none, edge), bar(value, value)]),
+        (LaneForm::Values, at(0.0), vec![frame(none, edge)]),
+        (LaneForm::Values, at(0.01), vec![frame(none, edge), rise(line, value)]),
+        (LaneForm::Both, half_on, vec![frame(none, edge), bar(value, value)]),
+        (LaneForm::Both, at(0.5), vec![frame(none, edge), bar(none, value)]),
+        (LaneForm::Both, on(), vec![frame(none, edge), strip(value, value)]),
+        (
+            LaneForm::Both,
+            GridCell { on: true, value: 0.01 },
+            vec![frame(none, edge), strip(value, value)],
+        ),
+        (LaneForm::Both, at(0.0), vec![frame(none, edge)]),
+        (LaneForm::Both, at(0.15), vec![frame(none, edge), rise(hollow, none)]),
+    ];
+    for (form, cell, shapes) in cases {
+        assert!(
+            same(&cell_shapes(form, cell, inner, style), &shapes),
+            "{form:?} {cell:?}"
+        );
+    }
+    // A value past 1 draws a full bar, no taller.
+    let full = cell_shapes(LaneForm::Values, at(3.0), inner, style);
+    assert!(same(&full[1..], &[Shape::new(inner, radius, value, value, width)]));
+}
+
+/// An off gate at a low value and an on gate at 0 differ in shape, not by
+/// fill alone: the hollow bar is twice the strip's height, so its inside
+/// shows, and at the Reduced step the two still differ by 2 px or more.
+#[test]
+fn an_off_gate_at_a_low_value_is_not_an_on_gate_at_0() {
+    let style = &DARK;
+    let inner = Rect::new(Point::new(0.0, 0.0), Size::new(27.0, 27.0));
+    let strip = style.canvas.controls.cell_strip;
+    let (value, none, radius, width) = (
+        style.roles.value,
+        Color::TRANSPARENT,
+        style.canvas.controls.cell_radius,
+        style.canvas.controls.edge,
+    );
+    let rise = |height: f32, fill| {
+        let rect = Rect::new(Point::new(0.0, 27.0 - height), Size::new(27.0, height));
+        Shape::new(rect, radius, fill, value, width)
+    };
+    let on_at_0 = cell_shapes(LaneForm::Both, on(), inner, style);
+    let off_low = cell_shapes(LaneForm::Both, at(0.15), inner, style);
+    assert!(same(&on_at_0[1..], &[rise(strip, value)]));
+    assert!(same(&off_low[1..], &[rise(2.0 * strip, none)]));
+    let zoom = style.detail_zooms().reduced;
+    assert!(strip * zoom >= 2.0, "the hollow bar is 2 px taller or more at {zoom}");
+}
+
+/// A bar stays in its cell, whatever strip a style asks for.
+#[test]
+fn a_bar_is_never_taller_than_its_cell() {
+    let inner = Rect::new(Point::new(0.0, 10.0), Size::new(20.0, 20.0));
+    let mut tall = DARK.clone();
+    tall.canvas.controls.cell_strip = 100.0;
+    let controls = &tall.canvas.controls;
+    let value = tall.roles.value;
+    for (cell, fill) in [(on(), value), (at(0.15), Color::TRANSPARENT)] {
+        let full = Shape::new(inner, controls.cell_radius, fill, value, controls.edge);
+        let shapes = cell_shapes(LaneForm::Both, cell, inner, &tall);
+        assert!(same(&shapes[1..], &[full]), "{cell:?}");
+    }
+}
+
+/// A lane draws only its drawn steps, and no more than fit across: the
+/// first lane's 3 cells and the second's 2, each a frame, with a bar under
+/// each value above 0 and nothing for the off gates.
+#[test]
+fn a_lane_draws_its_drawn_steps_only() {
+    let rect = Rect::new(Point::new(0.0, 0.0), Size::new(11.0 * GRID, 5.0 * GRID));
+    let shapes = grid_picture(&grid(), &data(true), rect, &DARK);
+    assert_eq!(shapes.len(), 3 + 2 + 2);
+    let narrow = GridView { across: 1, ..grid() };
+    assert_eq!(grid_picture(&narrow, &data(true), rect, &DARK).len(), 1 + 2);
+    // The first cell sits under the marker row and right of the column of
+    // lane names, inset on each side.
+    let inset = DARK.canvas.controls.cell_inset;
+    let side = f32::from(CELL_UNITS) * GRID;
+    let names = f32::from(LABEL_UNITS) * GRID;
+    let first = Rect::new(
+        Point::new(names + inset, GRID + inset),
+        Size::new(side - 2.0 * inset, side - 2.0 * inset),
+    );
+    let style = &DARK;
+    let expected = Shape::new(
+        first,
+        style.canvas.controls.cell_radius,
+        style.roles.value,
+        style.roles.value,
+        style.canvas.controls.edge,
+    );
+    assert!(same(&shapes[..1], &[expected]));
+}
+
+/// The pictures are built once and kept: a frame with nothing new, a pan,
+/// a zoom, or a knob turn builds none. New data on one grid builds that
+/// grid's picture alone, and no control. Zoomed out to the header-and-jacks
+/// step, no grid draws.
+#[test]
+fn a_picture_is_built_only_when_its_grid_changes() {
+    let scene = Scene::new(vec![tile(1, 0.0, grid()), tile(2, 400.0, grid())], vec![]);
+    let none = BTreeSet::new();
+    let mut views = DataViews::default();
+    views.set(1, 1, data(true));
+    views.set(2, 1, data(true));
+    let values = PanelValues::default();
+    let builds = || RenderCounts::this_thread().data_builds;
+    let controls = || RenderCounts::this_thread().control_builds;
+    let mut state = CanvasInput::default();
+    let cache = FrameCache::default();
+    let size = Size::new(800.0, 600.0);
+    let model = CanvasModel::new(&scene, &none).values(&values).data(&views);
+    let before = builds();
+    let frame = state.frame(&model, size, &cache);
+    assert_eq!(builds() - before, 2);
+    assert_eq!(frame.data.as_ref().map(|d| d.shapes.len()), Some(2 * 7));
+    let before = (builds(), controls());
+    let _ = state.frame(&model, size, &cache);
+    state.camera.origin = Point::new(30.0, 10.0);
+    let _ = state.frame(&model, size, &cache);
+    state.camera.zoom = 0.75;
+    let _ = state.frame(&model, size, &cache);
+    assert_eq!((builds(), controls()), before);
+    // A knob turn rebuilds the controls only.
+    let mut turned = PanelValues::default();
+    turned.set(1, 0, crate::WidgetValue::default());
+    drop(model);
+    let model = CanvasModel::new(&scene, &none).values(&turned).data(&views);
+    let _ = state.frame(&model, size, &cache);
+    assert_eq!(builds(), before.0);
+    assert_eq!(controls(), before.1 + 1);
+    let _ = state.frame(&model, size, &cache);
+    let still = cache.built();
+    // New data on tile 2 builds its picture alone, and the frame budget
+    // counts its shapes, not the kept picture's.
+    drop(model);
+    views.set(2, 1, data(false));
+    let model = CanvasModel::new(&scene, &none).values(&turned).data(&views);
+    let _ = state.frame(&model, size, &cache);
+    assert_eq!(builds(), before.0 + 1);
+    assert_eq!(controls(), before.1 + 1);
+    let picture = grid_picture(
+        &grid(),
+        &data(false),
+        Rect::new(Point::new(0.0, 0.0), Size::new(1.0, 1.0)),
+        &DARK,
+    )
+    .len();
+    assert_eq!(
+        cache.built() - still,
+        u32::try_from(picture).unwrap(),
+        "one picture's shapes"
+    );
+    // Too far out to draw a widget.
+    state.camera.zoom = 0.3;
+    let frame = state.frame(&model, size, &cache);
+    assert_eq!(frame.data.as_ref().map_or(0, |d| d.shapes.len()), 0);
+}
+
+/// A lane's name is found in its row of the column of lane names, and
+/// nowhere else: not on the cells, not above the lanes, and not on a grid
+/// of one lane, which has no column.
+#[test]
+fn a_lane_name_is_found_in_its_row_of_the_column() {
+    let origin = Point::new(100.0, 50.0);
+    let in_row = |lane: f32| Point::new(origin.x + GRID, origin.y + GRID + (lane * 2.0 + 1.0) * GRID);
+    assert_eq!(grid().name_at(origin, in_row(0.0)), Some(0));
+    assert_eq!(grid().name_at(origin, in_row(1.0)), Some(1));
+    let cells = Point::new(origin.x + f32::from(LABEL_UNITS) * GRID + 1.0, in_row(0.0).y);
+    assert_eq!(grid().name_at(origin, cells), None, "the cells");
+    assert_eq!(
+        grid().name_at(origin, Point::new(in_row(0.0).x, origin.y + 1.0)),
+        None,
+        "the marker row"
+    );
+    let alone = GridView {
+        lanes: vec![lane("Kick", LaneForm::Gates)],
+        ..grid()
+    };
+    assert_eq!(alone.name_at(origin, in_row(0.0)), None, "no column");
+}
+
+/// Above the header-and-jacks step a focus move or reduced motion keeps
+/// the grids' geometry, so nothing builds or uploads. At that step the
+/// focused tile alone draws its grids, so a focus move there counts.
+#[test]
+fn a_focus_move_keeps_the_grids_above_the_header_step() {
+    let scene = Scene::new(vec![tile(1, 0.0, grid()), tile(2, 400.0, grid())], vec![]);
+    let none = BTreeSet::new();
+    let mut views = DataViews::default();
+    views.set(1, 1, data(true));
+    views.set(2, 1, data(true));
+    let mut state = CanvasInput::default();
+    let cache = FrameCache::default();
+    let size = Size::new(800.0, 600.0);
+    let geometry = |state: &mut CanvasInput, focus: Option<u32>, reduced: bool| {
+        let model = CanvasModel::new(&scene, &none)
+            .data(&views)
+            .focused_tile(focus)
+            .reduced_motion(reduced);
+        state.frame(&model, size, &cache).data.expect("grids drawn")
+    };
+    state.camera.zoom = 0.75;
+    let first = geometry(&mut state, Some(1), false);
+    assert!(
+        Arc::ptr_eq(&first, &geometry(&mut state, Some(2), false)),
+        "a focus move"
+    );
+    assert!(
+        Arc::ptr_eq(&first, &geometry(&mut state, Some(2), true)),
+        "reduced motion"
+    );
+    state.camera.zoom = 0.5;
+    let one = geometry(&mut state, Some(1), false);
+    assert!(
+        !Arc::ptr_eq(&one, &geometry(&mut state, Some(2), false)),
+        "the focused tile draws"
+    );
+}
