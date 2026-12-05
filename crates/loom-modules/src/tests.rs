@@ -148,6 +148,8 @@ fn panels_follow_the_spec() {
                 ("loom.fx.delay", "interval"),
                 ("loom.pitch.scale", "tuning"),
                 ("loom.pitch.scale", "mode"),
+                ("loom.pitch.quantise", "mode"),
+                ("loom.pitch.quantise", "scale"),
             ];
             if non_knob.contains(&(descriptor.id, param.name)) {
                 assert!(
