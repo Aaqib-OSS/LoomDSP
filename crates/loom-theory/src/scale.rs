@@ -29,7 +29,7 @@ pub struct Scale {
 }
 
 impl Scale {
-    /// Every class in, root 0: what a new Scale and tuning module holds.
+    /// Every class in, root 0: what a new Scale and Tuning module holds.
     pub const CHROMATIC: Scale = Scale {
         root: 0,
         classes: u64::MAX,
@@ -169,6 +169,12 @@ pub struct ScaleSet {
 }
 
 impl ScaleSet {
+    /// One scale, every class in, root 0: what a patch with no scales uses.
+    pub const CHROMATIC: ScaleSet = ScaleSet {
+        scales: [Scale::CHROMATIC; MAX_SCALES],
+        count: 1,
+    };
+
     /// A set of the given scales. `None` unless there are 1 to 8.
     #[inline]
     pub fn new(scales: &[Scale]) -> Option<ScaleSet> {
@@ -206,10 +212,7 @@ impl Default for ScaleSet {
     /// One scale, every class in, root 0.
     #[inline]
     fn default() -> Self {
-        ScaleSet {
-            scales: [Scale::CHROMATIC; MAX_SCALES],
-            count: 1,
-        }
+        ScaleSet::CHROMATIC
     }
 }
 
