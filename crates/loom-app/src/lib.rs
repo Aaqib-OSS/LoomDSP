@@ -22,6 +22,7 @@ mod builtin;
 mod cable_picker;
 mod canvas;
 mod canvas_events;
+mod chord_words;
 mod chrome;
 mod clip;
 mod clipboard;
@@ -46,6 +47,7 @@ mod files;
 #[cfg(test)]
 mod gallery_tests;
 mod gestures;
+mod grid_edits;
 mod help;
 mod history;
 mod holds;
@@ -425,6 +427,14 @@ enum Message {
     ShowModuleHelp(u32),
     /// Reset every clip light and peak hold on a module, from the inspector.
     ResetClip(u32),
+    /// Reset a step grid's cell to its default, from the cell's menu: the
+    /// tile, the grid's widget index, the lane, and the step.
+    GridReset {
+        tile: u32,
+        widget: usize,
+        lane: usize,
+        step: usize,
+    },
     /// Reset a Divide's two counts, from the inspector's Reset counts or a
     /// double-click on its face (module-faces.md, Divide near zero).
     ResetCounts(u32),
@@ -505,6 +515,9 @@ enum Message {
     StartWatching,
     /// A watched engine drained the queue after staging a graph edit.
     RetryCommit(u64),
+    /// A frame was drawn during a drag on a step grid: the newest pattern
+    /// goes to the engine (`grid_edits.rs`).
+    SendGrid,
     /// Follows a control command's UI messages in the queue: they have run,
     /// so its answer can be read (`control/run.rs`).
     ControlReply,
@@ -939,6 +952,9 @@ impl Message {
             | Self::ControlReply
             | Self::StartWatching
             | Self::RetryCommit(_)
+            // It sends what a drag already changed, and the drag's end
+            // lands as the question opens.
+            | Self::SendGrid
             | Self::WindowRescaled
             | Self::SystemMotion
             | Self::ToolbarMeasured(_)
@@ -991,6 +1007,8 @@ impl Message {
                 event,
                 CanvasEvent::ButtonReleased { .. }
                     | CanvasEvent::GestureEnd
+                    | CanvasEvent::GridRelease { .. }
+                    | CanvasEvent::GridCancel { .. }
                     | CanvasEvent::EditGroupEnd
                     | CanvasEvent::AssignCancel
                     | CanvasEvent::ExposeCancel { .. }
@@ -1007,6 +1025,7 @@ impl Message {
             | Self::ShowShortcuts
             | Self::ShowModuleHelp(_)
             | Self::ResetClip(_)
+            | Self::GridReset { .. }
             | Self::ResetCounts(_)
             | Self::CloseHelp
             | Self::HelpExample
@@ -1539,9 +1558,16 @@ impl App {
             &self.session.hierarchy,
             self.session.learn.ghosts().shown(),
         );
-        self.session
-            .data_widgets
-            .refresh(&self.session.controller, &self.session.hierarchy);
+        self.session.data_widgets.refresh(
+            &self.session.controller,
+            &self.session.hierarchy,
+            self.session.grid.newest_any(),
+        );
+        crate::data_widgets::fill_marks(
+            &mut self.session.values,
+            &self.session.controller,
+            &self.session.hierarchy,
+        );
         self.refresh_measured_texts();
         // A scope's window or trigger may have changed.
         self.publish_watch();
@@ -2352,9 +2378,10 @@ impl App {
             Message::StartWatching => self.watching = true,
             Message::RetryCommit(generation) => {
                 if generation == self.generation {
-                    self.retry_staged_commit();
+                    self.retry_waiting_sends();
                 }
             }
+            Message::SendGrid => self.send_grid(),
             Message::Matrix(event) => self.matrix_message(event),
             Message::ControlFrame(now) => self.control_frame(now),
             Message::FieldPasteRefused => {
@@ -2473,13 +2500,8 @@ impl App {
         }
         self.drain_idle_engine();
         // An idle engine drains commands here, so no watcher is needed.
-        while self.session.engine.stream.idle_mut().is_some()
-            && self
-                .session
-                .retry_commit
-                .is_some_and(|retry| self.command_drains() != retry.before)
-        {
-            self.retry_staged_commit();
+        while self.session.engine.stream.idle_mut().is_some() && self.room_may_be_free() {
+            self.retry_waiting_sends();
             self.drain_idle_engine();
         }
         self.pump_saves();
@@ -2739,6 +2761,7 @@ impl App {
             | Message::ControlReply
             | Message::StartWatching
             | Message::RetryCommit(_)
+            | Message::SendGrid
             | Message::ControlFrame(_)
             | Message::FieldPasteRefused
             | Message::FieldCopyRefused
@@ -2785,6 +2808,18 @@ impl App {
                 for (meter, _) in meters {
                     self.reset_clip(meter, true);
                 }
+            }
+            Message::GridReset {
+                tile,
+                widget,
+                lane,
+                step,
+            } => {
+                self.overlays.close_tile_menu();
+                // A menu item is a new action: it ends a step an inspector
+                // slider left open, so the reset is a step of its own.
+                self.close_slider_gesture();
+                self.grid_edit(tile, widget, &loom_canvas::GridEdit::Reset { lane, step }, false);
             }
             Message::ResetCounts(id) => self.reset_counts(id),
             Message::OpenLevel(level) => self.show_level(&level),

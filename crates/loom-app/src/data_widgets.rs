@@ -62,11 +62,35 @@ pub(crate) fn grid_view(d: &ModuleDescriptor, widget: &Widget, spec: &GridSpec) 
     }
 }
 
+/// The pattern a step grid on slot `index` of `node` shows: `newest`, a
+/// press's pattern that the engine does not have yet, if there is one, or
+/// the slot's own. `None` at the slot's default.
+fn shown_pattern(node: &Node, index: usize, newest: Option<&Arc<Pattern>>) -> Option<Arc<Pattern>> {
+    match (newest, node.data(index)) {
+        (Some(newest), _) => Some(newest.clone()),
+        (None, Some(SlotData::Pattern(pattern))) => Some(pattern.clone()),
+        _ => None,
+    }
+}
+
+/// The newest pattern of one slot, while the engine does not have it: the
+/// module, the slot, and the pattern.
+pub(crate) type Newest<'a> = Option<(loom_core::ModuleId, usize, &'a Arc<Pattern>)>;
+
+/// The newest pattern for slot `index` of module `module`, if `newest` is
+/// of that slot.
+fn newest_of<'a>(newest: Newest<'a>, module: u32, index: usize) -> Option<&'a Arc<Pattern>> {
+    newest
+        .filter(|&(id, slot, _)| id.0 == module && slot == index)
+        .map(|(_, _, pattern)| pattern)
+}
+
 /// What the step grid `widget`, `spec`, of `node` shows now: each lane's
 /// cells up to its drawn length. A lane with a length parameter is as long
 /// as the parameter's base value, from 1 to the steps its slot holds; a
-/// modulated length moves no cells.
-pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec) -> GridData {
+/// modulated length moves no cells. `newest` is a press's pattern that the
+/// engine does not have yet, which the grid shows at once.
+pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec, newest: Option<&Arc<Pattern>>) -> GridData {
     let d = node.descriptor;
     let Some(index) = widget.data_slot().and_then(|name| d.data_index(name)) else {
         return GridData::default();
@@ -77,9 +101,10 @@ pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec) -> GridDa
     // A slot at its default holds nothing, and plays its default: the grid
     // shows what plays.
     let default;
-    let pattern = match node.data(index) {
-        Some(SlotData::Pattern(pattern)) => &**pattern,
-        _ => {
+    let shown = shown_pattern(node, index, newest);
+    let pattern = match &shown {
+        Some(pattern) => &**pattern,
+        None => {
             default = match SlotData::played_default(&d.data[index]) {
                 SlotData::Pattern(pattern) => pattern,
                 _ => std::sync::Arc::new(Pattern::empty()),
@@ -87,17 +112,37 @@ pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec) -> GridDa
             &*default
         }
     };
+    let length = |shown: &loom_core::GridLane| {
+        shown
+            .length
+            .and_then(|name| d.param_index(name))
+            .and_then(|p| node.params.get(p))
+            .map_or(slot.steps, |&value| (value.round().max(1.0) as usize).min(slot.steps))
+    };
+    // A chord lane's chords in words, for the hover text.
+    let chords = spec
+        .lanes
+        .iter()
+        .zip(slot.lanes)
+        .enumerate()
+        .map(|(lane, (shown, kind))| match kind {
+            LaneKind::Chords => (0..length(shown))
+                .map(|step| {
+                    pattern
+                        .chord(lane, step)
+                        .map(|chord| crate::chord_words::chord_words(&chord))
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     let lanes = spec
         .lanes
         .iter()
         .zip(slot.lanes)
         .enumerate()
         .map(|(lane, (shown, kind))| {
-            let length = shown
-                .length
-                .and_then(|name| d.param_index(name))
-                .and_then(|p| node.params.get(p))
-                .map_or(slot.steps, |&value| (value.round().max(1.0) as usize).min(slot.steps));
+            let length = length(shown);
             (0..length)
                 .map(|step| match kind {
                     LaneKind::Chords => GridCell {
@@ -115,7 +160,63 @@ pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec) -> GridDa
                 .collect()
         })
         .collect();
-    GridData { lanes }
+    GridData {
+        steps: vec![slot.steps; spec.lanes.len().min(slot.lanes.len())],
+        lanes,
+        chords,
+    }
+}
+
+/// Writes the words of every step grid lane's length mark into `values`,
+/// under the tile that draws the grid, and clears a lane's that has no
+/// mark: the length the grid draws, the value playing while a modulation
+/// moves it, the most the slot holds, and the knob that sets it
+/// (panel-widgets.md, Step grid, Length mark). They are a live value, so a
+/// modulated length rebuilds no grid; the hover text reads them.
+pub(crate) fn fill_marks(values: &mut loom_canvas::PanelValues, controller: &Controller, hierarchy: &Hierarchy) {
+    for (id, node) in controller.graph().nodes() {
+        let d = node.descriptor;
+        for (index, widget) in d.panel.widgets.iter().enumerate() {
+            let loom_core::WidgetKind::Grid { spec } = widget.kind else {
+                continue;
+            };
+            let Some(DataKind::Pattern(slot)) = widget
+                .data_slot()
+                .and_then(|name| d.data_index(name))
+                .map(|i| d.data[i].kind)
+            else {
+                continue;
+            };
+            let tile = crate::surface::drawn_tile(hierarchy, id.0);
+            for (lane, shown) in spec.lanes.iter().enumerate() {
+                let mark = shown.length.and_then(|name| {
+                    let p = d.param_index(name)?;
+                    let steps = |value: f32| (value.round().max(1.0) as usize).min(slot.steps);
+                    let length = steps(*node.params.get(p)?);
+                    if length >= slot.steps || length >= usize::from(spec.across) {
+                        return None;
+                    }
+                    // The live value is a position on the parameter's range.
+                    let now = controller
+                        .modulated(id, p)
+                        .and_then(|position| Some(steps(node.control_spec(p)?.denormalize(position))));
+                    let knob = d
+                        .panel
+                        .widgets
+                        .iter()
+                        .any(|w| w.kind.has_range() && w.binds(name))
+                        .then_some(d.params[p].label);
+                    Some(loom_canvas::LengthMark {
+                        length,
+                        now,
+                        most: slot.steps,
+                        knob,
+                    })
+                });
+                values.set_grid_mark(tile, index, lane, mark);
+            }
+        }
+    }
 }
 
 /// What a step grid's cells are worked out from: the module, its slot's
@@ -144,17 +245,13 @@ impl PartialEq for GridSource {
 
 impl GridSource {
     /// What the step grid `widget`, `spec`, of `node`, module `module`,
-    /// comes from now.
-    fn of(module: u32, node: &Node, widget: &Widget, spec: &GridSpec) -> Self {
+    /// comes from now. `newest` is as for [`grid_data`].
+    fn of(module: u32, node: &Node, widget: &Widget, spec: &GridSpec, newest: Newest<'_>) -> Self {
         let d = node.descriptor;
-        let pattern = match widget
+        let pattern = widget
             .data_slot()
             .and_then(|name| d.data_index(name))
-            .and_then(|i| node.data(i))
-        {
-            Some(SlotData::Pattern(pattern)) => Some(pattern.clone()),
-            _ => None,
-        };
+            .and_then(|i| shown_pattern(node, i, newest_of(newest, module, i)));
         let lengths = spec
             .lanes
             .iter()
@@ -186,7 +283,7 @@ impl DataWidgets {
     /// `hierarchy`.
     pub(crate) fn new(controller: &Controller, hierarchy: &Hierarchy) -> Self {
         let mut widgets = Self::default();
-        widgets.refresh(controller, hierarchy);
+        widgets.refresh(controller, hierarchy, None);
         widgets
     }
 
@@ -206,8 +303,9 @@ impl DataWidgets {
     /// whose cells came out the same moves no generation. Each grid is kept
     /// by the tile that draws it and its widget index: a slot's part is
     /// drawn on its slot's tile, under the slot's ID (sub-patches.md,
-    /// Slots).
-    pub(crate) fn refresh(&mut self, controller: &Controller, hierarchy: &Hierarchy) {
+    /// Slots). `newest` is a press's pattern that the engine does not have
+    /// yet, which its grid shows at once.
+    pub(crate) fn refresh(&mut self, controller: &Controller, hierarchy: &Hierarchy, newest: Newest<'_>) {
         let mut seen = HashSet::new();
         for (id, node) in controller.graph().nodes() {
             for (index, widget) in node.descriptor.panel.widgets.iter().enumerate() {
@@ -217,12 +315,14 @@ impl DataWidgets {
                 let tile = crate::surface::drawn_tile(hierarchy, id.0);
                 let key = (tile, index);
                 seen.insert(key);
-                let source = GridSource::of(id.0, node, widget, spec);
+                let source = GridSource::of(id.0, node, widget, spec, newest);
                 if self.sources.get(&key) == Some(&source) {
                     continue;
                 }
                 self.builds += 1;
-                self.views.set(tile, index, grid_data(node, widget, spec));
+                let slot = widget.data_slot().and_then(|name| node.descriptor.data_index(name));
+                let newest = slot.and_then(|slot| newest_of(newest, id.0, slot));
+                self.views.set(tile, index, grid_data(node, widget, spec, newest));
                 self.sources.insert(key, source);
             }
         }

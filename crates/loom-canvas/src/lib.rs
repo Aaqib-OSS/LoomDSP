@@ -56,7 +56,9 @@ pub use controls::{
     arrow_share, arrow_step, option_bounds, part_bounds, range_bar_point, range_handle_target, range_piece_step,
     segment_target,
 };
-pub use data_view::{CELL_UNITS, DataViews, GridCell, GridData, GridLaneView, GridView, LABEL_UNITS, LaneForm};
+pub use data_view::{
+    CELL_UNITS, DataViews, GridCell, GridData, GridLaneView, GridView, LABEL_UNITS, LaneForm, LengthMark, length_words,
+};
 pub use draft::{DraftSubmit, TypedDraft};
 pub use face::number_line::{End, LineLive, LineMark, LinePicture, MarkKind, RulerView, Tick};
 pub use face::phase_ring::{RingLive, RingPicture};
@@ -67,11 +69,11 @@ pub use face::{
 pub use gpu::{Cable, CanvasFrame, CanvasRenderer, jack_parts, scene_shapes};
 pub use hover::{HOVER_DELAY, HoverTarget};
 pub use input::{
-    BrowserPlacement, CanvasEvent, CanvasFocusPolicy, CanvasInput, CanvasList, CanvasModel, CanvasPointer, CanvasTyped,
-    CanvasView, ControlPart, DEFAULT_ZOOM, Detail, DrawKey, EditEvent, EditGrab, EditGroupView, EditItem, EditKind,
-    FrameCache, HINT_DELAY, LearnView, ListRequest, MapGraph, MapLine, MapLineKind, MapView, Moment, Opening,
-    PanelEdit, PointerDrag, READABLE_ZOOM, Steps, Still, StillDrag, TypedEdit, TypedRequest, ZOOM_STEP, detail,
-    outline_dashes, panel_grip, panel_room,
+    BOTH_HINT, BrowserPlacement, CHORD_HINT, CanvasEvent, CanvasFocusPolicy, CanvasInput, CanvasList, CanvasModel,
+    CanvasPointer, CanvasTyped, CanvasView, ControlPart, DEFAULT_ZOOM, Detail, DrawKey, EditEvent, EditGrab,
+    EditGroupView, EditItem, EditKind, FrameCache, GATE_HINT, GridEdit, HINT_DELAY, LearnView, ListRequest, MapGraph,
+    MapLine, MapLineKind, MapView, Moment, Opening, PanelEdit, PointerDrag, READABLE_ZOOM, Steps, Still, StillDrag,
+    TypedEdit, TypedRequest, VALUE_HINT, ZOOM_STEP, detail, outline_dashes, panel_grip, panel_room,
 };
 pub use reaction::Reaction;
 pub use record::{FrameRecord, RecordList};

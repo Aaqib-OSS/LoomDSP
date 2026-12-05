@@ -79,6 +79,7 @@ fn data(first: bool) -> GridData {
             vec![GridCell { on: first, value: 0.0 }, at(0.0), on()],
             vec![at(0.5), at(1.0)],
         ],
+        ..GridData::default()
     }
 }
 
@@ -382,4 +383,133 @@ fn a_focus_move_keeps_the_grids_above_the_header_step() {
         !Arc::ptr_eq(&one, &geometry(&mut state, Some(2), false)),
         "the focused tile draws"
     );
+}
+
+/// A press finds the drawn cell under it by its square, and none on the
+/// column of lane names, the marker row, past a lane's drawn steps, or
+/// past the steps drawn across.
+#[test]
+fn a_cell_is_found_by_its_square_and_only_where_drawn() {
+    let view = grid();
+    let origin = Point::new(10.0, 20.0);
+    let side = f32::from(CELL_UNITS) * GRID;
+    let centre = |lane: usize, step: usize| view.cell_rect(origin, lane, step).center();
+    let data = data(true);
+    assert_eq!(view.cell_at(origin, &data, centre(0, 0)), Some((0, 0)));
+    assert_eq!(view.cell_at(origin, &data, centre(0, 2)), Some((0, 2)));
+    assert_eq!(view.cell_at(origin, &data, centre(1, 1)), Some((1, 1)));
+    assert_eq!(
+        view.cell_at(origin, &data, centre(1, 2)),
+        None,
+        "past the lane's drawn steps"
+    );
+    let name = Point::new(origin.x + 1.0, centre(0, 0).y);
+    assert_eq!(view.cell_at(origin, &data, name), None, "the column of lane names");
+    let marker = Point::new(centre(0, 0).x, origin.y + GRID * 0.5);
+    assert_eq!(view.cell_at(origin, &data, marker), None, "the marker row");
+    let below = Point::new(centre(1, 0).x, centre(1, 0).y + side);
+    assert_eq!(view.cell_at(origin, &data, below), None, "under the lanes");
+    let long = GridData {
+        lanes: vec![vec![on(); 8], vec![at(0.5); 8]],
+        ..GridData::default()
+    };
+    assert_eq!(view.cell_at(origin, &long, centre(0, 3)), Some((0, 3)));
+    assert_eq!(
+        view.cell_at(origin, &long, centre(0, 4)),
+        None,
+        "past the steps drawn across"
+    );
+    // The square's edge belongs to the cell whose square starts there.
+    let square = view.cell_rect(origin, 0, 1);
+    let edge = Point::new(square.x, square.y);
+    assert_eq!(view.cell_at(origin, &long, edge), Some((0, 1)));
+}
+
+/// A drag along a lane finds its step by the pointer's x alone, clamped to
+/// the lane's drawn steps, and a height stands for a value from the top of
+/// a cell's inside to its bottom.
+#[test]
+fn a_drag_along_a_lane_stays_in_its_steps() {
+    let view = grid();
+    let origin = Point::new(0.0, 0.0);
+    let data = data(true);
+    let x = |lane: usize, step: usize| view.cell_rect(origin, lane, step).center().x;
+    assert_eq!(view.step_along(origin, &data, 0, x(0, 2)), Some(2));
+    assert_eq!(view.step_along(origin, &data, 0, -100.0), Some(0), "left of the lane");
+    assert_eq!(
+        view.step_along(origin, &data, 0, 1000.0),
+        Some(2),
+        "past its last drawn step"
+    );
+    assert_eq!(view.step_along(origin, &data, 1, 1000.0), Some(1));
+    let empty = GridData {
+        lanes: vec![vec![], vec![]],
+        ..GridData::default()
+    };
+    assert_eq!(view.step_along(origin, &empty, 0, x(0, 0)), None);
+    let cell = view.cell_rect(origin, 1, 0);
+    let inset = DARK.canvas.controls.cell_inset;
+    assert_eq!(view.value_at(origin, 1, cell.y + inset, inset), 1.0);
+    assert_eq!(view.value_at(origin, 1, cell.y + cell.height - inset, inset), 0.0);
+    assert!((view.value_at(origin, 1, cell.center().y, inset) - 0.5).abs() < 1e-6);
+    assert_eq!(view.value_at(origin, 1, cell.y - 50.0, inset), 1.0, "above the lane");
+    assert_eq!(view.value_at(origin, 1, cell.y + 500.0, inset), 0.0, "below the lane");
+}
+
+/// A lane that draws fewer steps than its slot holds has a length mark in
+/// the gap after its last drawn cell: an upright line in the edge colour,
+/// with the gap, to the right edge of the cells, as its hover area. A lane
+/// at its full length, or one that fills the steps drawn across, has none.
+#[test]
+fn a_short_lane_has_a_length_mark_in_its_gap() {
+    let view = grid();
+    let origin = Point::new(0.0, 0.0);
+    let short = GridData {
+        steps: vec![4, 2],
+        ..data(true)
+    };
+    let side = f32::from(CELL_UNITS) * GRID;
+    let gap = view.mark_rect(origin, &short, 0).expect("3 of 4 steps drawn");
+    assert_eq!(gap.x, view.cell_rect(origin, 0, 3).x);
+    assert_eq!(gap.width, side);
+    assert_eq!(gap.height, side);
+    assert_eq!(view.mark_rect(origin, &short, 1), None, "every step of the slot");
+    let wide = GridData {
+        steps: vec![16, 16],
+        ..data(true)
+    };
+    let narrow = GridView { across: 3, ..grid() };
+    assert_eq!(narrow.mark_rect(origin, &wide, 0), None, "fills the steps across");
+    assert_eq!(view.mark_at(origin, &short, gap.center()), Some(0));
+    assert_eq!(
+        view.mark_at(origin, &short, view.cell_rect(origin, 0, 2).center()),
+        None
+    );
+    // The picture gains the line, in the edge colour, just past the gap's
+    // left edge.
+    let rect = Rect::new(origin, Size::new(11.0 * GRID, 5.0 * GRID));
+    let shapes = grid_picture(&view, &short, rect, &DARK);
+    assert_eq!(shapes.len(), 3 + 1 + 2 + 2);
+    let inset = DARK.canvas.controls.cell_inset;
+    let edge = DARK.surfaces.control_edge;
+    let line = Rect::new(
+        Point::new(gap.x + inset, gap.y + inset),
+        Size::new(DARK.canvas.controls.edge, side - 2.0 * inset),
+    );
+    assert!(same(&shapes[3..4], &[Shape::new(line, 0.0, edge, edge, 0.0)]));
+}
+
+/// The mark's words give the length, the value playing while it differs,
+/// the most, and the knob that sets it.
+#[test]
+fn the_length_words_name_the_knob() {
+    assert_eq!(
+        length_words(12, None, 16, Some("Length")),
+        "Length: 12 steps. The most is 16. Set it with the Length knob."
+    );
+    assert_eq!(
+        length_words(12, Some(10), 16, None),
+        "Length: 12 steps, now 10. The most is 16."
+    );
+    assert_eq!(length_words(1, Some(1), 16, None), "Length: 1 step. The most is 16.");
 }

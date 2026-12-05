@@ -146,6 +146,18 @@ impl CanvasModel<'_> {
 
         match event {
             Event::Key(KeyEvent::Pressed { key: Key::Escape, .. })
+                if matches!(state.interaction, Interaction::Grid { .. }) =>
+            {
+                // Escape during a grid's drag cancels it: the app puts the
+                // cells back as they were at the press (SC 2.5.2).
+                if let Interaction::Grid { module, widget, .. } = std::mem::take(&mut state.interaction) {
+                    self.emit(out, CanvasEvent::GridCancel { module, widget });
+                }
+                state.last_grid_click = None;
+                out.redraw();
+                out.take();
+            }
+            Event::Key(KeyEvent::Pressed { key: Key::Escape, .. })
                 if matches!(
                     state.interaction,
                     Interaction::Wiring { .. } | Interaction::Expose { .. }
@@ -637,6 +649,7 @@ impl CanvasModel<'_> {
                             self.emit(out, event);
                         }
                     }
+                    Interaction::Grid { .. } => self.drag_grid(state, screen, out),
                     Interaction::Handle { module, last, axes, .. } => {
                         let moved = screen - *last;
                         *last = screen;
@@ -775,6 +788,7 @@ impl CanvasModel<'_> {
                     }
                     // A press with the key and no drag does nothing.
                     Interaction::Expose { moved: false, .. } => {}
+                    grid @ Interaction::Grid { .. } => self.release_grid(state, grid, now, out),
                     Interaction::Resizing {
                         module,
                         original,
@@ -1062,7 +1076,7 @@ impl CanvasModel<'_> {
             );
             return;
         }
-        if !matches!(hit, Hit::Widget { .. } | Hit::Handle { .. }) {
+        if !matches!(hit, Hit::Widget { .. } | Hit::Handle { .. } | Hit::Grid { .. }) {
             state.focus.clear();
             if self.is_panel() {
                 self.press_panel(state, world, screen, now, out);
@@ -1072,6 +1086,9 @@ impl CanvasModel<'_> {
         match hit {
             Hit::Handle { module, widget, handle } => {
                 self.press_handle(state, (module, widget, handle), screen, now, out);
+            }
+            Hit::Grid { module, widget, cell } => {
+                self.press_grid(state, (module, widget, cell), screen, now, out);
             }
             Hit::Widget { module, widget }
                 if self.learn.is_some()
@@ -1437,6 +1454,7 @@ impl CanvasModel<'_> {
                 widget: control.map(|(_, widget)| widget),
                 at: Point::new(bounds.x + corner.x, bounds.y + corner.y),
                 area: bounds,
+                cell: None,
                 by_key: true,
             },
         );
@@ -1493,6 +1511,29 @@ impl CanvasModel<'_> {
                         widget: Some(widget),
                         at: Point::new(bounds.x + screen.x, bounds.y + screen.y),
                         area: bounds,
+                        cell: None,
+                        by_key: false,
+                    },
+                );
+                return;
+            }
+            // On a step grid, the menu is for the grid, and for the cell
+            // under the pointer unless it is a chord, which a press never
+            // changes.
+            Hit::Grid { module, widget, cell } => {
+                let cell = cell.filter(|&(lane, _)| {
+                    self.grid_parts(module, widget)
+                        .and_then(|(view, ..)| view.lanes.get(lane))
+                        .is_some_and(|lane| lane.form != crate::LaneForm::Chords)
+                });
+                self.emit(
+                    out,
+                    CanvasEvent::TileMenu {
+                        module,
+                        widget: Some(widget),
+                        at: Point::new(bounds.x + screen.x, bounds.y + screen.y),
+                        area: bounds,
+                        cell,
                         by_key: false,
                     },
                 );
@@ -1506,6 +1547,7 @@ impl CanvasModel<'_> {
                         widget: self.scene.widget_under(module, world, self.steps(state)),
                         at: Point::new(bounds.x + screen.x, bounds.y + screen.y),
                         area: bounds,
+                        cell: None,
                         by_key: false,
                     },
                 );
