@@ -4,8 +4,8 @@
 //! the build here.
 
 use crate::{
-    blend, delay, dynamics, echo, envelope, euclid, fft, filter, limiter, loudness, noise, oscillator, phase, random,
-    resample, shaper, slew, voice, wavetable,
+    blend, delay, dynamics, echo, envelope, euclid, fft, filter, limiter, loudness, noise, oscillator, phase,
+    pitch_shift, random, resample, shaper, slew, voice, wavetable,
 };
 
 const fn is_send<T: Send>() {}
@@ -17,6 +17,7 @@ const _: () = {
     is_send::<delay::DelayLine>();
     is_send::<dynamics::Dynamics>();
     is_send::<echo::Heads>();
+    is_send::<echo::Reverser>();
     is_send::<echo::Wobble>();
     is_send::<envelope::Envelope>();
     is_send::<euclid::Pattern>();
@@ -36,6 +37,7 @@ const _: () = {
     is_send::<oscillator::Saw>();
     is_send::<oscillator::Triangle>();
     is_send::<phase::Phasor>();
+    is_send::<pitch_shift::PitchShifter>();
     is_send::<random::Rng>();
     is_send::<resample::Resampler>();
     is_send::<shaper::Tanh>();
@@ -46,6 +48,7 @@ const _: () = {
     is_send::<wavetable::reader::Reader>();
 
     is_copy::<dynamics::Coefficients>();
+    is_copy::<echo::Reverser>();
     is_copy::<envelope::Settings>();
     is_copy::<euclid::Pattern>();
     is_copy::<fft::Complex>();

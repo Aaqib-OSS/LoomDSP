@@ -236,3 +236,212 @@ fn analog_copies_while_its_clock_moves() {
     // The clock moved while they played.
     assert!(first.chain_hz < 6_000.0, "{}", first.chain_hz);
 }
+
+/// A copy taken inside Shimmer's interval blend, 360 frames into its 1440,
+/// plays on exactly as the original: the blend and the warm shifters are
+/// state (rule 30).
+#[test]
+fn shimmer_copies_inside_its_interval_blend() {
+    let input: Vec<f32> = (0..4_800).map(|n| (n as f32 * 0.03).sin() * 0.5).collect();
+    let changes = [(Delay::MODE, 5.0), (Delay::FEEDBACK, 70.0), (Delay::TIME, 0.05)];
+    let mut first = delay_with(&changes, 4_800);
+    play(&mut first, &input);
+    first.set_param(Delay::INTERVAL, 1.0);
+    play(&mut first, &input[..360]);
+    assert_eq!(first.intervals.leaving(), Some(0), "the blend runs");
+    let mut copy = delay_with(&changes, 4_800);
+    copy.set_param(Delay::INTERVAL, 1.0);
+    assert!(copy.copy_state_from(&first));
+    assert_eq!(copy.intervals, first.intervals);
+    for _ in 0..3 {
+        let (a, b) = (play(&mut first, &input), play(&mut copy, &input));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+}
+
+/// Reverse holds its window between 20 ms and 4 s, with `held` 1 at either
+/// limit (rules 8 and 22).
+#[test]
+fn reverse_holds_its_window_between_20_ms_and_4_s() {
+    assert_eq!(
+        displays_after(&[(Delay::MODE, 4.0), (Delay::TIME, 6.0)], 120.0, 64),
+        [4.0, 1.0]
+    );
+    assert_eq!(
+        displays_after(&[(Delay::MODE, 4.0), (Delay::TIME, 0.005)], 120.0, 64),
+        [0.02, 1.0]
+    );
+    assert_eq!(
+        displays_after(&[(Delay::MODE, 4.0), (Delay::TIME, 1.0)], 120.0, 64),
+        [1.0, 0.0]
+    );
+    // Taps left at 4 do not lengthen Reverse's floor: it plays one tap.
+    let taps = [(Delay::MODE, 4.0), (Delay::TIME, 0.03), (Delay::TAPS, 4.0)];
+    assert_eq!(displays_after(&taps, 120.0, 64), [0.03, 0.0]);
+}
+
+/// Change reaches only the modes that show it: Reverse left on Glide still
+/// moves its main heads by Fade, so they sit on whole samples when Reverse
+/// is left (rule 11).
+#[test]
+fn change_does_not_reach_reverse() {
+    let mut delay = delay_with(&[(Delay::MODE, 4.0), (Delay::CHANGE, 1.0), (Delay::TIME, 0.1)], 64);
+    run(&mut delay, 120.0, 64);
+    delay.set_param(Delay::TIME, 0.2);
+    // Within one 30 ms fade the heads are at their target, on a whole sample.
+    for _ in 0..30 {
+        run(&mut delay, 120.0, 64);
+    }
+    let heads = delay.sides[0].heads.moving_to();
+    assert_eq!(heads.last(), 0.2 * f64::from(RATE));
+    assert_eq!(delay.sides[0].heads.delay(), 0.2 * f64::from(RATE));
+}
+
+/// The Delay's help page, whose hand-written notes these tests pin.
+const HELP_PAGE: &str = include_str!("../../../../../docs/modules/loom.fx.delay.md");
+
+/// The help page says, word for word, what a player meets in Reverse: what
+/// it hides, its swell and buzz, its tail at 100%, and a way to try it.
+#[test]
+fn the_help_page_says_what_reverse_does() {
+    for words in [
+        "Reverse plays one echo and has no wobble. Taps, Change and Wobble come back when you leave Reverse, with the values you set.",
+        "Reverse swells at each splice. At very short times it turns into a buzz.",
+        "At 100% feedback Reverse fades very slowly and settles into a buzz.",
+        "Play short notes. Set Time to 1 s and Mix to 50%. Each note's echo swells into the note.",
+    ] {
+        assert!(HELP_PAGE.contains(words), "the help page lacks: {words}");
+    }
+}
+
+/// The level, in dB, that Shimmer's low-pass `k` (0 before Octave up, 1
+/// before Fifth up) passes a steady sine at `share` of the sample rate.
+fn low_pass_db(k: usize, share: f64) -> f32 {
+    let delay = delay_with(&[], 64);
+    let mut sections = delay.sides[0].low_passes[k];
+    let coefficients = delay.colour.low_passes[k];
+    let (mut power_in, mut power_out) = (0.0f64, 0.0f64);
+    for n in 0..48_000 {
+        let x = (core::f64::consts::TAU * share * n as f64).sin() as f32;
+        let mut y = x;
+        for (section, &c) in sections.iter_mut().zip(&coefficients) {
+            y = section.tick(y, c).low;
+        }
+        if n >= 24_000 {
+            power_in += f64::from(x) * f64::from(x);
+            power_out += f64::from(y) * f64::from(y);
+        }
+    }
+    (10.0 * (power_out / power_in).log10()) as f32
+}
+
+/// Shimmer's low-passes are 8th-order Butterworths at `0.45 f_s / ratio`,
+/// four SVF sections each, and pass each frequency as the sections' own
+/// responses say, within 0.1 dB. Before Octave up, 0.3 f_s is at least
+/// 30 dB down and 0.45 f_s at least 45 dB down; before Fifth up, 0.4 f_s is
+/// at least 45 dB down (delay-effect.md, rule 24, criterion 21).
+#[test]
+fn shimmers_low_passes_cut_what_would_fold() {
+    for (k, cutoff) in [(0, 0.225_f32), (1, 0.3)] {
+        for share in [0.05_f32, 0.1, 0.2, cutoff, 1.1 * cutoff] {
+            let wanted: f32 = loom_dsp::filter::butterworth_dampings::<4>()
+                .iter()
+                .map(|&d| svf::magnitude_db(svf::Response::Low, cutoff * RATE, d, share * RATE, RATE))
+                .sum();
+            let measured = low_pass_db(k, f64::from(share));
+            assert!(
+                (measured - wanted).abs() < 0.1,
+                "low-pass {k} at {share} f_s: {measured} dB, wanted {wanted} dB"
+            );
+        }
+    }
+    assert!(low_pass_db(0, 0.3) <= -30.0, "{}", low_pass_db(0, 0.3));
+    assert!(low_pass_db(0, 0.45) <= -45.0, "{}", low_pass_db(0, 0.45));
+    assert!(low_pass_db(1, 0.4) <= -45.0, "{}", low_pass_db(1, 0.4));
+}
+
+/// Shimmer's low-passes delay the shifted echo a little at low frequencies:
+/// 3 samples before Octave up and about 2 before Fifth up, their impulse
+/// responses' centres. Octave down has none, so its echo is on `time`
+/// (delay-effect.md, rule 23).
+#[test]
+fn shimmers_low_passes_delay_the_echo_by_a_few_samples() {
+    let delay = delay_with(&[], 64);
+    for (k, wanted) in [(0, 3.0), (1, 1.86)] {
+        let mut sections = delay.sides[0].low_passes[k];
+        let coefficients = delay.colour.low_passes[k];
+        let (mut sum, mut moment) = (0.0f64, 0.0f64);
+        for n in 0..4096 {
+            let mut y = if n == 0 { 1.0 } else { 0.0 };
+            for (section, &c) in sections.iter_mut().zip(&coefficients) {
+                y = section.tick(y, c).low;
+            }
+            sum += f64::from(y);
+            moment += n as f64 * f64::from(y);
+        }
+        let centre = moment / sum;
+        assert!((centre - wanted).abs() < 0.01, "low-pass {k}: {centre} samples");
+    }
+}
+
+/// Shimmer's main head reads the shifters' mean sooner, 1441 samples at
+/// 48 kHz, so its shortest time is that plus 2 samples, held with `held` 1:
+/// the readout says "held at 30 ms" (rules 8 and 23).
+#[test]
+fn shimmer_holds_its_time_above_the_shifters_window() {
+    let floor = (1441.0 + 2.0) / RATE;
+    assert_eq!(
+        displays_after(&[(Delay::MODE, 5.0), (Delay::TIME, 0.01)], 120.0, 64),
+        [floor, 1.0]
+    );
+    assert_eq!(
+        displays_after(&[(Delay::MODE, 5.0), (Delay::TIME, 0.1)], 120.0, 64),
+        [0.1, 0.0]
+    );
+    assert_eq!(delay_with(&[], 64).shimmer_shift, 1441.0);
+}
+
+/// Shimmer fades its main head whatever `change` holds: left on Glide, the
+/// head still lands on its whole sample within one 30 ms fade (rule 11).
+#[test]
+fn shimmer_with_change_at_glide_still_fades() {
+    let mut delay = delay_with(&[(Delay::MODE, 5.0), (Delay::CHANGE, 1.0), (Delay::TIME, 0.1)], 64);
+    run(&mut delay, 120.0, 64);
+    delay.set_param(Delay::TIME, 0.2);
+    for _ in 0..30 {
+        run(&mut delay, 120.0, 64);
+    }
+    let read = 0.2 * f64::from(RATE) - delay.shimmer_shift;
+    assert_eq!(delay.sides[0].heads.delay(), read);
+}
+
+/// A modulated interval rounds to the nearest choice and is held to the
+/// list, and a reset puts the interval in place with no blend running
+/// (rule 30).
+#[test]
+fn the_interval_rounds_and_resets_without_a_blend() {
+    assert_eq!(Delay::interval_of(1.4), 1);
+    assert_eq!(Delay::interval_of(1.6), 2);
+    assert_eq!(Delay::interval_of(7.0), 2);
+    assert_eq!(Delay::interval_of(-3.0), 0);
+    assert_eq!(Delay::interval_of(f32::NAN), 0);
+    let mut delay = delay_with(&[(Delay::MODE, 5.0), (Delay::INTERVAL, 2.0)], 64);
+    run(&mut delay, 120.0, 64);
+    delay.set_param(Delay::INTERVAL, 0.0);
+    run(&mut delay, 120.0, 64);
+    assert!(delay.intervals.level(1440).is_some(), "a change blends");
+    delay.reset();
+    assert_eq!(delay.intervals, blend::Blend::new(0));
+}
+
+/// The help page says, word for word, what a player meets in Shimmer.
+#[test]
+fn the_help_page_says_what_shimmer_does() {
+    for words in [
+        "The repeats climb once per pass and get darker as the low-pass cuts them. Octave up is darker than Fifth up, by design. The echo is a little soft.",
+        "A new Interval shifts the next repeat. Repeats already in the loop keep their pitch and fade away.",
+        "At 100% feedback the repeats fade slowly, as the low-pass and the shifter keep a little loss on each pass.",
+    ] {
+        assert!(HELP_PAGE.contains(words), "the help page lacks: {words}");
+    }
+}

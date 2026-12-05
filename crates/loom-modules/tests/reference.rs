@@ -1301,6 +1301,8 @@ fn delay_effect() {
         (1.0, reference!("delay_effect_tape")),
         (2.0, reference!("delay_effect_diffuse")),
         (3.0, reference!("delay_effect_analog")),
+        (4.0, reference!("delay_effect_reverse")),
+        (5.0, reference!("delay_effect_shimmer")),
     ] {
         let burst = |rate: f32| {
             Signal::from_fn(move |frame| {

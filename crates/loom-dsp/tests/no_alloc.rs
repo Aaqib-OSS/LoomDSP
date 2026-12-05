@@ -11,7 +11,7 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use loom_dsp::blend::{self, MemberFade};
 use loom_dsp::delay::{Allpass, DelayLine};
 use loom_dsp::dynamics::{self, Dynamics};
-use loom_dsp::echo::{Heads, MOST_TAPS, Move, Target, Wobble, soft_limit};
+use loom_dsp::echo::{Heads, MOST_TAPS, Move, Reverser, Target, Wobble, soft_limit};
 use loom_dsp::envelope::{Envelope, Settings, power};
 use loom_dsp::euclid::Pattern;
 use loom_dsp::fft::{Complex, Dft, Fft};
@@ -22,6 +22,7 @@ use loom_dsp::loudness::LevelMatch;
 use loom_dsp::noise::{Colour, Noise};
 use loom_dsp::oscillator::{Pulse, Saw, SlowWave, Triangle};
 use loom_dsp::phase::{fraction, warp};
+use loom_dsp::pitch_shift::PitchShifter;
 use loom_dsp::random::Rng;
 use loom_dsp::resample::Resampler;
 use loom_dsp::shaper::Tanh;
@@ -332,11 +333,13 @@ fn delays_never_allocate() {
 }
 
 /// An echo's loop parts: the heads in both moves with a changing number of
-/// taps, the wobble, the soft limit, and the antialiased tanh.
+/// taps, the wobble, the reversed heads with a changing window, the soft
+/// limit, and the antialiased tanh.
 #[test]
 fn echo_parts_never_allocate() {
     let mut heads = Heads::new(100.0, RATE);
     let mut wobble = Wobble::new(1, 0.25, RATE);
+    let mut reverser = Reverser::new(480.0);
     let mut shaper = Tanh::new();
     assert_no_alloc(|| {
         for i in 0..FRAMES {
@@ -349,12 +352,33 @@ fn echo_parts_never_allocate() {
             };
             heads.tick(target, how);
             wobble.tick();
+            reverser.tick(if i % 500 < 250 { 96.0 } else { 300.0 });
             shaper.tick(soft_limit(falling_peaks(i) * 3.0));
         }
         heads.settle(Target::one(10.0));
         heads.move_by(|taps| 0.5 / taps.count() as f64);
         wobble.reset();
+        reverser.start(64.0);
         shaper.reset();
+    });
+}
+
+/// A pitch shifter at each of Shimmer's ratios: its ticks, a copy, and a
+/// reset.
+#[test]
+fn the_pitch_shifter_never_allocates() {
+    let mut shifters = [2.0, 1.5, 0.5].map(|ratio| PitchShifter::new(ratio, 0.06, RATE));
+    let mut copies = [2.0, 1.5, 0.5].map(|ratio| PitchShifter::new(ratio, 0.06, RATE));
+    assert_no_alloc(|| {
+        for i in 0..FRAMES {
+            for shifter in &mut shifters {
+                shifter.tick(falling_peaks(i));
+            }
+        }
+        for (copy, shifter) in copies.iter_mut().zip(&shifters) {
+            assert!(copy.copy_from(shifter));
+            copy.reset();
+        }
     });
 }
 
