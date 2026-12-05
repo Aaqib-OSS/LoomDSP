@@ -1642,6 +1642,15 @@ impl CanvasInput {
         self.hover_text.shown()
     }
 
+    /// Hides the hover text shown for the pointer, for an Escape the host's
+    /// runtime heard before the focus (ui-layer.md, section 5, rule 11). It
+    /// stays hidden until its target changes. Returns true if such text was
+    /// shown. Text shown for the focus is left to the canvas's own Escape,
+    /// which hears it while the canvas has the keys.
+    pub fn dismiss_hover_text(&mut self) -> bool {
+        self.hover_text.shown_for_pointer() && self.hover_text.dismiss()
+    }
+
     /// True while a select's choice list is open, over the canvas.
     pub fn list_open(&self) -> bool {
         self.focus.popup().is_some()

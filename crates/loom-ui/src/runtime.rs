@@ -1313,6 +1313,74 @@ impl<A: App> Runtime<A> {
         live_arm(&self.panels, &self.app, &self.focus, &self.pointer)
     }
 
+    /// Escape on hover text, before the keys an element around the focus
+    /// takes first (section 6, rule 6, step 2b; section 5, rule 11). The
+    /// cases, in the order they are tried:
+    ///
+    /// | Condition | What the Escape does |
+    /// |---|---|
+    /// | A Space is held on a button (`live_arm`) | Nothing here: activation cancels the Space and hides the text |
+    /// | The focus is in a menu (`in_menu`), its takes-first owner is one, or a custom element's popup holds the keys (`closes_on_escape`) | Nothing here: the menu or popup closes at once, its items' text with it |
+    /// | The shown text is the focused element's (`own`), and an element around it takes Escape first | Hides the text and every custom element's pointer text, and goes on to that element: one press cancels and hides |
+    /// | The shown text is for the pointer: not `own`, or `own` with no `focus.ring`, or `hovered` with the pointer moved last (`pointer_last`) | Hides it and is taken |
+    /// | No runtime text hid, and a custom element hides pointer text of its own (`dismiss_hint`) | Taken |
+    /// | Otherwise, focus text included | Nothing here: activation hides focus text, or the key goes on |
+    ///
+    /// Returns whether the key was taken, and whether anything that shows
+    /// changed.
+    fn escape_hint(&mut self, event: &Event) -> (bool, bool) {
+        let Event::Key(KeyEvent::Pressed { key: Key::Escape, .. }) = event else {
+            return (false, false);
+        };
+        if self.live_arm().is_some() {
+            return (false, false);
+        }
+        let in_menu = |id: &UiId| {
+            self.panels
+                .access_of(id)
+                .is_some_and(|access| access.role().is_menu_item() || access.role() == crate::access::Role::Menu)
+        };
+        let menu_first = self.focus.id().is_some_and(|focus| {
+            in_menu(focus)
+                || self.panels.takes_first(focus, Key::Escape).is_some_and(in_menu)
+                || self.customs.closes_on_escape(&self.app, focus)
+        });
+        if menu_first {
+            return (false, false);
+        }
+        let input = self.app.input().layer;
+        let shown = self
+            .panels
+            .hint()
+            .map(|hint| hint.source.clone())
+            .filter(|source| self.panels.layer_of(source).is_some_and(|layer| layer >= input))
+            .filter(|source| !in_menu(source));
+        let (hover, moves) = (self.pointer.hover_moves, self.focus.moves);
+        if let Some(source) = shown {
+            let own = self.focus.id() == Some(&source);
+            let hovered = self.pointer.hovered.as_ref().is_some_and(|(_, id)| *id == source);
+            let for_focus = own && self.focus.ring && (!hovered || !self.pointer.hint.pointer_last(moves));
+            if own && self.in_input_layer(&source) && self.panels.takes_first(&source, Key::Escape).is_some() {
+                // The focused element's own text, however it shows: the
+                // Escape cancels there, and the text hides with it.
+                let mut hid = self.pointer.hint.hide(Some(&source), hover, moves);
+                let panels = &self.panels;
+                let takes = |id: &UiId| panels.layer_of(id).is_some_and(|layer| layer >= input);
+                hid |= self.customs.dismiss_hints(&self.app, takes);
+                return (false, hid);
+            }
+            if !for_focus && self.pointer.hint.hide(Some(&source), hover, moves) {
+                return (true, true);
+            }
+        }
+        let panels = &self.panels;
+        let takes = |id: &UiId| panels.layer_of(id).is_some_and(|layer| layer >= input);
+        if self.customs.dismiss_hints(&self.app, takes) {
+            return (true, true);
+        }
+        (false, false)
+    }
+
     /// Keyboard activation of the focused element (section 3, rule 4):
     /// Enter clicks a button or a link when it goes down, and Space clicks
     /// a button or a switch when it comes up on the element it went down
@@ -1357,6 +1425,13 @@ impl<A: App> Runtime<A> {
                 .hint
                 .hide(shown.as_ref(), self.pointer.hover_moves, self.focus.moves);
             if hid {
+                return (true, true);
+            }
+            // A custom element's hover text, such as the canvas's, hides
+            // the same way, whatever has the focus.
+            let panels = &self.panels;
+            let takes = |id: &UiId| panels.layer_of(id).is_some_and(|layer| layer >= input);
+            if self.customs.dismiss_hints(&self.app, takes) {
                 return (true, true);
             }
             if let Some(armed) = armed {
@@ -2066,6 +2141,13 @@ impl<A: App> Runtime<A> {
                     self.select_key(&event, now)
                 };
                 redraw |= changed;
+                // Escape on hover text comes before the keys an element
+                // takes first (section 5, rule 11).
+                if !taken && !composing {
+                    let (hid, changed) = self.escape_hint(&event);
+                    taken = hid;
+                    redraw |= changed;
+                }
                 // A focused custom element is step 3's focused element: the
                 // keys an element around it takes first (step 2b) come
                 // before it, and it comes before Tab, so Tab moves inside
