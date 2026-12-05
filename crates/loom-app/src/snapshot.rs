@@ -25,25 +25,56 @@ const METER_WINDOW: usize = 4_800;
 /// 48 kHz, the history a trace looks back in for a trigger.
 const SCOPE_WINDOW: usize = 48_000;
 
-/// A run of the idle engine in progress ([`App::start_run`]): what the
-/// meters and the traces have taken so far.
+/// A run of the idle engine in progress ([`App::start_run`]): the
+/// telemetry reducer the live path uses, fed with the run's own time, and
+/// the meter readings of the end of the run.
 pub(crate) struct EngineRun {
     /// How many frames are left.
     left: usize,
     /// What was watched when the run started.
     watch: crate::monitor::WatchList,
-    /// The scopes' traces.
-    scopes: std::collections::HashMap<loom_core::ProbeId, crate::live::ScopeTrace>,
-    /// The level histories.
-    histories: std::collections::HashMap<loom_core::ProbeId, crate::history::LevelHistory>,
-    /// The spectra.
-    spectra: std::collections::HashMap<loom_core::ProbeId, crate::spectrum::SpectrumAnalyser>,
-    /// The XY scopes' traces.
-    xy: std::collections::HashMap<loom_core::ProbeId, crate::xy::XyTrace>,
-    /// The peaks of the whole run.
-    peaks: crate::clip::Peaks,
+    /// The same reducer the telemetry thread runs (#424), so the run's
+    /// traces, peaks, and port activity follow the live rules.
+    watcher: crate::monitor::Watcher,
+    /// The sample rate the run plays at.
+    rate: f32,
+    /// When the run started, the clock the watcher reads.
+    start: std::time::Instant,
+    /// How many frames the run has played, which sets the watcher's time.
+    played: usize,
+    /// Frames between two reads of the watcher: [`crate::monitor::SCOPE_INTERVAL`]
+    /// of audio, as often as the telemetry thread reads with a scope on screen.
+    read_every: usize,
+    /// Frames played since the watcher last read.
+    since_read: usize,
+    /// What arrived since the watcher last read: meter readings, scope
+    /// chunks, and pair chunks.
+    pending: (
+        Vec<loom_core::MeterReading>,
+        Vec<loom_core::ScopeChunk>,
+        Vec<loom_core::PairChunk>,
+    ),
     /// The meter readings of the last slice's last 100 ms.
     readings: Vec<loom_core::MeterReading>,
+}
+
+impl EngineRun {
+    /// The watcher's time: the start plus the frames played.
+    fn now(&self) -> std::time::Instant {
+        self.start + std::time::Duration::from_secs_f64(self.played as f64 / f64::from(self.rate))
+    }
+
+    /// One read of the watcher, as the telemetry thread makes: it takes
+    /// what arrived since the last read, at the time the frames set.
+    fn read(&mut self) {
+        let now = self.now();
+        let pending = &mut self.pending;
+        self.watcher
+            .take(&self.watch, &pending.0, pending.1.drain(..), self.rate, now);
+        self.watcher.take_pairs(&self.watch, pending.2.drain(..), self.rate);
+        pending.0.clear();
+        self.since_read = 0;
+    }
 }
 
 /// Everything the snapshot holds.
@@ -662,39 +693,26 @@ impl App {
         self.session.seen.canvas.displays = self.display_tiles();
         // Meters and scopes need their probes before the engine runs.
         self.sync_probes();
-        let watch = self.session.engine.monitor.watched();
         let rate = self.session.engine.monitor.sample_rate();
         EngineRun {
             left: frames,
-            scopes: watch
-                .scopes
-                .keys()
-                .map(|&probe| (probe, crate::live::ScopeTrace::new(rate)))
-                .collect(),
-            histories: watch
-                .histories
-                .iter()
-                .map(|(&probe, want)| (probe, crate::history::LevelHistory::new(want.settings, rate)))
-                .collect(),
-            spectra: watch
-                .spectra
-                .keys()
-                .map(|&probe| (probe, crate::spectrum::SpectrumAnalyser::new(rate)))
-                .collect(),
-            xy: watch
-                .xy
-                .keys()
-                .map(|&probe| (probe, crate::xy::XyTrace::new(rate)))
-                .collect(),
-            peaks: crate::clip::Peaks::default(),
+            watch: self.session.engine.monitor.watched(),
+            watcher: crate::monitor::Watcher::default(),
+            rate,
+            start: self.clock.now(),
+            played: 0,
+            read_every: ((crate::monitor::SCOPE_INTERVAL.as_secs_f64() * f64::from(rate)) as usize).max(1),
+            since_read: 0,
+            pending: Default::default(),
             readings: Vec::new(),
-            watch,
         }
     }
 
     /// Plays `frames` more frames of the run, or what is left of it. The
-    /// traces take the last second of the whole run, however it is sliced,
-    /// and the meters the last 100 ms of the slice.
+    /// watcher takes the last second of the whole run, however it is sliced,
+    /// at the time the frames played set, and the meters the last 100 ms of
+    /// the slice. Before the last second only clip peaks are noted, so a
+    /// trace shows the last second, as a scope's trigger looks back that far.
     pub(crate) fn run_slice(&mut self, run: &mut EngineRun, frames: usize) {
         let block = self.session.controller.config().max_block;
         let mut remaining = frames.min(run.left);
@@ -706,29 +724,20 @@ impl App {
             self.process(n);
             let (meters, chunks) = self.session.engine.monitor.take_telemetry();
             let pairs = self.session.engine.monitor.take_pairs();
-            run.peaks.note(&run.watch.peak_resets, &meters);
-            if before == 0 {
-                for chunk in pairs {
-                    if let Some(trace) = run.xy.get_mut(&chunk.probe) {
-                        trace.push(&chunk);
-                    }
-                }
-                for reading in &meters {
-                    if let Some(history) = run.histories.get_mut(&reading.probe) {
-                        history.push(reading);
-                    }
-                }
-                for chunk in &chunks {
-                    if let Some(scope) = run.scopes.get_mut(&chunk.probe) {
-                        scope.push(chunk);
-                    }
-                    if let Some(spectrum) = run.spectra.get_mut(&chunk.probe) {
-                        spectrum.push(chunk);
-                    }
-                }
-            }
+            run.played += n;
             if remaining <= METER_WINDOW {
-                run.readings.extend(meters);
+                run.readings.extend(meters.iter().copied());
+            }
+            if before == 0 {
+                run.pending.0.extend(meters);
+                run.pending.1.extend(chunks);
+                run.pending.2.extend(pairs);
+                run.since_read += n;
+                if run.since_read >= run.read_every {
+                    run.read();
+                }
+            } else {
+                run.watcher.note_peaks(&run.watch, &meters);
             }
             remaining -= n;
             run.left -= n;
@@ -746,7 +755,7 @@ impl App {
     fn show_levels(&mut self, run: &EngineRun) {
         // One update, so the levels do not fall with the time the run took.
         let mut levels = Levels::default();
-        levels.update(&run.readings, std::time::Instant::now());
+        levels.update(&run.readings, self.clock.now());
         self.apply(crate::Message::Meters(levels.all().collect()));
     }
 
@@ -760,70 +769,19 @@ impl App {
 
     /// Shows where the run ended: the levels, the traces, the activity, the
     /// live values, and the lights.
-    pub(crate) fn finish_run(&mut self, run: EngineRun) {
+    pub(crate) fn finish_run(&mut self, mut run: EngineRun) {
         self.show_levels(&run);
-        let EngineRun {
-            watch,
-            scopes,
-            histories,
-            spectra,
-            xy,
-            peaks,
-            readings,
-            ..
-        } = run;
-        let traces = scopes
-            .into_iter()
-            .map(|(probe, mut scope)| {
-                let want = watch.scopes[&probe];
-                scope.update(want.window, want.trigger, want.slope);
-                (probe, scope.canvas_trace(watch.full_traces))
-            })
-            .collect();
-        // An output carries a signal if it peaked above -80 dB at the end
-        // of the run.
-        let activity = watch
-            .activity
-            .iter()
-            .map(|&probe| {
-                let peak = readings.iter().filter(|r| r.probe == probe).fold(0.0f32, |m, r| {
-                    m.max(r.peak.abs()).max(r.right.map_or(0.0, |(peak, _)| peak.abs()))
-                });
-                (probe, peak > crate::monitor::ACTIVITY_THRESHOLD)
-            })
-            .collect();
-        self.apply(crate::Message::Telemetry(crate::monitor::Update {
-            levels: Vec::new(),
-            traces,
-            histories: histories
-                .into_iter()
-                .map(|(probe, history)| (probe, history.trace()))
-                .collect(),
-            spectra: spectra
-                .into_iter()
-                .map(|(probe, spectrum)| {
-                    let want = watch.spectra[&probe];
-                    (probe, spectrum.trace(want.settings.tilt, want.settings.hold))
-                })
-                .collect(),
-            xy: xy
-                .into_iter()
-                .map(|(probe, trace)| {
-                    let want = watch.xy[&probe];
-                    (
-                        probe,
-                        trace.trace(
-                            want.settings.frames,
-                            want.settings.range,
-                            want.settings.rotate,
-                            watch.full_traces,
-                        ),
-                    )
-                })
-                .collect(),
-            peaks: peaks.news(),
-            activity,
-        }));
+        // The last read takes what arrived since the one before, with the
+        // clip peaks. Then every picture goes out, changed or not, so none
+        // of an earlier run's stays on screen. The meters come from the end
+        // of the run instead (show_levels).
+        run.read();
+        let mut update = run
+            .watcher
+            .take(&run.watch, &[], std::iter::empty(), run.rate, run.now());
+        update.levels = Vec::new();
+        run.watcher.show_all(&run.watch, run.rate, &mut update);
+        self.apply(crate::Message::Telemetry(update));
         self.show_live();
     }
 

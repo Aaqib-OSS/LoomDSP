@@ -851,6 +851,125 @@ fn external_sample_rate_change_rebuilds_engine_at_new_rate() {
     );
 }
 
+/// A recording through a device's own change of sample rate ends, and the
+/// status bar still says why after the rate-change line (audio-qa.md,
+/// rule 6; #601).
+#[test]
+fn an_external_rate_change_keeps_the_recording_message() {
+    let mut run = Setup {
+        record: Some("run.wav"),
+        preferences: Some("Preferences(version: 1, audio: (device: Named(\"Fake B\")))"),
+        ..Setup::new("external-rate-record", PatchFrom::Example("sine.ron"))
+    }
+    .start();
+    run.play(0.2);
+    // The watch notes the callbacks played so far, so the next check sees
+    // them stall.
+    run.app.check_audio(Instant::now());
+    let mut outputs = run.host.outputs.borrow_mut();
+    let dev = outputs.devices.iter_mut().find(|d| d.name == "Fake B").unwrap();
+    dev.default_rate = 96_000;
+    dev.configs[0].rates = (44_100, 96_000);
+    drop(outputs);
+
+    run.app.check_audio(Instant::now() + Duration::from_secs(2));
+
+    assert_eq!(run.app.rig.output.playing.as_ref().unwrap().rate, 96_000);
+    assert!(run.app.rig.output.recorder.is_none(), "the recording ended");
+    let status = run.app.alerts.status();
+    assert!(status.contains("The recording stopped"), "{status}");
+    assert!(status.contains("sample rate changed to 96000 Hz"), "{status}");
+}
+
+/// A named device lost during a recording that comes back at another
+/// sample rate ends the recording, and the status bar keeps "The recording
+/// stopped" before "is back" (audio-qa.md, rule 6; #601).
+#[test]
+fn a_device_back_at_another_rate_keeps_the_recording_message() {
+    let mut run = Setup {
+        record: Some("run.wav"),
+        preferences: Some("Preferences(version: 1, audio: (device: Named(\"Fake B\")))"),
+        ..Setup::new("lost-back-record", PatchFrom::Example("sine.ron"))
+    }
+    .start();
+    run.play(0.2);
+    // The watch notes the callbacks played so far, so the next check sees
+    // them stop.
+    run.app.check_audio(Instant::now());
+    run.host.remove_device("Fake B");
+    run.app.check_audio(Instant::now());
+    assert!(!run.app.session.engine.stream.is_playing(), "Fake B is lost");
+    assert!(run.app.rig.output.recorder.is_some(), "nothing new has played yet");
+
+    run.host.add_device(OutputInfo {
+        default_rate: 44_100,
+        ..fake::device("Fake B")
+    });
+    run.app.check_audio(Instant::now() + Duration::from_secs(1));
+
+    assert_eq!(run.app.rig.output.playing.as_ref().unwrap().rate, 44_100);
+    assert!(run.app.rig.output.recorder.is_none(), "the recording ended");
+    let status = run.app.alerts.status();
+    assert!(status.contains("The recording stopped"), "{status}");
+    assert!(status.ends_with("Audio: \"Fake B\" is back."), "{status}");
+    assert!(run.app.alerts.kept().is_empty(), "sound is back");
+}
+
+/// The System default is lost during a recording and the new default runs
+/// at another sample rate: the switch ends the recording, and the status bar
+/// keeps "The recording stopped" before "Now playing on" (audio-qa.md,
+/// rule 6; #601).
+#[test]
+fn a_lost_system_default_at_another_rate_keeps_the_recording_message() {
+    let slow = OutputInfo {
+        default_rate: 44_100,
+        ..fake::device("Fake B")
+    };
+    let mut run = Setup {
+        record: Some("run.wav"),
+        devices: vec![fake::device("Fake A"), slow],
+        ..Setup::new("lost-default-record", PatchFrom::Example("sine.ron"))
+    }
+    .start();
+
+    run.host.remove_device("Fake A");
+    run.app.check_audio(Instant::now());
+
+    assert_eq!(run.app.rig.output.playing.as_ref().unwrap().rate, 44_100);
+    assert!(run.app.rig.output.recorder.is_none(), "the recording ended");
+    let status = run.app.alerts.status();
+    assert!(status.contains("The recording stopped"), "{status}");
+    assert!(status.ends_with("Now playing on \"Fake B\"."), "{status}");
+}
+
+/// The System default is lost with no other device, and a device at another
+/// sample rate appears later: the retry ends the recording, and the status
+/// bar keeps "The recording stopped" before "Now playing on" (#601).
+#[test]
+fn a_lost_system_default_back_at_another_rate_keeps_the_recording_message() {
+    let mut run = Setup {
+        record: Some("run.wav"),
+        ..Setup::new("lost-default-back-record", PatchFrom::Example("sine.ron"))
+    }
+    .start();
+    run.host.remove_device("Fake A");
+    run.host.remove_device("Fake B");
+    run.app.check_audio(Instant::now());
+    assert!(run.app.rig.output.lost_audio.is_some(), "nothing to switch to");
+
+    run.host.add_device(OutputInfo {
+        default_rate: 44_100,
+        ..fake::device("USB DAC")
+    });
+    run.app.check_audio(Instant::now() + Duration::from_secs(2));
+
+    assert_eq!(run.app.rig.output.playing.as_ref().unwrap().rate, 44_100);
+    assert!(run.app.rig.output.recorder.is_none(), "the recording ended");
+    let status = run.app.alerts.status();
+    assert!(status.contains("The recording stopped"), "{status}");
+    assert!(status.ends_with("Now playing on \"USB DAC\"."), "{status}");
+}
+
 /// A dead stream error does not cause a second rebuild for the same loss (Rule 3).
 #[test]
 fn a_dead_stream_error_does_not_rebuild_twice() {
@@ -1093,7 +1212,9 @@ fn lost_system_default_records_open_error() {
     assert!(!run.app.session.engine.stream.is_playing());
     let lost = run.app.rig.output.lost_audio.as_ref().unwrap();
     assert_eq!(lost.attempts, 1);
-    assert_eq!(lost.last_error.as_deref(), Some("the device is busy"));
+    let error = lost.last_error.as_ref().expect("the attempt failed");
+    assert!(matches!(error, crate::settings::ReopenError::Open(_)), "{error:?}");
+    assert_eq!(error.reason(), "the device is busy");
 }
 
 /// Changing device in preferences while lost keeps lost_audio if the replacement fails to start.
@@ -1686,6 +1807,54 @@ fn stepped_audio_warnings_reach_the_stats_bar_and_expire() {
             }
         }
         assert_eq!(flags(&app), expected, "{elapsed:?}");
+    }
+}
+
+/// A runaway feedback loop: Add's offset of 1 into Multiply by 4, whose
+/// output feeds Add back and plays. It grows until it holds at the largest
+/// finite value (ADR-0037).
+const RUNAWAY_LOOP: &str = r#"Patch(version: 1, metadata: Metadata(name: "Runaway loop"), modules: [
+    PatchModule(id: 1, kind: "loom.math.add@1", params: {"offset": 1.0}),
+    PatchModule(id: 2, kind: "loom.math.mul@1", params: {"gain": 4.0}),
+    PatchModule(id: 3, kind: "loom.io.audio-out@1"),
+], cables: [
+    PatchCable(from: (1, "out"), to: (2, "a")),
+    PatchCable(from: (2, "out"), to: (1, "a")),
+    PatchCable(from: (2, "out"), to: (3, "in")),
+])"#;
+
+/// A runaway loop with the limiter on, through the app on a stepped
+/// output: the loop makes no bad samples, the limiter keeps what plays
+/// under its ceiling, and the stats bar shows **Output clipped** and not
+/// **bad samples silenced** (#601, from #610).
+#[test]
+fn a_runaway_loop_shows_output_clipped_with_the_limiter_on() {
+    use crate::audio_watch::{Event, Watch, Watcher};
+    for mode in [OutputSafety::LowLatency, OutputSafety::Clean] {
+        let mut run = Setup {
+            flag: Some(mode),
+            ..Setup::new("runaway-loop", PatchFrom::Text(RUNAWAY_LOOP))
+        }
+        .start();
+        let watch = Watch {
+            stats: run.app.session.engine.stream.stats().unwrap().clone(),
+            engine: run.app.session.controller.stats().clone(),
+        };
+        let start = Instant::now();
+        let mut watcher = Watcher::new(start);
+        run.play(0.5);
+        for event in watch.poll(&mut watcher, start) {
+            if matches!(event, Event::Stats { .. }) {
+                let _ = run.app.send(Message::Audio(event));
+            }
+        }
+        let stats = run.app.ui_snapshot().stats;
+        assert!(stats.output_clipped, "{mode}: Output clipped shows");
+        assert!(!stats.output_silenced, "{mode}: no bad samples");
+        let left = run.left();
+        assert!(left.iter().all(|x| x.is_finite()), "{mode}: what plays is finite");
+        let level = peak(&left);
+        assert!(level <= CEILING, "{mode}: peak {level} over the ceiling");
     }
 }
 
