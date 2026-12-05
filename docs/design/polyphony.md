@@ -82,7 +82,7 @@ What the player sees.
 
 ### The voice count
 
-12. **The voice count is a parameter, `voices`, from 1 to 16, on every source.** Its default is 1, so an existing patch with a Note input keeps playing as it did. It changes the graph, so it is not modulatable, as the stack's Copies is ([sub-patches](sub-patches.md#modes)). It is kept in the inspector and saved with the patch. Changing it is one undo step. *Why on the source:* FR-VOICE-01 asks that a patch or sub-patch can be polyphonic with a voice count. The count belongs to whatever hands out the voices, and a patch or a sub-patch is polyphonic wherever a bundle flows through it. A sub-patch's Patch input passes a bundle's width through unchanged, and a sub-patch with a source inside has that source's count. A sub-patch that wants a count of its own, whatever feeds it, puts a Voice assigner at its input. Nothing is marked.
+12. **The voice count is a parameter, `voices`, from 1 to 16, on every source.** Its default is 1, so an existing patch with a Note input keeps playing as it did. [Chord](p2-modules.md#chord-mt-note-02) is the one exception, with 8: a chord needs voices. It changes the graph, so it is not modulatable, as the stack's Copies is ([sub-patches](sub-patches.md#modes)). It is kept in the inspector and saved with the patch. Changing it is one undo step. *Why on the source:* FR-VOICE-01 asks that a patch or sub-patch can be polyphonic with a voice count. The count belongs to whatever hands out the voices, and a patch or a sub-patch is polyphonic wherever a bundle flows through it. A sub-patch's Patch input passes a bundle's width through unchanged, and a sub-patch with a source inside has that source's count. A sub-patch that wants a count of its own, whatever feeds it, puts a Voice assigner at its input. Nothing is marked.
 
 13. **Stack mode and voices multiply.** A stacked sub-patch fed a bundle runs copies times voices. *Why allowed:* unison of a polyphonic voice is a normal instrument. The cost is the product, and the inspector shows it as it shows any module's load.
 
@@ -583,10 +583,10 @@ How it is built (technical design, 2026-11-15, [#787](https://github.com/brylie/
 
 ### A chord sequencer into the same synth (M3)
 
-Chord sequencer (MT-SEQ-07: sequencer lanes for root and shape, then Chord) replaces Note input. The synth is unchanged.
+Chord sequencer (MT-SEQ-07: a library item of one Chord, which holds its own chord lane, [P2 modules](p2-modules.md#chord-mt-note-02)) replaces Note input. The synth is unchanged.
 
-1. The Chord module is a source: it has `voices` (8) and `mode`, and a `Channels::Voices` output. On each step it reads the chord symbol, resolves it to pitches against the patch scale, and sends note-offs for the pitches that left and note-ons for the pitches that arrived (rule 23).
-2. C major to A minor 7: C, E, and G stay, since G is the seventh. Their voices keep their gates high and their envelopes do not restart. A arrives and takes the voice free longest.
+1. The Chord module is a source: it has `voices` (8) and `mode`, and a `Channels::Voices` output. On each step it reads the chord symbol from its own lane, resolves it to pitches against the patch scale, and sends note-offs for the pitches that left and note-ons for the pitches that arrived (rule 23).
+2. C major in second inversion (G4 C5 E5) to A minor (A4 C5 E5): C and E stay. Their voices keep their gates high and their envelopes do not restart. G leaves, and A arrives and takes the voice free longest. The inversion keeps the shared notes in one octave ([Chord](p2-modules.md#chord-mt-note-02), Resolving a chord).
 3. A 5-note chord into a count of 4 plays four notes; the fifth steals the oldest (rule 25).
 4. A Strum between Chord and the synth is a note effect: it reads the bundle on `Channels::Voices` inputs and re-sends each note-on later by its offset through the same allocator, so it is a source too.
 5. The last step written as a scale step: when a trigger switches the scale, the next step resolves to the new scale's pitches. Steps written by name with a fixed shape do not change.
@@ -695,7 +695,7 @@ Cost:
 - **Event cables.** Decided against in ADR-0038. A later ADR can add them beside bundles.
 - **SIMD across voices** (NFR-PERF-03). A later engine optimisation; the rules here do not change for it.
 - **Release velocity**, and per-note expression stored in clips (a later addition to [notes](module-data.md#notes)).
-- **The M3 sources:** the chord sequencer (MT-SEQ-07), the note cycle (MT-ARR-01), Chord, Strum, Arpeggiator, and the other note effects. They are followed above only to check the model. Each gets its ports and parameters in its own spec, on these rules.
+- **The M3 sources:** the note cycle (MT-ARR-01), Strum, Arpeggiator, and the other note effects. They are followed above only to check the model. Each gets its ports and parameters in its own spec, on these rules. Chord and the chord sequencer have theirs in [P2 modules](p2-modules.md#chord-mt-note-02).
 - **Recording notes** (OQ-15) and **launching cycles** ([arrangement](arrangement.md)).
 - **MIDI out** beyond the sketch above ([#510](https://github.com/brylie/LoomDSP/issues/510)).
 - **Retuning MIDI notes to the tuning** ([scale and tuning](scale-and-tuning.md#out-of-scope)).
