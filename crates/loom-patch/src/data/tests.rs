@@ -465,3 +465,226 @@ fn every_entry_is_visited() {
         ]
     );
 }
+
+/// The value of `test.data`'s `wavetable` slot after `patch` loads.
+fn wavetable_value(patch: &Patch) -> SlotData {
+    let (parts, _) = load(patch);
+    let node = parts.controller.graph().node(loom_core::ModuleId(6)).unwrap();
+    let index = node.descriptor.data_index("wavetable").unwrap();
+    node.data(index).unwrap().clone()
+}
+
+/// A built-in table is written by its name and read back. Basic, the slot's
+/// default, is not written at all (wavetables.md, In the patch file).
+#[test]
+fn a_builtin_table_survives_the_graph() {
+    let entry = r#""wavetable": Buffer(builtin: "pulse_width")"#;
+    let patch = patch_with(entry);
+    assert_eq!(wavetable_value(&patch), SlotData::Builtin(Builtin::PulseWidth));
+    for _ in 0..2 {
+        let text = through_the_graph(&patch).to_ron().unwrap();
+        assert!(text.contains(entry), "{text}");
+    }
+    let basic = patch_with(r#""wavetable": Buffer(builtin: "basic")"#);
+    assert_eq!(wavetable_value(&basic), SlotData::Empty);
+    assert!(!through_the_graph(&basic).to_ron().unwrap().contains(" data: {"));
+}
+
+/// An entry with both a file and a table, with neither, with a table this
+/// build does not know, or a table with audio's fields, is kept as text, and
+/// the slot plays its default. So is a table in a slot that holds no
+/// wavetable.
+#[test]
+fn an_entry_this_build_cannot_read_is_kept() {
+    for (slot, text) in [
+        (
+            "wavetable",
+            r#"Buffer(file: "Song.audio/a.flac", builtin: "harmonics")"#,
+        ),
+        ("wavetable", "Buffer()"),
+        ("wavetable", r#"Buffer(builtin: "saw")"#),
+        ("wavetable", r#"Buffer(builtin: "harmonics", slices: [4])"#),
+        ("wavetable", r#"Buffer(builtin: "harmonics", frame_length: Some(1024))"#),
+        ("wavetable", r#"Buffer(builtin: "harmonics", slices: [])"#),
+        ("wavetable", r#"Buffer(builtin: "harmonics", scale: 1.0)"#),
+        ("wavetable", r#"Buffer(builtin: "harmonics", frame_length: None)"#),
+        ("audio", r#"Buffer(builtin: "harmonics")"#),
+    ] {
+        let entry = format!("\"{slot}\": {text}");
+        let patch = patch_with(&entry);
+        if slot == "wavetable" {
+            assert!(matches!(PatchData::from_text(text), PatchData::Raw(_)), "{text}");
+            assert_eq!(wavetable_value(&patch), SlotData::Empty, "{text}");
+        }
+        for _ in 0..2 {
+            let written = through_the_graph(&patch).to_ron().unwrap();
+            assert!(written.contains(&entry), "{written}");
+        }
+    }
+}
+
+/// A wavetable slot writes its audio's frame length, and leaves out 2,048,
+/// which a file that states none reads as. Other slots in frames write the
+/// slot's frame length, as before.
+#[test]
+fn a_wavetable_writes_its_frame_length() {
+    let written = |frame_length: Option<u32>| {
+        let (mut parts, _) = load(&patch_with(""));
+        let id = loom_core::ModuleId(6);
+        let index = parts
+            .controller
+            .graph()
+            .node(id)
+            .unwrap()
+            .descriptor
+            .data_index("wavetable")
+            .unwrap();
+        let audio = Buffer::new(vec![vec![0.5; 4_096]], 48_000.0).with_frame_length(frame_length);
+        parts
+            .controller
+            .set_data(id, index, SlotData::Buffer(Arc::new(audio)))
+            .unwrap();
+        let mut patch = Patch::from_graph("", parts.controller.graph());
+        patch.each_data(|place, _, entry| {
+            entry.set_file(&format!("Song.audio/{}", name::file_of(place, 1)));
+        });
+        patch.to_ron().unwrap()
+    };
+    let text = written(Some(1_024));
+    assert!(
+        text.contains("a-6-wavetable.1.flac\", frame_length: Some(1024))"),
+        "{text}"
+    );
+    for default in [Some(2_048), None] {
+        let text = written(default);
+        assert!(text.contains("a-6-wavetable.1.flac\")"), "{text}");
+    }
+    let file = |text: &str| match wavetable_value(&patch_with(text)) {
+        SlotData::File(file) => file.frame_length,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(file(r#""wavetable": Buffer(file: "Song.audio/a.flac")"#), Some(2_048));
+    assert_eq!(
+        file(r#""wavetable": Buffer(file: "Song.audio/a.flac", frame_length: Some(600))"#),
+        Some(600)
+    );
+}
+
+/// Audio put back into a patch read from text, as a paste does, keeps its
+/// frame length: the one its entry states, or its own when the text has no
+/// entry, as audio with no file yet has none. 2,048 is left out.
+#[test]
+fn audio_put_back_keeps_its_frame_length() {
+    for (frame_length, written) in [
+        (Some(1_024), "a-6-wavetable.1.flac\", frame_length: Some(1024))"),
+        (Some(2_048), "a-6-wavetable.1.flac\")"),
+    ] {
+        let (mut parts, _) = load(&patch_with(""));
+        let id = loom_core::ModuleId(6);
+        let index = parts
+            .controller
+            .graph()
+            .node(id)
+            .unwrap()
+            .descriptor
+            .data_index("wavetable")
+            .unwrap();
+        let audio = Buffer::new(vec![vec![0.5; 4_096]], 48_000.0).with_frame_length(frame_length);
+        parts
+            .controller
+            .set_data(id, index, SlotData::Buffer(Arc::new(audio)))
+            .unwrap();
+        let mut patch = Patch::from_graph("", parts.controller.graph());
+        let audio = patch.loaded_audio();
+        let mut pasted = Patch::from_ron(&patch.to_ron().unwrap()).unwrap();
+        assert!(pasted.put_loaded_audio(&audio));
+        pasted.each_data(|place, _, entry| {
+            entry.set_file(&format!("Song.audio/{}", name::file_of(place, 1)));
+        });
+        let text = pasted.to_ron().unwrap();
+        assert!(text.contains(written), "{text}");
+    }
+}
+
+/// Audio that states no frame length of its own, in a slot whose entry
+/// states one, keeps the entry's through a paste: only the entry knows the
+/// slot's, and a paste into a place with no entry must not read it as 2,048.
+#[test]
+fn audio_with_no_frame_length_keeps_the_entry_length_through_a_paste() {
+    let (mut parts, _) = load(&patch_with(""));
+    let id = loom_core::ModuleId(6);
+    let index = parts
+        .controller
+        .graph()
+        .node(id)
+        .unwrap()
+        .descriptor
+        .data_index("wavetable")
+        .unwrap();
+    let audio = Buffer::new(vec![vec![0.5; 4_096]], 48_000.0).with_frame_length(None);
+    parts
+        .controller
+        .set_data(id, index, SlotData::Buffer(Arc::new(audio)))
+        .unwrap();
+    let mut patch = Patch::from_graph("", parts.controller.graph());
+    // As a slot of 256 samples writes audio that states none.
+    patch.each_data(|_, _, entry| {
+        if let PatchData::Buffer(buffer) = entry {
+            buffer.frame_length = Some(256);
+        }
+    });
+    let audio = patch.loaded_audio();
+    assert_eq!(audio.len(), 1);
+    assert_eq!(audio[0].audio.frame_length(), None);
+    let mut pasted = Patch::from_ron(&patch.to_ron().unwrap()).unwrap();
+    assert!(pasted.put_loaded_audio(&audio));
+    pasted.each_data(|place, _, entry| {
+        entry.set_file(&format!("Song.audio/{}", name::file_of(place, 1)));
+    });
+    let text = pasted.to_ron().unwrap();
+    assert!(
+        text.contains("a-6-wavetable.1.flac\", frame_length: Some(256))"),
+        "{text}"
+    );
+}
+
+/// A wavetable file whose audio is not loaded is written back as the patch
+/// wrote it, on every save: one that states no frame length still states none,
+/// as it reads as 2,048 (wavetables.md, In the patch file).
+#[test]
+fn a_wavetable_file_is_written_back_as_it_was() {
+    for entry in [
+        r#""wavetable": Buffer(file: "Song.audio/a.flac")"#,
+        r#""wavetable": Buffer(file: "Song.audio/a.flac", frame_length: Some(1024))"#,
+    ] {
+        let once = through_the_graph(&patch_with(entry));
+        let twice = through_the_graph(&once);
+        let text = twice.to_ron().unwrap();
+        assert!(text.contains(entry), "{text}");
+        assert_eq!(once.to_ron().unwrap(), text);
+    }
+}
+
+/// A built-in table in a slot that does not take it is kept as the patch
+/// wrote it, comments and spaces too (module-data.md).
+#[test]
+fn a_kept_builtin_table_keeps_its_text() {
+    let entry = r#""audio": Buffer( builtin: "harmonics" /* x */ )"#;
+    let once = through_the_graph(&patch_with(entry));
+    let twice = through_the_graph(&once);
+    let text = twice.to_ron().unwrap();
+    assert!(text.contains(entry), "{text}");
+    let read = |text: &str| match PatchData::from_text(text) {
+        PatchData::Builtin { text, .. } => text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        read(r#"Buffer( builtin: "harmonics" /* x */ )"#).as_deref(),
+        Some(r#"Buffer( builtin: "harmonics" /* x */ )"#)
+    );
+    assert_eq!(
+        PatchData::from_text(r#"Buffer( builtin: "harmonics" /* x */ )"#),
+        PatchData::from_text(r#"Buffer(builtin: "harmonics")"#),
+        "the text is not part of the data"
+    );
+}

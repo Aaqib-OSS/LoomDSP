@@ -148,7 +148,9 @@ impl Silent {
         match data {
             SlotData::Buffer(buffer) => Some(Self::Memory(Arc::downgrade(buffer.source()))),
             SlotData::File(file) => Some(Self::File(file.base.as_deref()?.join(&file.file))),
-            SlotData::Empty | SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) => None,
+            SlotData::Empty | SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) | SlotData::Builtin(_) => {
+                None
+            }
         }
     }
 
@@ -344,7 +346,8 @@ impl Audio {
                 let failed = || self.conversion_failure(buffer.source(), rate).is_some();
                 let is_silent = !buffer.plays_at(limits, rate) && (is_silent || failed());
                 let source = buffer.source();
-                let text = describe(source.frames(), source.sample_rate(), source.channels(), limits);
+                let frame_length = frame_length_of(buffer.frame_length(), limits);
+                let text = describe(source.frames(), source.sample_rate(), source.channels(), frame_length);
                 (with_silent(text, is_silent), false)
             }
             SlotData::File(file) if is_silent && matches!(self.store.looks.of(file), Seen::Audio(_)) => {
@@ -354,7 +357,8 @@ impl Audio {
                 let frames = usize::try_from(facts.frames).unwrap_or(usize::MAX);
                 let frames = limits.kept_frames(frames, facts.rate as f32);
                 let channels = usize::from(facts.channels).min(limits.channels);
-                let text = describe(frames, facts.rate as f32, channels, limits);
+                let frame_length = frame_length_of(file.frame_length, limits);
+                let text = describe(frames, facts.rate as f32, channels, frame_length);
                 (with_silent(text, true), false)
             }
             SlotData::File(file) => {
@@ -368,7 +372,8 @@ impl Audio {
                 };
                 (text, false)
             }
-            SlotData::Empty | SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) => {
+            // A built-in table's words come with the Table list (wavetables.md, Words).
+            SlotData::Empty | SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) | SlotData::Builtin(_) => {
                 ("No audio".to_string(), false)
             }
         }
@@ -386,9 +391,20 @@ fn shown_name(path: &Path) -> String {
     name::shown(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
+/// The frame length that audio stating `own` is counted in, in a slot with
+/// `limits`: a wavetable's file states its own, which a new file takes from
+/// the slot; another slot's audio is in the slot's frames.
+fn frame_length_of(own: Option<u32>, limits: &BufferSpec) -> Option<u32> {
+    if limits.wavetable {
+        own.or(limits.frame_length)
+    } else {
+        limits.frame_length
+    }
+}
+
 /// `1.20 s, stereo`, or for a slot of frames `256 frames, mono`.
-fn describe(frames: usize, rate: f32, channels: usize, limits: &BufferSpec) -> String {
-    let length = match limits.frame_length {
+fn describe(frames: usize, rate: f32, channels: usize, frame_length: Option<u32>) -> String {
+    let length = match frame_length {
         Some(length) => match frames / length.max(1) as usize {
             1 => "1 frame".to_string(),
             frames => format!("{frames} frames"),
@@ -1167,7 +1183,7 @@ impl App {
                 source.frames(),
                 source.sample_rate(),
                 source.channels(),
-                limits,
+                frame_length_of(loaded.buffer.frame_length(), limits),
             ));
         }
         let changed = loaded.changes.texts();

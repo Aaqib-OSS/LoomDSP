@@ -10,7 +10,7 @@
 //! (`loom-host-desktop`), and goes through [`Patch::each_data`].
 
 use crate::{LoadWarning, PartKey, Patch, PatchModule};
-use loom_core::{AudioFile, Buffer, DataKind, DataSlotSpec, RawData, Samples, Scale, SlotData};
+use loom_core::{AudioFile, Buffer, Builtin, DataKind, DataSlotSpec, RawData, Samples, Scale, SlotData};
 use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,12 +33,22 @@ pub const MAX_RAW_DATA: usize = 256 * 1024;
 pub const MAX_ALL_RAW_DATA: usize = 4 * 1024 * 1024;
 
 /// The data of one slot in a patch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PatchData {
     /// Audio in a file of its own.
     Buffer(PatchBuffer),
     /// A curve, a pattern, or notes.
     Inline(Inline),
+    /// A built-in table, by its name, in a wavetable slot.
+    Builtin {
+        /// The table.
+        table: Builtin,
+        /// Whether the slot is written with the patch.
+        saved: bool,
+        /// The entry as the patch wrote it, comments too, kept for a slot
+        /// that does not take it, as [`PatchBuffer::text`] is.
+        text: Option<Arc<str>>,
+    },
     /// Data this build does not know, as the patch's own text.
     Raw(RawData),
     /// Data that is not kept. It is never written.
@@ -73,6 +83,33 @@ pub struct PatchBuffer {
     /// that gets it back as it was. No part of what the entry says, so it is
     /// not compared.
     pub text: Option<Arc<str>>,
+}
+
+/// Two entries are equal when they hold the same data. The text an entry was
+/// read from is not part of it, as the same data can be written in many ways.
+impl PartialEq for PatchData {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Buffer(one), Self::Buffer(two)) => one == two,
+            (Self::Inline(one), Self::Inline(two)) => one == two,
+            (
+                Self::Builtin { table, saved, .. },
+                Self::Builtin {
+                    table: other_table,
+                    saved: other_saved,
+                    ..
+                },
+            ) => (table, saved) == (other_table, other_saved),
+            (Self::Raw(one), Self::Raw(two)) => one == two,
+            (Self::Refused(one), Self::Refused(two)) => one == two,
+            // One arm for each variant, so a new one must say how it compares.
+            (Self::Buffer(_), _)
+            | (Self::Inline(_), _)
+            | (Self::Builtin { .. }, _)
+            | (Self::Raw(_), _)
+            | (Self::Refused(_), _) => false,
+        }
+    }
 }
 
 /// Two entries are equal when they hold the same audio, whatever rate the
@@ -112,12 +149,25 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// Audio as RON writes it.
+/// The frame length of a wavetable slot's file that states none
+/// (`docs/design/wavetables.md`, In the patch file).
+const WAVETABLE_FRAME: u32 = 2_048;
+
+// The default of the patch format is the reader's frame, which plays a file's
+// samples as its first level. The format keeps its own constant, as it must
+// not change when the reader does.
+const _: () = assert!(WAVETABLE_FRAME as usize == loom_dsp::wavetable::levels::FRAME);
+
+/// Audio, or a built-in table, as RON writes it. An entry this build reads
+/// has `file` or `builtin`, not both.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Written {
     Buffer {
-        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "plain_text")]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "plain_text")]
+        builtin: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frame_length: Option<u32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,6 +175,56 @@ enum Written {
         #[serde(default = "full_scale", skip_serializing_if = "is_full_scale")]
         scale: f32,
     },
+}
+
+/// Which of a written buffer's fields that belong to a file are there,
+/// whatever their values. A built-in table's entry holds its name alone:
+/// with any of them, even at its default, it is not an entry this build
+/// can read (`docs/design/wavetables.md`, In the patch file).
+#[derive(Deserialize)]
+enum FileFields {
+    Buffer {
+        #[serde(default, deserialize_with = "is_there")]
+        frame_length: bool,
+        #[serde(default, deserialize_with = "is_there")]
+        slices: bool,
+        #[serde(default, deserialize_with = "is_there")]
+        scale: bool,
+    },
+}
+
+impl FileFields {
+    /// Whether none of the fields is there.
+    fn none(&self) -> bool {
+        let Self::Buffer {
+            frame_length,
+            slices,
+            scale,
+        } = self;
+        !(frame_length | slices | scale)
+    }
+}
+
+/// True for a field that is there, whatever it holds.
+fn is_there<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+/// Text that is there or not, written as the text alone: `file: "a.flac"`,
+/// not `file: Some("a.flac")`.
+mod plain_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Writes the text. A field without one is skipped, not written.
+    #[expect(clippy::ref_option, reason = "serde's `with` passes a reference to the field")]
+    pub(super) fn serialize<S: Serializer>(text: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text.as_deref().unwrap_or_default())
+    }
+
+    /// Reads the text of a field that is there.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(deserializer).map(Some)
+    }
 }
 
 /// The scale of an entry that states none.
@@ -197,19 +297,43 @@ impl PatchData {
                 text: kept(|text| ron::from_str::<Written>(text).is_ok()).map(Arc::from),
                 ..buffer
             })),
+            Some(Self::Builtin { table, saved, .. }) => Some(Self::Builtin {
+                table,
+                saved,
+                text: kept(|text| ron::from_str::<Written>(text).is_ok()).map(Arc::from),
+            }),
             Some(other) => Some(other),
             None => Inline::read(&raw.text, || kept(inline::is_plain)).map(Self::Inline),
         }
     }
 
-    /// The audio that `raw` is, when it is some, without its text.
+    /// The audio that `raw` is, when it is some, without its text, or the
+    /// built-in table it names. `None` for an entry with both a file and a
+    /// table, with neither, or with a table this build does not know: such
+    /// text is kept as it is.
     fn buffer(raw: &RawData) -> Option<Self> {
         let Written::Buffer {
             file,
+            builtin,
             frame_length,
             slices,
             scale,
         } = parse(&raw.text)?;
+        let file = match (file, builtin) {
+            (Some(file), None) => file,
+            (None, Some(id)) => {
+                let plain = parse::<FileFields>(&raw.text).is_some_and(|fields| fields.none());
+                return plain
+                    .then(|| Builtin::from_id(&id))
+                    .flatten()
+                    .map(|table| Self::Builtin {
+                        table,
+                        saved: true,
+                        text: None,
+                    });
+            }
+            _ => return None,
+        };
         if name::check(&file).is_err() {
             return Some(Self::Refused(Refusal::FileName));
         }
@@ -240,6 +364,11 @@ impl PatchData {
                 text: Some(text),
                 ..buffer
             }),
+            Some(Self::Builtin { table, saved, .. }) => Self::Builtin {
+                table,
+                saved,
+                text: Some(text),
+            },
             Some(other) => other,
             None => Self::Raw(raw.clone()),
         }
@@ -262,6 +391,14 @@ impl PatchData {
                 base: None,
                 known: true,
             }),
+            Self::Builtin { table, text, .. } => Some(RawData {
+                text: match text {
+                    Some(text) => text.to_string(),
+                    None => ron::to_string(&builtin_written(*table)).ok()?,
+                },
+                base: None,
+                known: false,
+            }),
             Self::Raw(raw) => Some(raw.clone()),
             Self::Buffer(_) | Self::Refused(_) => None,
         }
@@ -274,9 +411,16 @@ impl PatchData {
             SlotData::Curve(_) | SlotData::Pattern(_) | SlotData::Notes(_) => {
                 return Some(Self::Inline(Inline::new(value.clone(), spec.saved)));
             }
+            SlotData::Builtin(table) => {
+                return Some(Self::Builtin {
+                    table: *table,
+                    saved: spec.saved,
+                    text: None,
+                });
+            }
             SlotData::Buffer(audio) => PatchBuffer {
                 file: String::new(),
-                frame_length: spec.buffer()?.frame_length,
+                frame_length: written_frame_length(audio.frame_length(), spec.buffer()?),
                 slices: audio.source_slices().to_vec(),
                 scale: audio.source().scale(),
                 bad_scale: false,
@@ -288,7 +432,10 @@ impl PatchData {
             },
             SlotData::File(file) => PatchBuffer {
                 file: file.file.clone(),
-                frame_length: file.frame_length,
+                frame_length: match spec.buffer() {
+                    Some(limits) if limits.wavetable => written_frame_length(file.frame_length, limits),
+                    _ => file.frame_length,
+                },
                 slices: file.slices.clone(),
                 scale: file.scale,
                 bad_scale: false,
@@ -314,6 +461,13 @@ impl PatchData {
                 .flatten()
                 .map(|fitted| fitted.value);
         }
+        if let Self::Builtin { table, saved, .. } = self {
+            let takes = spec.saved || !saved;
+            return takes
+                .then(|| SlotData::Builtin(*table).fitted(spec))
+                .flatten()
+                .map(|fitted| fitted.value);
+        }
         let (Self::Buffer(buffer), DataKind::Buffer(limits)) = (self, spec.kind) else {
             return None;
         };
@@ -323,7 +477,11 @@ impl PatchData {
             _ if !spec.saved => return None,
             _ => SlotData::File(Arc::new(AudioFile {
                 file: buffer.file.clone(),
-                frame_length: buffer.frame_length,
+                frame_length: if limits.wavetable {
+                    Some(buffer.frame_length.unwrap_or(WAVETABLE_FRAME))
+                } else {
+                    buffer.frame_length
+                },
                 slices: buffer.slices.clone(),
                 scale: buffer.scale,
                 base: buffer.base.clone(),
@@ -340,7 +498,7 @@ impl PatchData {
                 let Named::Buffer { file } = parse(&raw.text)?;
                 name::check(&file).is_ok().then(|| (file, raw.base.clone()))
             }
-            Self::Buffer(_) | Self::Inline(_) | Self::Refused(_) => None,
+            Self::Buffer(_) | Self::Inline(_) | Self::Builtin { .. } | Self::Refused(_) => None,
         }
     }
 
@@ -355,7 +513,7 @@ impl PatchData {
     pub(crate) fn unknown_len(&self) -> usize {
         match self {
             Self::Raw(raw) => raw.text.len(),
-            Self::Buffer(_) | Self::Inline(_) | Self::Refused(_) => 0,
+            Self::Buffer(_) | Self::Inline(_) | Self::Builtin { .. } | Self::Refused(_) => 0,
         }
     }
 
@@ -395,7 +553,7 @@ impl PatchData {
                 raw.base = None;
                 true
             }
-            Self::Inline(_) | Self::Refused(_) => false,
+            Self::Inline(_) | Self::Builtin { .. } | Self::Refused(_) => false,
         }
     }
 
@@ -405,6 +563,7 @@ impl PatchData {
         match self {
             Self::Buffer(buffer) => buffer.saved && !buffer.file.is_empty(),
             Self::Inline(inline) => inline.saved,
+            Self::Builtin { saved, .. } => *saved,
             Self::Raw(_) => true,
             Self::Refused(_) => false,
         }
@@ -441,11 +600,37 @@ impl PatchBuffer {
     /// As RON writes it.
     fn written(&self) -> Written {
         Written::Buffer {
-            file: self.file.clone(),
+            file: Some(self.file.clone()),
+            builtin: None,
             frame_length: self.frame_length,
             slices: self.slices.clone(),
             scale: self.scale().value(),
         }
+    }
+}
+
+/// A built-in table as RON writes it: its name alone.
+fn builtin_written(table: Builtin) -> Written {
+    Written::Buffer {
+        file: None,
+        builtin: Some(table.id().to_string()),
+        frame_length: None,
+        slices: Vec::new(),
+        scale: full_scale(),
+    }
+}
+
+/// The frame length a patch writes for audio with `frame_length` in a slot
+/// with `limits`. A wavetable slot leaves out 2,048, which an entry that
+/// states none reads as. Other slots write the slot's frame length, as
+/// before.
+fn written_frame_length(frame_length: Option<u32>, limits: &loom_core::BufferSpec) -> Option<u32> {
+    if limits.wavetable {
+        frame_length
+            .or(limits.frame_length)
+            .filter(|&length| length != WAVETABLE_FRAME)
+    } else {
+        limits.frame_length
     }
 }
 
@@ -454,6 +639,7 @@ impl Serialize for PatchData {
         use serde::ser::Error;
         match self {
             Self::Buffer(buffer) => buffer.written().serialize(serializer),
+            Self::Builtin { table, .. } => builtin_written(*table).serialize(serializer),
             Self::Inline(inline) => RawValue::from_ron(&inline.written())
                 .map_err(S::Error::custom)?
                 .serialize(serializer),
@@ -501,6 +687,10 @@ pub struct LoadedAudio {
     pub kind: String,
     /// The audio.
     pub audio: Arc<Buffer>,
+    /// The frame length its entry states, as the patch writes it for the
+    /// slot. Audio that states none of its own takes the slot's, which only
+    /// the entry knows.
+    pub frame_length: Option<u32>,
     /// Whether the slot is written with a patch.
     pub saved: bool,
 }
@@ -612,6 +802,7 @@ impl Patch {
         self.each_data(|place, module, entry| {
             if let PatchData::Buffer(PatchBuffer {
                 audio: Some(audio),
+                frame_length,
                 saved,
                 ..
             }) = entry
@@ -620,6 +811,7 @@ impl Patch {
                     place: place.clone(),
                     kind: module.kind.clone(),
                     audio: Arc::clone(audio),
+                    frame_length: *frame_length,
                     saved: *saved,
                 });
             }
@@ -636,6 +828,7 @@ impl Patch {
             place,
             kind,
             audio,
+            frame_length,
             saved,
         } in audio
         {
@@ -659,7 +852,15 @@ impl Patch {
                 None => Some(&mut module.data),
             };
             let Some(data) = data else { continue };
+            // The frame length the entry here states, or else the one the
+            // copied entry stated. The module is of the same kind, so that is
+            // what this slot writes for this audio.
+            let frame_length = match data.get(&place.slot) {
+                Some(PatchData::Buffer(entry)) => entry.frame_length,
+                _ => *frame_length,
+            };
             let buffer = PatchBuffer {
+                frame_length,
                 slices: audio.source_slices().to_vec(),
                 audio: Some(Arc::clone(audio)),
                 saved: *saved,
@@ -741,7 +942,7 @@ impl Patch {
         self.each_data(|_, _, entry| match entry {
             PatchData::Buffer(buffer) => buffer.base = Some(Arc::clone(&base)),
             PatchData::Raw(raw) => raw.base = Some(Arc::clone(&base)),
-            PatchData::Inline(_) | PatchData::Refused(_) => {}
+            PatchData::Inline(_) | PatchData::Builtin { .. } | PatchData::Refused(_) => {}
         });
     }
 
@@ -816,6 +1017,7 @@ impl Patch {
                 PatchData::Buffer(buffer) => buffer.text.as_ref().map(|text| text.to_string()),
                 PatchData::Inline(inline) => Some(inline.written()),
                 PatchData::Raw(raw) => Some(std::mem::take(&mut raw.text)),
+                PatchData::Builtin { text, .. } => text.as_ref().map(|text| text.to_string()),
                 PatchData::Refused(_) => None,
             };
             if let Some(text) = text {
