@@ -441,6 +441,16 @@ impl Registry {
         })
     }
 
+    /// Identifies the Scale and Tuning module by its registered role,
+    /// regardless of the file version (`docs/design/scale-and-tuning.md`).
+    /// The built-in ID remains reserved even in a registry without the
+    /// module, as the Transport's does.
+    pub fn is_scale_kind(&self, kind: &str) -> bool {
+        let id = kind.split('@').next().unwrap_or(kind);
+        self.get(id)
+            .map_or(id == crate::SCALE_MODULE, |descriptor| descriptor.role.is_scale())
+    }
+
     /// The modules that declare the role `role_id`, sorted by id, internal
     /// ones left out: what a slot's Swap menu lists.
     pub fn parts_of(&self, role_id: &str) -> Vec<&'static ModuleDescriptor> {

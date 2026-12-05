@@ -4,14 +4,19 @@ use super::*;
 
 impl Hierarchy {
     /// Collapses the selected tiles of `level` into a new sub-patch
-    /// (Collapsing, points 1 to 7). The Transport, the ports of this
-    /// level, and Patch input and output modules at the top count as
-    /// outside. Nothing in the graph changes; the caller places the new
+    /// (Collapsing, points 1 to 7). The Transport, the Scale and Tuning
+    /// module, the ports of this level, and Patch input and output modules
+    /// at the top count as outside. Nothing in the graph changes; the caller places the new
     /// tiles and syncs.
     pub fn collapse(&mut self, graph: &Graph, level: &ModulePath, selection: &[u32]) -> Result<Collapsed, String> {
         let is_outside_kind = |id: ModuleId| {
             graph.node(id).is_some_and(|node| {
                 node.descriptor.role.is_transport()
+                    || node.descriptor.role.is_scale()
+                    || node
+                        .unknown
+                        .as_ref()
+                        .is_some_and(|unknown| is_patch_wide_id(&unknown.kind))
                     || (level.is_root()
                         && (node.descriptor.kind() == INPUT_KIND || node.descriptor.kind() == OUTPUT_KIND))
             })
@@ -578,4 +583,13 @@ impl Hierarchy {
             removed,
         })
     }
+}
+
+/// True when a placeholder's original `kind`, at a version this build does
+/// not know, is the Transport or the Scale and Tuning module. It stays
+/// outside a collapse too, since flattening refuses either inside a
+/// sub-patch at any version.
+fn is_patch_wide_id(kind: &str) -> bool {
+    let id = kind.split('@').next().unwrap_or(kind);
+    id == loom_core::TRANSPORT_MODULE || id == loom_core::SCALE_MODULE
 }

@@ -68,7 +68,8 @@ pub use hierarchy::{
     RemovedParts, RenameRefusal, Stored, Tile, clean_name, shown_item,
 };
 pub mod library;
-pub use library::{HasRoom, IsWholeAudio, LeftOut, Library, LibraryError, NoLibrary, SCALE_MODULE, reachable_keys};
+pub use library::{HasRoom, IsWholeAudio, LeftOut, Library, LibraryError, NoLibrary, reachable_keys};
+pub use loom_core::SCALE_MODULE;
 pub mod warning;
 pub use warning::{LoadLevel, LoadWarning, MovedValue, RangeReason};
 
@@ -471,6 +472,13 @@ pub enum PatchError {
     /// top level (`docs/design/sub-patches.md`, rule 8).
     #[error("module {module} is a Transport, and a sub-patch cannot hold one")]
     TransportInSubPatch {
+        /// The module's ID in the definition.
+        module: u32,
+    },
+    /// The Scale and Tuning module inside a sub-patch definition. A patch has
+    /// one, at the top level (`docs/design/sub-patches.md`, rule 8).
+    #[error("module {module} is the Scale and Tuning module, and a sub-patch cannot hold one")]
+    ScaleInSubPatch {
         /// The module's ID in the definition.
         module: u32,
     },

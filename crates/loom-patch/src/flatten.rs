@@ -496,7 +496,7 @@ impl Patch {
         let transports: Vec<u32> = self
             .modules
             .iter()
-            .filter(|m| is_transport(registry, &m.kind))
+            .filter(|m| registry.is_transport_kind(&m.kind))
             .map(|m| m.id)
             .collect();
         if let [first, second, ..] = transports[..] {
@@ -540,7 +540,19 @@ impl Patch {
             midi: inner.midi,
             limits: inner.limits,
             warnings,
-            transport: transports.first().map(|&id| ModuleId(id)),
+            // A Transport at a version this build does not know loads as a
+            // placeholder, so it does not count as the patch's Transport:
+            // the loader adds a working one beside it.
+            transport: self
+                .modules
+                .iter()
+                .find(|m| {
+                    loom_core::ModuleKind::parse(&m.kind)
+                        .ok()
+                        .and_then(|kind| crate::level::known_module(registry, &kind))
+                        .is_some_and(|descriptor| descriptor.role.is_transport())
+                })
+                .map(|m| ModuleId(m.id)),
             followers: inner.followers,
             copies: inner.copies,
             added: inner.added,
@@ -766,15 +778,6 @@ impl Flat {
     }
 }
 
-/// True for the Transport module's kind, at the registry's version.
-fn is_transport(registry: &Registry, kind: &str) -> bool {
-    loom_core::ModuleKind::parse(kind).ok().is_some_and(|kind| {
-        registry
-            .get(&kind.id)
-            .is_some_and(|descriptor| descriptor.role.is_transport() && descriptor.version == kind.version)
-    })
-}
-
 /// Flattens one level. `path` is the instance path of this level (empty at
 /// the top), and `definition` is the definition it is the inside of, or
 /// `None` at the top level, where Patch inputs and outputs are ordinary
@@ -814,8 +817,12 @@ fn flatten_level(
         } else if !top && module.kind == OUTPUT_KIND {
             Member::Output(port_name(module, "out"))
         } else {
-            if !top && is_transport(ctx.registry, &module.kind) {
+            // Both checks ignore the version, as `is_patch_wide` does.
+            if !top && ctx.registry.is_transport_kind(&module.kind) {
                 return Err(PatchError::TransportInSubPatch { module: module.id });
+            }
+            if !top && ctx.registry.is_scale_kind(&module.kind) {
+                return Err(PatchError::ScaleInSubPatch { module: module.id });
             }
             let mut warnings = Vec::new();
             let mut resolved = level
