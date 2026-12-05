@@ -18,17 +18,6 @@ fn params(changes: &[(usize, f32)]) -> Vec<f32> {
     values
 }
 
-/// What the panel reads for these display values and parameters, at
-/// 120 BPM in 4/4.
-fn read<'a>(displays: &'a [f32], params: &'a [f32]) -> PanelRead<'a> {
-    PanelRead {
-        displays,
-        params,
-        tempo: 120.0,
-        beats_per_bar: 4.0,
-    }
-}
-
 /// A Delay with `changes` set, and reset, at [`RATE`].
 fn delay_with(changes: &[(usize, f32)], max_block: usize) -> Delay {
     let mut delay = Delay::new(&ModuleConfig {
@@ -72,69 +61,94 @@ fn displays_after(changes: &[(usize, f32)], tempo: f64, frames: usize) -> [f32; 
     values
 }
 
-/// Tape at 100% wobble: from the first frame after a reset, the wobble's
-/// amount stays within rule 20's depth for the time, so the read is never
-/// closer than 2 samples and never past the buffer, at 1 ms, 3 ms, and 8 s.
+/// Tape and Analog at 100% wobble, with 1 and 4 taps: from the first frame
+/// after a reset, the wobble's amount stays within rule 20's depth for the
+/// first tap's time, `T / N` (rule 26), so the first tap never reads closer
+/// than 2 samples and the last never past the buffer, at 1 ms, 3 ms, and
+/// 8 s.
 #[test]
-fn tapes_read_stays_inside_its_floor_and_the_buffer() {
+fn a_wobbled_read_stays_inside_its_floor_and_the_buffer() {
     let rate = f64::from(RATE);
     let most = (MOST_SECONDS + HEADROOM_SECONDS) * rate;
-    for seconds in [0.001_f32, 0.003, 8.0] {
+    for (mode, taps, seconds) in [TAPE, ANALOG]
+        .into_iter()
+        .flat_map(|mode| [1.0_f32, 4.0].map(|taps| (mode, taps)))
+        .flat_map(|(mode, taps)| [0.001_f32, 0.003, 8.0].map(|seconds| (mode, taps, seconds)))
+    {
         let mut delay = delay_with(
-            &[(Delay::MODE, 1.0), (Delay::WOBBLE, 100.0), (Delay::TIME, seconds)],
+            &[
+                (Delay::MODE, mode as f32),
+                (Delay::WOBBLE, 100.0),
+                (Delay::TIME, seconds),
+                (Delay::TAPS, taps),
+            ],
             64,
         );
-        let depth = (f64::from(seconds) / WOBBLE_FULL_SECONDS).min(1.0);
+        let depth = (f64::from(seconds) / f64::from(taps) / WOBBLE_FULL_SECONDS).min(1.0);
+        let case = format!("mode {mode}, {taps} taps, {seconds} s");
         // Frame by frame at first, then in blocks, past the 250 ms glide.
         for step in 0..(480 + 400) {
             run(&mut delay, 120.0, if step < 480 { 1 } else { 64 });
             let amount = f64::from(delay.wobble_amount.current());
             assert!(
                 amount <= depth + 1e-6,
-                "{seconds} s, step {step}: amount {amount}, depth {depth}"
+                "{case}, step {step}: amount {amount}, depth {depth}"
             );
             let reach = amount * echo::WOBBLE_MOST * rate;
-            let head = delay.sides[0].heads.delay();
+            let heads = delay.sides[0].heads.moving_to();
+            let first = heads.used()[0];
             assert!(
-                head - reach >= 2.0,
-                "{seconds} s, step {step}: read {} samples back",
-                head - reach
+                first - reach >= 2.0,
+                "{case}, step {step}: read {} samples back",
+                first - reach
             );
-            assert!(head + reach <= most, "{seconds} s, step {step}: read past the buffer");
+            assert!(
+                heads.last() + reach <= most,
+                "{case}, step {step}: read past the buffer"
+            );
         }
     }
 }
 
-/// Times read as whole milliseconds from 10 ms, one decimal below, and
-/// seconds with up to two decimals from 1 s.
+/// Tape moves the read by the wow and the flutter, Analog by half the wow
+/// and no flutter, and the other modes not at all (rules 20 and 21).
 #[test]
-fn times_read_as_the_readout_shows_them() {
-    assert_eq!(time_text(0.375), "375 ms");
-    assert_eq!(time_text(0.016), "16 ms");
-    assert_eq!(time_text(0.0014), "1.4 ms");
-    assert_eq!(time_text(0.00999), "10 ms");
-    assert_eq!(time_text(0.9996), "1 s");
-    assert_eq!(time_text(1.5), "1.5 s");
-    assert_eq!(time_text(1.25), "1.25 s");
-    assert_eq!(time_text(8.0), "8 s");
-    assert_eq!(time_text(f32::NAN), "--");
+fn each_mode_wobbles_by_its_own_share() {
+    let (wow, flutter, amount, rate) = (0.001, 0.000_05, 0.6, 48_000.0);
+    assert_eq!(
+        wobble_offset(TAPE, (wow, flutter), amount, rate),
+        (wow + flutter) * amount * rate
+    );
+    assert_eq!(
+        wobble_offset(ANALOG, (wow, flutter), amount, rate),
+        0.5 * wow * amount * rate
+    );
+    assert_eq!(wobble_offset(ANALOG, (0.0, flutter), amount, rate), 0.0);
+    for mode in [CLEAN, DIFFUSE] {
+        assert_eq!(wobble_offset(mode, (wow, flutter), amount, rate), 0.0);
+    }
 }
 
-/// Note names said in words, with the right article.
+/// Each set of taps holds the amount at its own first tap's depth: at 60 ms,
+/// one tap takes the full amount and four taps half of it (rules 20 and 26).
 #[test]
-fn notes_are_said_in_words() {
-    assert_eq!(note_words("1/8 dotted"), "a dotted eighth");
-    assert_eq!(note_words("1/8 triplet"), "an eighth triplet");
-    assert_eq!(note_words("1/4"), "a quarter");
-    assert_eq!(note_words("1/16"), "a sixteenth");
-    assert_eq!(note_words("1/32 triplet"), "a thirty-second triplet");
-    assert_eq!(note_words("1 bar"), "1 bar");
-    assert_eq!(note_words("1 bar dotted"), "a dotted bar");
-    assert_eq!(note_words("1 bar triplet"), "a bar triplet");
-    // Every note in the list has words.
-    for name in NOTE_NAMES {
-        assert!(!note_words(name).is_empty(), "{name}");
-    }
+fn each_set_of_taps_wobbles_by_its_own_depth() {
+    let rate = f64::from(RATE);
+    let set = |taps| {
+        let mut heads = echo::Heads::new(0.0, RATE);
+        heads.settle(Target {
+            time: 0.06 * rate,
+            taps,
+            shift: 0.0,
+        });
+        heads.moving_to()
+    };
+    let part = (0.001, 0.0);
+    let full = wobble_offset(TAPE, part, 1.0, rate);
+    assert_eq!(set_offset(TAPE, part, 1.0, &set(1), rate), full);
+    assert!((set_offset(TAPE, part, 1.0, &set(4), rate) - 0.5 * full).abs() < 1e-9);
+    // Below the depth, the amount itself is used.
+    assert!((set_offset(TAPE, part, 0.25, &set(4), rate) - 0.25 * full).abs() < 1e-9);
 }
 
 /// Tone reads "Dark 40%", "Flat", and "Thin 40%" (delay-effect.md,
@@ -145,67 +159,6 @@ fn tone_reads_in_words() {
     assert_eq!(tone.value_text(-0.4), "Dark 40%");
     assert_eq!(tone.value_text(0.0), "Flat");
     assert_eq!(tone.value_text(0.4), "Thin 40%");
-}
-
-/// The readout shows the note and its time in Notes, and "held at" when a
-/// limit holds the time.
-#[test]
-fn the_readout_names_the_note_and_the_hold() {
-    let notes = params(&[(Delay::TIME_MODE, 1.0), (Delay::TIME_NOTE, note("1/8 dotted"))]);
-    assert_eq!(readout_text(&read(&[0.375, 0.0], &notes)), "1/8 dotted, 375 ms");
-    let seconds = params(&[]);
-    assert_eq!(readout_text(&read(&[8.0, 1.0], &seconds)), "held at 8 s");
-    let bar = params(&[(Delay::TIME_MODE, 1.0), (Delay::TIME_NOTE, note("1 bar"))]);
-    assert_eq!(readout_text(&read(&[8.0, 1.0], &bar)), "1 bar, held at 8 s");
-}
-
-/// The spoken line says the mode, the time with its note, and how the
-/// repeats fall.
-#[test]
-fn the_spoken_line_says_what_the_echoes_do() {
-    let tape = params(&[
-        (Delay::MODE, 1.0),
-        (Delay::TIME_MODE, 1.0),
-        (Delay::TIME_NOTE, note("1/8 dotted")),
-        (Delay::FEEDBACK, 50.0),
-    ]);
-    assert_eq!(
-        spoken_line(&read(&[0.375, 0.0], &tape)),
-        "Delay, Tape. 375 ms, a dotted eighth. Feedback 50%, 10 echoes above minus 60 dB."
-    );
-    // In Seconds, a time on a note at the tempo is named too.
-    let seconds = params(&[(Delay::FEEDBACK, 0.0)]);
-    assert_eq!(
-        spoken_line(&read(&[0.375, 0.0], &seconds)),
-        "Delay, Clean. 375 ms, a dotted eighth. Feedback 0%, 1 echo."
-    );
-    let held = params(&[
-        (Delay::TIME_MODE, 1.0),
-        (Delay::TIME_NOTE, note("1 bar")),
-        (Delay::FEEDBACK, 100.0),
-        (Delay::TONE, 0.0),
-    ]);
-    assert_eq!(
-        spoken_line(&read(&[8.0, 1.0], &held)),
-        "Delay, Clean. Held at 8 s, 1 bar. Feedback 100%, repeats hold."
-    );
-    let fading = params(&[(Delay::MODE, 1.0), (Delay::FEEDBACK, 100.0)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &fading)).ends_with("Feedback 100%, repeats fade slowly."));
-    let dark = params(&[(Delay::FEEDBACK, 100.0), (Delay::TONE, -0.2)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &dark)).ends_with("repeats fade slowly."));
-    // At 10%, the echoes are at 0, -20, and -40 dB; the fourth is at -60 dB,
-    // not above it.
-    let tenth = params(&[(Delay::FEEDBACK, 10.0)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &tenth)).ends_with("Feedback 10%, 3 echoes above minus 60 dB."));
-    // The ends follow the percent said: 0.05% is said as 0%, and 99.6% as 100%.
-    let tiny = params(&[(Delay::FEEDBACK, 0.05)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &tiny)).ends_with("Feedback 0%, 1 echo."));
-    let nearly = params(&[(Delay::MODE, 1.0), (Delay::FEEDBACK, 99.6)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &nearly)).ends_with("Feedback 100%, repeats fade slowly."));
-    // Clean at 99.6% with Tone flat fades too, by 0.035 dB a pass: only
-    // exactly 100% holds.
-    let clean = params(&[(Delay::FEEDBACK, 99.6), (Delay::TONE, 0.0)]);
-    assert!(spoken_line(&read(&[0.3, 0.0], &clean)).ends_with("Feedback 100%, repeats fade slowly."));
 }
 
 /// In Notes at 20 BPM, "1 bar" is 12 s, so it is held at 8 s with `held` 1;
@@ -231,15 +184,55 @@ fn diffuse_holds_a_short_time_at_its_floor() {
     assert!((time - (right as f32 + 2.0) / RATE).abs() < 1e-7, "{time}");
     // Clean holds the same time at 2 samples only where it is shorter.
     assert_eq!(displays_after(&[(Delay::TIME, 0.001)], 120.0, 64), [0.001, 0.0]);
+    // With 4 taps the floor is four times as long, so the first tap still
+    // reads 2 samples behind the write (rule 26).
+    let four = [(Delay::MODE, 2.0), (Delay::TAPS, 4.0), (Delay::TIME, 0.010)];
+    let [time, held] = displays_after(&four, 120.0, 64);
+    assert_eq!(held, 1.0);
+    assert!((time - 4.0 * (right as f32 + 2.0) / RATE).abs() < 1e-7, "{time}");
+    let clean = [(Delay::TAPS, 4.0), (Delay::TIME, 0.0001)];
+    assert_eq!(displays_after(&clean, 120.0, 64), [8.0 / RATE, 1.0]);
 }
 
-/// The repeats preview is a row of peaks, each the last times the feedback.
+/// `frames` of `input` through `delay` at 120 BPM: its output.
+fn play(delay: &mut Delay, input: &[f32]) -> Vec<f32> {
+    let settings = TransportSettings {
+        tempo: 120.0,
+        time_signature: TimeSignature::FOUR_FOUR,
+        running: false,
+    };
+    let mut out = vec![0.0; input.len()];
+    run_with_transport(
+        delay,
+        RATE,
+        TransportInfo::new(RATE, settings, 0.0),
+        &[input],
+        &[true],
+        &mut [&mut out],
+        &[],
+    );
+    out
+}
+
+/// A copy taken while Analog's time glides, so its cutoff moves, plays on
+/// exactly as the original: the cutoff and its filters' settings are state
+/// (rule 30).
 #[test]
-fn the_preview_fades_with_the_feedback() {
-    let half = params(&[(Delay::FEEDBACK, 50.0)]);
-    let first = repeats_preview(&half, 1.0 / 8.0, RATE);
-    let second = repeats_preview(&half, 2.0 / 8.0, RATE);
-    assert!((first - 0.9).abs() < 1e-6);
-    assert!((second - 0.45).abs() < 1e-6);
-    assert_eq!(repeats_preview(&half, 0.0, RATE), 0.0);
+fn analog_copies_while_its_clock_moves() {
+    let input: Vec<f32> = (0..4_800).map(|n| (n as f32 * 0.05).sin() * 0.5).collect();
+    let changes = [(Delay::MODE, 3.0), (Delay::FEEDBACK, 70.0), (Delay::TIME, 0.05)];
+    let mut first = delay_with(&changes, 4_800);
+    play(&mut first, &input);
+    first.set_param(Delay::TIME, 0.2);
+    play(&mut first, &input);
+    let mut copy = delay_with(&changes, 4_800);
+    copy.set_param(Delay::TIME, 0.2);
+    assert!(copy.copy_state_from(&first));
+    assert_eq!(copy.chain_hz, first.chain_hz);
+    for _ in 0..4 {
+        let (a, b) = (play(&mut first, &input), play(&mut copy, &input));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+    // The clock moved while they played.
+    assert!(first.chain_hz < 6_000.0, "{}", first.chain_hz);
 }

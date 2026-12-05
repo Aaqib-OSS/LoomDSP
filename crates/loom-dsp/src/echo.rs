@@ -1,7 +1,7 @@
 //! The parts of an echo's loop: the soft limit on every write, the heads that
 //! move to a new time by a crossfade or a glide, and a tape's slow wobble.
 //!
-//! Spec: `docs/design/delay-effect.md`, rules 9 to 11, 15, and 20.
+//! Spec: `docs/design/delay-effect.md`, rules 9 to 11, 15, 20, 21, and 26.
 //! Explainer: `docs/learn/echoes-and-reverberation.md`.
 //!
 //! Sources:
@@ -35,17 +35,58 @@ pub const CEILING: f32 = 2.0;
 /// 0, so it cannot circulate (delay-effect.md, rules 15 and 16).
 #[inline]
 pub fn soft_limit(x: f32) -> f32 {
+    bend(x, KNEE, CEILING)
+}
+
+/// The soft limit's shape for any `knee` and `ceiling` above it: exactly
+/// linear up to `knee`, then `knee + (ceiling - knee) × tanh((|x| - knee) /
+/// (ceiling - knee))`, with the sign of x. Its slope is 1 at the knee, so it
+/// has no corner, and it never passes `ceiling`. A sample that is not finite
+/// comes out as 0 (delay-effect.md, rules 15 and 21).
+#[inline]
+pub fn bend(x: f32, knee: f32, ceiling: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
     let size = x.abs();
-    if size <= KNEE {
+    if size <= knee {
         // A branch, not the formula: the formula is not exact below the knee.
         x
     } else {
-        let bent = KNEE + (CEILING - KNEE) * ((size - KNEE) / (CEILING - KNEE)).tanh();
-        bent.min(CEILING).copysign(x)
+        let bent = knee + (ceiling - knee) * ((size - knee) / (ceiling - knee)).tanh();
+        bent.min(ceiling).copysign(x)
     }
+}
+
+/// The roughness's input passes [`bend`] with this ceiling, inside the range
+/// where its polynomial rises.
+const ROUGH_CEILING: f32 = 1.5;
+/// Each of the second and third harmonics of the roughness on a full-scale
+/// sine, as a share of the fundamental: 4% / √2, so the two give 4%.
+const ROUGH_HARMONIC: f32 = 0.028_284_272;
+/// The fundamental of `u + a u² + b u³` on a full-scale sine is `1 + 3b/4`.
+/// With `b = -4 h f` it is `f = 1 / (1 + 3h)`.
+const ROUGH_FUNDAMENTAL: f32 = 1.0 / (1.0 + 3.0 * ROUGH_HARMONIC);
+/// The second-order term: its harmonic is `a / 2` of a full-scale sine.
+const ROUGH_A: f32 = 2.0 * ROUGH_HARMONIC * ROUGH_FUNDAMENTAL;
+/// The third-order term: its harmonic is `-b / 4` of a full-scale sine.
+const ROUGH_B: f32 = -4.0 * ROUGH_HARMONIC * ROUGH_FUNDAMENTAL;
+
+/// The mild distortion of a long clocked chain of storage cells:
+/// `p(u) = u + a u² + b u³` with `u = bend(x, 1, 1.5)`, so a full-scale sine
+/// gets 2.83% of each of the second and third harmonics, 4% in all. Raffel
+/// and Smith measure about 1% for every 1,024 stages, so 4% for 4,096 (C.
+/// Raffel and J. Smith, "Practical Modeling of Bucket-Brigade Device
+/// Circuits", DAFx-10, 2010, section 4.4; delay-effect.md, rule 21).
+///
+/// `bend` is exact below 1 in size, so the 4% holds at full scale, and it
+/// keeps any input, however large, within 1.5, inside the range where p
+/// rises, about -1.63 to 1.96. So a louder input never comes out quieter.
+/// The even term makes a little DC, which a high-pass after it takes out.
+#[inline]
+pub fn roughness(x: f32) -> f32 {
+    let u = bend(x, 1.0, ROUGH_CEILING);
+    u + ROUGH_A * u * u + ROUGH_B * u * u * u
 }
 
 /// The length of a crossfade between two heads: 30 ms.
@@ -71,28 +112,137 @@ pub enum Move {
     Glide(f64),
 }
 
-/// Where to read now: the old head, the new head, and the new head's level.
-/// Read `old × (1 - level) + new × level`. With no fade running, `level` is 0
-/// and `new` equals `old`.
+/// The most taps a set of heads holds (delay-effect.md, rule 26).
+pub const MOST_TAPS: usize = 4;
+
+/// Where one set of taps reads. Tap k (from 1) of N is at `k × T / N` for
+/// the time T, and every tap reads `shift` samples sooner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Taps {
+    /// Each tap's delay, in samples: where it reads, the shift taken off.
+    /// Only the first `count` are used; the rest are 0.
+    delays: [f64; MOST_TAPS],
+    /// How many taps there are, from 1 to [`MOST_TAPS`]. Only this module
+    /// builds a set, so it is never 0.
+    count: usize,
+    /// How much sooner every tap reads than its time, in samples.
+    shift: f64,
+}
+
+impl Taps {
+    /// The taps of `target` on whole samples: tap k at `round(k × T / N)`,
+    /// less the shift. The last tap is at T itself, so with one tap the
+    /// delay is `T - shift` exactly.
+    #[inline]
+    fn whole(target: Target) -> Self {
+        let mut delays = [0.0; MOST_TAPS];
+        let count = target.count();
+        for (k, delay) in delays.iter_mut().enumerate().take(count) {
+            let time = if k + 1 == count {
+                target.time
+            } else {
+                (target.time * (k + 1) as f64 / count as f64).round()
+            };
+            *delay = time - target.shift;
+        }
+        Self {
+            delays,
+            count,
+            shift: target.shift,
+        }
+    }
+
+    /// Where tap k of `target` glides to: `k × T / N` exactly, less the
+    /// shift, so the taps converge to their ratios while they move.
+    #[inline]
+    fn glide_to(target: Target, k: usize) -> f64 {
+        let count = target.count();
+        let time = if k + 1 == count {
+            target.time
+        } else {
+            target.time * (k + 1) as f64 / count as f64
+        };
+        time - target.shift
+    }
+
+    /// The last tap's delay: the one at the time, which feeds back.
+    #[inline]
+    pub fn last(&self) -> f64 {
+        self.delays[self.count - 1]
+    }
+
+    /// The taps in use.
+    #[inline]
+    pub fn used(&self) -> &[f64] {
+        &self.delays[..self.count]
+    }
+
+    /// How many taps there are, from 1 to [`MOST_TAPS`].
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// How much sooner every tap reads than its time, in samples.
+    #[inline]
+    pub fn shift(&self) -> f64 {
+        self.shift
+    }
+}
+
+/// What a set of heads moves to: the time, in whole samples, the number of
+/// taps, and how much sooner every tap reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Target {
+    /// The last tap's time, a whole number of samples.
+    pub time: f64,
+    /// The number of taps, held between 1 and [`MOST_TAPS`].
+    pub taps: usize,
+    /// How much sooner every tap reads, in samples.
+    pub shift: f64,
+}
+
+impl Target {
+    /// One tap at `delay`, read as it is.
+    #[inline]
+    pub fn one(delay: f64) -> Self {
+        Self {
+            time: delay,
+            taps: 1,
+            shift: 0.0,
+        }
+    }
+
+    /// The number of taps, held between 1 and [`MOST_TAPS`].
+    #[inline]
+    fn count(&self) -> usize {
+        self.taps.clamp(1, MOST_TAPS)
+    }
+}
+
+/// Where to read now: the old set of taps, the new set, and the new set's
+/// level. Read `old × (1 - level) + new × level`. With no fade running,
+/// `level` is 0 and `new` equals `old`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeadsNow {
-    /// The delay of the head that is fading out, or of the one head, in samples.
-    pub old: f64,
-    /// The delay of the head that is fading in, in samples.
-    pub new: f64,
-    /// The new head's level, from 0 to 1.
+    /// The taps that are fading out, or the one set.
+    pub old: Taps,
+    /// The taps that are fading in.
+    pub new: Taps,
+    /// The new set's level, from 0 to 1.
     pub level: f32,
 }
 
-/// One or two read heads that follow a target time (delay-effect.md, rules 9
-/// to 11). The target is a whole number of samples. In [`Move::Fade`], a head
-/// at rest sits on a whole sample, so it reads the buffer exactly.
+/// One or two sets of read heads, each with up to [`MOST_TAPS`] taps, that
+/// follow a target (delay-effect.md, rules 9 to 11 and 26). The target time
+/// is a whole number of samples. In [`Move::Fade`], taps at rest sit on
+/// whole samples, so they read the buffer exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Heads {
-    /// The head's delay, in samples.
-    old: f64,
-    /// The delay of the head fading in, while a fade runs.
-    new: f64,
+    /// The taps that play, or fade out while a fade runs.
+    old: Taps,
+    /// The taps fading in, while a fade runs.
+    new: Taps,
     /// Frames into the running fade, or `None`.
     fading: Option<u32>,
     /// Frames in a fade.
@@ -101,25 +251,41 @@ pub struct Heads {
 }
 
 impl Heads {
-    /// One head at `delay` samples, at rest.
+    /// One tap at `delay` samples, at rest.
     #[inline]
     pub fn new(delay: f64, sample_rate: f32) -> Self {
         let sample_rate = f64::from(sample_rate);
+        let taps = Taps::whole(Target::one(delay));
         Self {
-            old: delay,
-            new: delay,
+            old: taps,
+            new: taps,
             fading: None,
             length: ((FADE_SECONDS * sample_rate).round() as u32).max(1),
             sample_rate,
         }
     }
 
-    /// Puts the head at `delay` at once, with no fade.
+    /// Puts the taps on `target` at once, with no fade.
     #[inline]
-    pub fn settle(&mut self, delay: f64) {
-        self.old = delay;
-        self.new = delay;
+    pub fn settle(&mut self, target: Target) {
+        self.old = Taps::whole(target);
+        self.new = self.old;
         self.fading = None;
+    }
+
+    /// Moves every tap of each set later by `by` of that set, in samples,
+    /// at once, and lets a running fade go on. So a read moved by a wobble,
+    /// each set by its own offset, stays where it is when the wobble stops,
+    /// and a fade under way does not step. With no fade running the two sets
+    /// are one, and move alike.
+    #[inline]
+    pub fn move_by(&mut self, by: impl Fn(&Taps) -> f64) {
+        for taps in [&mut self.old, &mut self.new] {
+            let by = by(taps);
+            for delay in &mut taps.delays[..taps.count] {
+                *delay += by;
+            }
+        }
     }
 
     /// True while a fade runs.
@@ -128,10 +294,17 @@ impl Heads {
         self.fading.is_some()
     }
 
-    /// The delay the heads move toward or rest at, in samples: the new head's
-    /// while a fade runs.
+    /// The last tap's delay, which the heads move toward or rest at, in
+    /// samples: the new set's while a fade runs.
     #[inline]
     pub fn delay(&self) -> f64 {
+        self.moving_to().last()
+    }
+
+    /// The taps the heads move toward or rest at: the new set while a fade
+    /// runs.
+    #[inline]
+    pub fn moving_to(&self) -> Taps {
         if self.fading.is_some() { self.new } else { self.old }
     }
 
@@ -141,31 +314,43 @@ impl Heads {
         self.length
     }
 
-    /// Steps one frame toward `target` samples and says where to read.
+    /// Starts a fade to `target`'s taps on whole samples.
+    #[inline]
+    fn fade_to(&mut self, target: Target) {
+        self.new = Taps::whole(target);
+        self.fading = Some(0);
+    }
+
+    /// Steps one frame toward `target` and says where to read.
     ///
     /// - A running fade goes on to its end whatever `how` is, and a new target
     ///   waits until then.
-    /// - In [`Move::Fade`], a fade starts when the head is not exactly on the
-    ///   target: 1 sample or more away, or between samples after a glide.
-    /// - In [`Move::Glide`], the head moves a one-pole step toward the target,
-    ///   at most [`MOST_GLIDE`] samples, and snaps to it within 0.001 samples.
+    /// - A new number of taps, or a new shift, always starts a fade: it moves
+    ///   where the heads read (rules 26 and 28).
+    /// - In [`Move::Fade`], a fade starts when any tap is not exactly on its
+    ///   whole sample: 1 sample or more away, or between samples after a
+    ///   glide.
+    /// - In [`Move::Glide`], every tap moves a one-pole step toward `k × T / N`,
+    ///   all scaled alike so that none moves more than [`MOST_GLIDE`]
+    ///   samples, so they converge to their ratios and keep them. Taps that
+    ///   start on rounded samples, off their ratios by up to half a sample,
+    ///   reach them as they go, with no jump. They snap together when every
+    ///   tap is within 0.001 samples. An inner tap then left between samples
+    ///   fades to its whole sample.
     #[inline]
-    pub fn tick(&mut self, target: f64, how: Move) -> HeadsNow {
+    pub fn tick(&mut self, target: Target, how: Move) -> HeadsNow {
         if self.fading.is_none() {
-            match how {
-                Move::Fade => {
-                    if self.old != target {
-                        self.new = target;
-                        self.fading = Some(0);
+            let count = target.count();
+            if count != self.old.count || target.shift != self.old.shift {
+                self.fade_to(target);
+            } else {
+                match how {
+                    Move::Fade => {
+                        if self.old != Taps::whole(target) {
+                            self.fade_to(target);
+                        }
                     }
-                }
-                Move::Glide(seconds) => {
-                    let share = 1.0 - (-1.0 / (seconds * self.sample_rate)).exp();
-                    self.old += ((target - self.old) * share).clamp(-MOST_GLIDE, MOST_GLIDE);
-                    if (target - self.old).abs() < SNAP {
-                        self.old = target;
-                    }
-                    self.new = self.old;
+                    Move::Glide(seconds) => self.glide(target, seconds),
                 }
             }
         }
@@ -176,7 +361,7 @@ impl Heads {
                 level: 0.0,
             };
         };
-        // The new head's level, 1 minus the old head's (1 + cos(π n / N)) / 2.
+        // The new set's level, 1 minus the old set's (1 + cos(π n / N)) / 2.
         let level = (0.5 - 0.5 * (PI * f64::from(frame) / f64::from(self.length)).cos()) as f32;
         let now = HeadsNow {
             old: self.old,
@@ -190,6 +375,57 @@ impl Heads {
             self.fading = Some(frame + 1);
         }
         now
+    }
+
+    /// One glide step toward `target`, with the same number of taps and the
+    /// same shift as the heads have.
+    #[inline]
+    fn glide(&mut self, target: Target, seconds: f64) {
+        let count = self.old.count;
+        let whole = Taps::whole(target);
+        if self.old == whole {
+            // At rest on whole samples.
+            return;
+        }
+        let share = 1.0 - (-1.0 / (seconds * self.sample_rate)).exp();
+        let mut steps = [0.0; MOST_TAPS];
+        let mut at_rest = true;
+        for (k, step) in steps.iter_mut().enumerate().take(count) {
+            let to = Taps::glide_to(target, k);
+            *step = (to - self.old.delays[k]) * share;
+            at_rest &= self.old.delays[k] == to;
+        }
+        if at_rest {
+            // Where the glide ends, inner taps can sit between samples: they
+            // fade to their whole samples.
+            self.fade_to(target);
+            return;
+        }
+        // One scale for every tap, so each tap's distance from its ratio
+        // shrinks by the same share on every frame and never grows; the largest
+        // step is clamped, so it is exactly the most.
+        let largest = steps[..count].iter().fold(0.0f64, |most, step| most.max(step.abs()));
+        let scale = if largest > MOST_GLIDE {
+            MOST_GLIDE / largest
+        } else {
+            1.0
+        };
+        let mut near = true;
+        for (k, &step) in steps.iter().enumerate().take(count) {
+            let moved = if step.abs() == largest {
+                step.clamp(-MOST_GLIDE, MOST_GLIDE)
+            } else {
+                step * scale
+            };
+            self.old.delays[k] += moved;
+            near &= (Taps::glide_to(target, k) - self.old.delays[k]).abs() < SNAP;
+        }
+        if near {
+            for (k, delay) in self.old.delays.iter_mut().enumerate().take(count) {
+                *delay = Taps::glide_to(target, k);
+            }
+        }
+        self.new = self.old;
     }
 }
 
@@ -271,9 +507,18 @@ impl Wobble {
     /// [`WOBBLE_MOST`] in size.
     #[inline]
     pub fn tick(&mut self) -> f64 {
+        let (wow, flutter) = self.tick_parts();
+        wow + flutter
+    }
+
+    /// The wow and the flutter now, in seconds, apart, then one frame on.
+    /// The wow is at most 3 ms in size and the flutter 0.05 ms. A clocked
+    /// chain's slow drift is the wow alone (delay-effect.md, rule 21).
+    #[inline]
+    pub fn tick_parts(&mut self) -> (f64, f64) {
         let joined = self.from + (self.to - self.from) * (1.0 - (PI * self.along).cos()) / 2.0;
-        let offset =
-            WOW_SECONDS * (TAU * self.wow).sin() + WOW_SECONDS * joined + FLUTTER_SECONDS * (TAU * self.flutter).sin();
+        let wow = WOW_SECONDS * (TAU * self.wow).sin() + WOW_SECONDS * joined;
+        let flutter = FLUTTER_SECONDS * (TAU * self.flutter).sin();
         self.wow = wrap(self.wow + WOW_HZ * self.step);
         self.flutter = wrap(self.flutter + FLUTTER_HZ * self.step);
         self.along += self.step;
@@ -282,7 +527,7 @@ impl Wobble {
             self.from = self.to;
             self.to = self.draw();
         }
-        offset
+        (wow, flutter)
     }
 }
 

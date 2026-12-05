@@ -1,5 +1,5 @@
-//! Delay (MT-DELAY-04): echoes in time with the music or in seconds, in three
-//! characters, that bounce between the sides.
+//! Delay (MT-DELAY-04): echoes in time with the music or in seconds, in four
+//! characters, with up to four taps, that bounce between the sides.
 //!
 //! Spec: `docs/design/delay-effect.md`. Explainer:
 //! `docs/learn/echoes-and-reverberation.md`. The loop's parts are plain
@@ -8,22 +8,25 @@
 //! Each side's loop reads its buffer before it writes. What it reads is the
 //! wet signal and, crossed by Spread, the repeat that feeds back. The write is
 //! the loop's input plus the feedback, through the mode's colour stage, then
-//! Tone, then the soft limit, so every buffer sample is at most 1 in size.
+//! Tone, then the soft limit, so every buffer sample is at most 2 in size.
 
 use crate::clock::{RATE_NAMES, rate_index, rate_seconds};
 use crate::mix::stereo_port;
 use loom_core::safety::DC_CUTOFF_HZ;
 use loom_core::{
     Centred, Channels, DisplayKind, DisplayRange, DisplaySpec, Module, ModuleConfig, ModuleDescriptor, ModuleRole,
-    Panel, PanelRead, ParamOptions, ParamSpec, PortIo, ProcessContext, Widget,
+    Panel, ParamOptions, ParamSpec, PortIo, ProcessContext, Widget,
 };
 use loom_core::{FillsRole, roles};
 use loom_dsp::delay::{Allpass, DelayLine};
-use loom_dsp::echo::{self, Heads, Move, Wobble};
+use loom_dsp::echo::{self, Heads, Move, Target, Wobble};
 use loom_dsp::filter::dc_blocker::DcBlocker;
 use loom_dsp::filter::{one_pole, svf};
 use loom_dsp::shaper;
 use loom_rt::Smoothed;
+
+use colour::Colour;
+use text::{readout_text, repeats_preview, spoken_line};
 
 /// The note lengths, from "1 bar" down: the Clock's list from its seventh
 /// name (delay-effect.md, rule 5).
@@ -35,19 +38,23 @@ const DOTTED_EIGHTH: f32 = 10.0;
 
 /// The modes, in the order they are built, so a later mode never moves an
 /// earlier one (delay-effect.md, Modes).
-const MODES: &[&str] = &["Clean", "Tape", "Diffuse"];
+const MODES: &[&str] = &["Clean", "Tape", "Diffuse", "Analog"];
 /// The mode numbers.
 const CLEAN: u32 = 0;
 /// Tape.
 const TAPE: u32 = 1;
 /// Diffuse.
 const DIFFUSE: u32 = 2;
-/// The modes that show Wobble.
-const WOBBLES: &[u32] = &[TAPE];
+/// Analog.
+const ANALOG: u32 = 3;
+/// The modes that show Wobble, and whose read it moves.
+const WOBBLES: &[u32] = &[TAPE, ANALOG];
 /// The modes that show Diffusion.
 const DIFFUSES: &[u32] = &[DIFFUSE];
 /// The modes that offer a choice of how a new time is reached.
 const CHANGES: &[u32] = &[CLEAN, DIFFUSE];
+/// The modes that play several taps (rule 26).
+const TAPPED: &[u32] = &[CLEAN, TAPE, DIFFUSE, ANALOG];
 /// Time mode Seconds.
 const SECONDS: &[u32] = &[0];
 /// Time mode Notes.
@@ -61,6 +68,8 @@ const HEADROOM_SECONDS: f64 = 0.004;
 const GLIDE_SECONDS: f64 = 0.1;
 /// Tape's glide: its inertia (rule 10).
 const TAPE_GLIDE_SECONDS: f64 = 0.25;
+/// Analog's read moves by this share of Tape's wow, with no flutter (rule 21).
+const ANALOG_WOW: f64 = 0.5;
 /// Wobble's depth reaches full at this time, so it never reaches the floor
 /// at short times (rule 20).
 const WOBBLE_FULL_SECONDS: f64 = 0.030;
@@ -72,30 +81,6 @@ const DIFFUSER_SECONDS: [f64; 4] = [0.0019, 0.0029, 0.0043, 0.0061];
 const RIGHT_LONGER: f64 = 1.07;
 /// The all-pass gain at 100% diffusion.
 const MOST_DIFFUSION: f32 = 0.7;
-
-/// Tape's loss low-pass, Hz.
-const TAPE_LOSS_HZ: f32 = 6_000.0;
-/// The loss's damping with nothing else in the loop: Q 0.5, so 6 dB down
-/// at its cutoff.
-const TAPE_LOSS_DAMPING: f32 = 2.0;
-
-/// The loss low-pass's damping at `sample_rate`, for a cutoff of `hz`.
-/// The saturation's two-sample average is part of the loss: at low levels
-/// it passes `cos(π f / f_s)` at f (Parker et al. 2016, section 4), so the
-/// filter's Q is raised by its inverse, and the two together are 6 dB down
-/// at the cutoff, as a Q of 0.5 alone is (delay-effect.md, rule 20). The
-/// low-pass of a Svf passes `1 / damping` at its cutoff.
-///
-/// The damping is never below `sqrt(2)`, Q 0.707, the most a 12 dB/octave
-/// low-pass takes with no peak. Below 24 kHz the full make-up would need
-/// more, and at 8 and 11.025 kHz, where the cutoff is held at 0.45 f_s, it
-/// would raise the Q to 3.2 and lift the saturation's harmonics near the
-/// cutoff by about 7 dB.
-fn tape_loss_damping(hz: f32, sample_rate: f32) -> f32 {
-    (TAPE_LOSS_DAMPING * (core::f32::consts::PI * hz / sample_rate).cos()).max(core::f32::consts::SQRT_2)
-}
-/// Tape's high-pass, Hz.
-const TAPE_RUMBLE_HZ: f32 = 40.0;
 
 /// Tone's low-pass at -1 and 0, and its high-pass at 0 and 1, in Hz (rule 18).
 const TONE_TOP_HZ: f32 = 20_000.0;
@@ -169,7 +154,7 @@ pub static DELAY: ModuleDescriptor = ModuleDescriptor {
     name: "Delay",
     category: "Effects",
     family: loom_core::Family::FiltersAndEffects,
-    description: "Echoes a sound in time with the music or in seconds, clean, like a tape, or smeared into a wash, and bounces the repeats between the sides.",
+    description: "Echoes a sound in time with the music or in seconds, clean, like a tape, smeared into a wash, or dark and rough like a chain of storage cells, and bounces the repeats between the sides.",
     inputs: &[stereo_port("in", "In", "The sound to echo.", Channels::Stereo)],
     outputs: &[stereo_port(
         "out",
@@ -228,7 +213,7 @@ pub static DELAY: ModuleDescriptor = ModuleDescriptor {
         percent(
             "wobble",
             "Wobble",
-            "How much the tape's speed drifts, bending the repeats' pitch.",
+            "How much the speed drifts, bending the repeats' pitch.",
             30.0,
             0.01,
         )
@@ -249,6 +234,18 @@ pub static DELAY: ModuleDescriptor = ModuleDescriptor {
             0.0,
         )
         .shown_when("mode", CHANGES),
+        ParamSpec {
+            name: "taps",
+            label: "Taps",
+            description: "How many echoes each repeat holds, spaced evenly across the time and each quieter than the last.",
+            min: 1.0,
+            max: 4.0,
+            default: 1.0,
+            unit: "",
+            options: ParamOptions::DEFAULT,
+        }
+        .integer()
+        .shown_when("mode", TAPPED),
         percent(
             "spread",
             "Spread",
@@ -295,9 +292,12 @@ pub static DELAY: ModuleDescriptor = ModuleDescriptor {
             Widget::knob(11, 8, "tone"),
             Widget::knob(16, 8, "wobble"),
             Widget::knob(21, 8, "diffusion"),
-            Widget::knob(6, 11, "spread"),
-            Widget::knob(11, 11, "mix"),
-            Widget::knob(16, 11, "output"),
+            // Where the first row is centred when it closes up, so the two
+            // rows' columns line up in the modes that show four knobs.
+            Widget::knob(3, 11, "taps"),
+            Widget::knob(8, 11, "spread"),
+            Widget::knob(13, 11, "mix"),
+            Widget::knob(18, 11, "output"),
         ],
     )
     .spoken(spoken_line),
@@ -326,146 +326,6 @@ pub static DELAY: ModuleDescriptor = ModuleDescriptor {
     roles: &[FillsRole::of(&roles::EFFECT)],
 };
 
-/// A time as the readout and the spoken line say it: whole milliseconds
-/// from 10 ms, one decimal below, and seconds with up to two decimals from
-/// 1 s: "375 ms", "1.4 ms", "1.5 s", "8 s" (delay-effect.md, Panel).
-fn time_text(seconds: f32) -> String {
-    if !seconds.is_finite() {
-        return "--".to_string();
-    }
-    let ms = seconds * 1000.0;
-    if ms.round() >= 1000.0 {
-        let text = format!("{seconds:.2}");
-        let text = text.trim_end_matches('0').trim_end_matches('.');
-        format!("{text} s")
-    } else if ms >= 9.95 {
-        format!("{ms:.0} ms")
-    } else {
-        format!("{ms:.1} ms")
-    }
-}
-
-/// The note a time-note value names.
-fn note_name(value: f32) -> &'static str {
-    NOTE_NAMES[(value.round().max(0.0) as usize).min(NOTE_NAMES.len() - 1)]
-}
-
-/// A note's name in spoken words: "1/8 dotted" is "a dotted eighth".
-fn note_words(name: &str) -> String {
-    let (length, kind) = match name.split_once(' ') {
-        Some((length, rest)) if length.contains('/') => (length, rest),
-        _ => (name, ""),
-    };
-    let length = match (length, name) {
-        ("1/2", _) => "half",
-        ("1/4", _) => "quarter",
-        ("1/8", _) => "eighth",
-        ("1/16", _) => "sixteenth",
-        ("1/32", _) => "thirty-second",
-        (_, bar) => {
-            return match bar.strip_prefix("1 bar").map(str::trim) {
-                Some("dotted") => "a dotted bar".to_string(),
-                Some("triplet") => "a bar triplet".to_string(),
-                _ => "1 bar".to_string(),
-            };
-        }
-    };
-    match kind {
-        "dotted" => format!("a dotted {length}"),
-        "triplet" => format!("{} {length} triplet", article(length)),
-        _ => format!("{} {length}", article(length)),
-    }
-}
-
-/// "an" before a vowel sound, else "a".
-fn article(word: &str) -> &'static str {
-    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
-        "an"
-    } else {
-        "a"
-    }
-}
-
-/// The readout: the time, with the note in Notes and "held at" when held
-/// (delay-effect.md, Panel).
-fn readout_text(read: &PanelRead<'_>) -> String {
-    let (time, held) = (read.displays[0], read.displays[1] >= 0.5);
-    let time = time_text(time);
-    let time = if held { format!("held at {time}") } else { time };
-    if read.params[Delay::TIME_MODE] >= 0.5 {
-        format!("{}, {time}", note_name(read.params[Delay::TIME_NOTE]))
-    } else {
-        time
-    }
-}
-
-/// The note a time in seconds is within 1% of at the tempo, if any.
-fn matching_note(seconds: f64, tempo: f64, beats_per_bar: f64) -> Option<&'static str> {
-    (0..NOTE_NAMES.len())
-        .map(|i| (i, rate_seconds(NOTES_FROM + i, tempo, beats_per_bar)))
-        .find_map(|(i, note)| ((seconds - note).abs() <= 0.01 * note).then_some(NOTE_NAMES[i]))
-}
-
-/// The tile's spoken line, until its face is built (delay-effect.md, The
-/// Taps face): "Delay, Tape. 375 ms, a dotted eighth. Feedback 50%, 10
-/// echoes above minus 60 dB."
-fn spoken_line(read: &PanelRead<'_>) -> String {
-    let params = read.params;
-    let mode = (params[Delay::MODE].round().max(0.0) as usize).min(MODES.len() - 1);
-    let (seconds, held) = (read.displays[0], read.displays[1] >= 0.5);
-    let note = if params[Delay::TIME_MODE] >= 0.5 {
-        Some(note_name(params[Delay::TIME_NOTE]))
-    } else {
-        matching_note(f64::from(seconds), read.tempo, read.beats_per_bar)
-    };
-    let time = time_text(seconds);
-    let time = match (held, note) {
-        (true, Some(note)) => format!("Held at {time}, {}", note_words(note)),
-        (true, None) => format!("Held at {time}"),
-        (false, Some(note)) => format!("{time}, {}", note_words(note)),
-        (false, None) => time,
-    };
-    let feedback = params[Delay::FEEDBACK].clamp(0.0, 100.0);
-    let shown = feedback.round();
-    let share = f64::from(feedback) / 100.0;
-    // The ends follow the percent said, so the words and the figure agree.
-    let echoes = if shown <= 0.0 {
-        "1 echo".to_string()
-    } else if shown >= 100.0 {
-        // They hold only at exactly 100%, as Tone is "Flat" only at exactly
-        // 0: at 99.6% the figure says 100, but the repeats still fade.
-        let holds = feedback == 100.0 && mode as u32 != TAPE && params[Delay::TONE] == 0.0;
-        if holds { "repeats hold" } else { "repeats fade slowly" }.to_string()
-    } else {
-        // Counting the first echo as k = 0, echo k is at share^k, above -60 dB
-        // while k < ln(0.001) / ln(share). One exactly at -60 dB is not above it.
-        let count = ((0.001_f64.ln() / share.ln() - 1e-9).ceil() as u32).max(1);
-        let noun = if count == 1 { "echo" } else { "echoes" };
-        format!("{count} {noun} above minus 60 dB")
-    };
-    format!("Delay, {}. {time}. Feedback {shown}%, {echoes}.", MODES[mode])
-}
-
-/// The shape preview: a row of peaks, each the last times the feedback, so
-/// the repeats fade as they do. It is decoration: the controls and the
-/// spoken line say the same in words.
-fn repeats_preview(params: &[f32], x: f32, _sample_rate: f32) -> f32 {
-    const PEAKS: usize = 7;
-    const HALF_WIDTH: f32 = 0.03;
-    let feedback = (params[Delay::FEEDBACK] / 100.0).clamp(0.0, 1.0);
-    let mut level = 0.9;
-    let mut y: f32 = 0.0;
-    for k in 1..=PEAKS {
-        let place = k as f32 / (PEAKS + 1) as f32;
-        let near = 1.0 - (x - place).abs() / HALF_WIDTH;
-        if near > 0.0 {
-            y = y.max(level * near);
-        }
-        level *= feedback;
-    }
-    y
-}
-
 /// The parts of one side that hold memory: its buffer and Diffuse's
 /// all-passes. Copied with `copy_from`, which never allocates.
 struct Memory {
@@ -485,6 +345,9 @@ struct Side {
     shaper: shaper::Tanh,
     /// Takes the offset out of the loop's input (rule 14).
     dc: DcBlocker,
+    /// Analog's two low-pass sections and its 20 Hz high-pass (rule 21).
+    chain_filters: [svf::Svf; 2],
+    chain_rumble: one_pole::OnePole,
     /// Diffuse's all-pass lengths, prime numbers of samples.
     lengths: [usize; 4],
     /// Their sum: how much sooner Diffuse reads.
@@ -499,13 +362,6 @@ struct Frame {
     diffusion_gain: f32,
 }
 
-/// The colour stages: what each mode does on the write.
-#[derive(Clone, Copy)]
-struct Colour {
-    loss: svf::Coefficients,
-    rumble: one_pole::Coefficients,
-}
-
 /// State for `loom.fx.delay`.
 struct Delay {
     rate: f64,
@@ -517,9 +373,6 @@ struct Delay {
     /// runs, with the frames into that fade.
     mode: u32,
     leaving: Option<(u32, u32)>,
-    /// True after a change of where the head reads (Diffuse in or out), until
-    /// the heads have started to fade there.
-    refade: bool,
     /// True after a reset: the heads go straight to the first time.
     settle: bool,
     mode_value: f32,
@@ -527,6 +380,7 @@ struct Delay {
     time: f32,
     time_note: f32,
     change: f32,
+    taps: f32,
     feedback: Smoothed,
     tone: Smoothed,
     wobble: Smoothed,
@@ -537,6 +391,9 @@ struct Delay {
     /// How much wobble reaches the read, gliding as the tape does.
     wobble_amount: Smoothed,
     last_tone: f32,
+    /// Analog's loop cutoff now, in Hz: its filters' settings change only
+    /// when the clock moves it by more than 0.1% (rule 21).
+    chain_hz: f32,
     tone_coefficients: svf::Coefficients,
     /// The time the echoes are moving to, in seconds, and whether it is held.
     shown_time: f32,
@@ -555,6 +412,7 @@ impl Delay {
     const WOBBLE: usize = DELAY.param_index("wobble").unwrap();
     const DIFFUSION: usize = DELAY.param_index("diffusion").unwrap();
     const CHANGE: usize = DELAY.param_index("change").unwrap();
+    const TAPS: usize = DELAY.param_index("taps").unwrap();
     const SPREAD: usize = DELAY.param_index("spread").unwrap();
     const MIX: usize = DELAY.param_index("mix").unwrap();
     const OUTPUT: usize = DELAY.param_index("output").unwrap();
@@ -580,6 +438,8 @@ impl Delay {
                 rumble: one_pole::OnePole::new(),
                 shaper: shaper::Tanh::new(),
                 dc: DcBlocker::new(DC_CUTOFF_HZ, sample_rate),
+                chain_filters: [svf::Svf::new(); 2],
+                chain_rumble: one_pole::OnePole::new(),
                 lengths,
                 chain: lengths.iter().sum::<usize>() as f64,
             }
@@ -588,29 +448,21 @@ impl Delay {
             line: DelayLine::new((MOST_SECONDS + HEADROOM_SECONDS) as f32, sample_rate),
             diffusers: core::array::from_fn(|_| Allpass::new(0.01, sample_rate)),
         };
-        let nyquist_safe = |hz: f32| hz.min(0.45 * sample_rate);
         Self {
             rate,
             sample_rate,
             memory: [memory(), memory()],
             sides: [side(0), side(1)],
-            colour: Colour {
-                loss: svf::Coefficients::new(
-                    nyquist_safe(TAPE_LOSS_HZ),
-                    tape_loss_damping(nyquist_safe(TAPE_LOSS_HZ), sample_rate),
-                    sample_rate,
-                ),
-                rumble: one_pole::Coefficients::new(TAPE_RUMBLE_HZ, sample_rate),
-            },
+            colour: Colour::new(sample_rate),
             mode: CLEAN,
             leaving: None,
-            refade: false,
             settle: true,
             mode_value: params[Self::MODE].default,
             time_mode: params[Self::TIME_MODE].default,
             time: params[Self::TIME].default,
             time_note: params[Self::TIME_NOTE].default,
             change: params[Self::CHANGE].default,
+            taps: params[Self::TAPS].default,
             feedback: smoothed(Self::FEEDBACK),
             tone: smoothed(Self::TONE),
             wobble: smoothed(Self::WOBBLE),
@@ -620,6 +472,7 @@ impl Delay {
             output: smoothed(Self::OUTPUT),
             wobble_amount: Smoothed::new(0.0, sample_rate, TAPE_GLIDE_SECONDS as f32),
             last_tone: f32::NAN,
+            chain_hz: f32::NAN,
             tone_coefficients: svf::Coefficients::new(1_000.0, TONE_DAMPING, sample_rate),
             shown_time: params[Self::TIME].default,
             held: false,
@@ -642,15 +495,16 @@ impl Delay {
         svf::Coefficients::new(hz.min(0.45 * self.sample_rate), TONE_DAMPING, self.sample_rate)
     }
 
-    /// The time the echoes move to, in whole samples, the shortest time the
-    /// mode allows, and whether a limit holds it (rules 5 to 9).
-    fn target(&self, seconds: f64, mode: u32) -> (f64, bool) {
+    /// The time the echoes move to, in whole samples, and whether a limit
+    /// holds it (rules 5 to 9). The shortest time is the mode's floor times
+    /// the taps, so the first tap still reads at the floor (rule 26).
+    fn target(&self, seconds: f64, mode: u32, taps: usize) -> (f64, bool) {
         let requested = (seconds * self.rate).round();
         let floor = if mode == DIFFUSE {
             self.sides[1].chain + 2.0
         } else {
             2.0
-        };
+        } * taps as f64;
         let most = (MOST_SECONDS * self.rate).round();
         let total = if requested.is_nan() {
             floor
@@ -660,44 +514,13 @@ impl Delay {
         (total, total != requested)
     }
 
-    /// One side's colour stage for `mode` (rules 19 and 20).
-    fn colour(colour: Colour, side: &mut Side, memory: &mut Memory, mode: u32, x: f32, frame: &Frame) -> f32 {
-        match mode {
-            TAPE => {
-                let lost = side.loss.tick(side.shaper.tick(x), colour.loss).low;
-                side.rumble.tick(lost, colour.rumble).high
-            }
-            DIFFUSE => {
-                let mut y = x;
-                for (diffuser, &length) in memory.diffusers.iter_mut().zip(&side.lengths) {
-                    y = diffuser.tick(y, length as f64, frame.diffusion_gain);
-                }
-                y
-            }
-            _ => x,
-        }
-    }
-
-    /// Clears one mode's colour stage on both sides, before it comes in.
-    fn clear_colour(&mut self, mode: u32) {
-        for (side, memory) in self.sides.iter_mut().zip(&mut self.memory) {
-            match mode {
-                TAPE => {
-                    side.shaper.reset();
-                    side.loss.reset();
-                    side.rumble.reset();
-                }
-                DIFFUSE => memory.diffusers.iter_mut().for_each(Allpass::reset),
-                _ => {}
-            }
-        }
-    }
-
     /// Moves to a new mode: the incoming colour stage is cleared and fades in
     /// over 30 ms (rule 28). A change during a blend goes on from the blend's
-    /// level, so it does not step. Leaving Tape keeps the head where its wobble put
-    /// it, so the read does not jump.
-    fn change_mode(&mut self, to: u32, wobble_offset: [f64; 2]) {
+    /// level, so it does not step. Leaving Tape or Analog keeps every tap
+    /// where its wobble put it, each set of taps by its own offset, and lets
+    /// a running fade go on, so the read does not jump. Says whether it did:
+    /// the wobble then starts again from 0, on this frame too.
+    fn change_mode(&mut self, to: u32, parts: [(f64, f64); 2], amount: f32) -> bool {
         let from = self.mode;
         let length = self.sides[0].heads.fade_length();
         self.leaving = match self.leaving {
@@ -719,17 +542,44 @@ impl Delay {
                 Some((from, 0))
             }
         };
-        if from == TAPE {
-            for (side, offset) in self.sides.iter_mut().zip(wobble_offset) {
-                side.heads.settle(side.heads.delay() + offset);
-            }
-            self.wobble_amount.reset(0.0);
-        }
-        if from == DIFFUSE || to == DIFFUSE {
-            self.refade = true;
-        }
         self.mode = to;
+        if !WOBBLES.contains(&from) {
+            return false;
+        }
+        let rate = self.rate;
+        for (side, part) in self.sides.iter_mut().zip(parts) {
+            side.heads.move_by(|taps| set_offset(from, part, amount, taps, rate));
+        }
+        self.wobble_amount.reset(0.0);
+        true
     }
+}
+
+/// How deep the wobble goes for taps whose last is `last` samples away, of
+/// `count`: full when the first tap is 30 ms away or more, and less below
+/// that, so no tap reads closer than the floor (rules 20 and 26).
+fn wobble_depth(last: f64, count: usize, rate: f64) -> f32 {
+    ((last / count as f64 / rate) / WOBBLE_FULL_SECONDS).min(1.0) as f32
+}
+
+/// How far `mode`'s wobble moves the read, in samples, for this frame's
+/// `(wow, flutter)` in seconds and the wobble `amount`: Tape by the wow and
+/// the flutter, Analog by half the wow and no flutter (rules 20 and 21).
+/// Other modes do not move it.
+fn wobble_offset(mode: u32, (wow, flutter): (f64, f64), amount: f64, rate: f64) -> f64 {
+    match mode {
+        TAPE => (wow + flutter) * amount * rate,
+        ANALOG => ANALOG_WOW * wow * amount * rate,
+        _ => 0.0,
+    }
+}
+
+/// The wobble offset of one set of taps: the amount is held at that set's
+/// own depth, so while taps fade each set moves by its own first tap's
+/// depth, and the change of depth falls inside the fade (rule 26).
+fn set_offset(mode: u32, part: (f64, f64), amount: f32, taps: &echo::Taps, rate: f64) -> f64 {
+    let depth = wobble_depth(taps.last(), taps.count(), rate);
+    wobble_offset(mode, part, f64::from(amount.min(depth)), rate)
 }
 
 /// A feedback product below this is 0, so a fading tail never ends in
@@ -759,7 +609,6 @@ impl Module for Delay {
         self.sides = other.sides;
         self.mode = other.mode;
         self.leaving = other.leaving;
-        self.refade = other.refade;
         self.settle = other.settle;
         self.feedback = other.feedback;
         self.tone = other.tone;
@@ -771,6 +620,8 @@ impl Module for Delay {
         self.wobble_amount = other.wobble_amount;
         self.shown_time = other.shown_time;
         self.held = other.held;
+        self.colour = other.colour;
+        self.chain_hz = other.chain_hz;
         true
     }
 
@@ -789,13 +640,13 @@ impl Module for Delay {
             io.param(Self::DIFFUSION),
         );
         let (spread_p, mix_p, output_p) = (io.param(Self::SPREAD), io.param(Self::MIX), io.param(Self::OUTPUT));
+        let taps_p = io.param(Self::TAPS);
         let transport = ctx.transport();
         let (tempo, beats_per_bar) = (transport.tempo(), transport.beats_per_bar());
         let [left_in, right_in] = io.stereo_input(Self::IN);
         let frames = left_in.len();
         let [left_out, right_out] = io.stereo_output(Self::OUT);
         let most_read = (MOST_SECONDS + HEADROOM_SECONDS) * self.rate;
-        let colour = self.colour;
         for i in 0..frames {
             // Settings for this frame.
             let mode = Self::mode_of(mode_p.at_or(i, self.mode_value));
@@ -807,6 +658,11 @@ impl Module for Delay {
                 f64::from(time_p.at_or(i, self.time))
             };
             let glide = change_p.at_or(i, self.change) >= 0.5;
+            let taps = if TAPPED.contains(&mode) {
+                (taps_p.at_or(i, self.taps).round().clamp(1.0, echo::MOST_TAPS as f32)) as usize
+            } else {
+                1
+            };
             let feedback = (feedback_p.at_or(i, self.feedback.tick()) / 100.0).clamp(0.0, 1.0);
             let tone = tone_p.at_or(i, self.tone.tick()).clamp(-1.0, 1.0);
             let wobble = (wobble_p.at_or(i, self.wobble.tick()) / 100.0).clamp(0.0, 1.0);
@@ -816,18 +672,20 @@ impl Module for Delay {
             let gain = loom_dsp::decibels::db_to_gain(output_p.at_or(i, self.output.tick()));
 
             // The time the heads move to.
-            let (total, held) = self.target(seconds, mode);
+            let (total, held) = self.target(seconds, mode, taps);
 
-            // Tape's wobble reaches full depth at 30 ms (rule 20). Its amount
-            // glides over 250 ms but never passes the depth, and on the frame
-            // the heads settle it starts at the depth for that time.
-            let glided = if self.settle {
-                total
+            // The wobble reaches full depth when the first tap is 30 ms away
+            // (rules 20 and 26). Its amount glides over 250 ms toward the
+            // depth of the taps the heads move to, and on the frame the heads
+            // settle it starts there. Each set of taps then holds it at its
+            // own depth.
+            let depth = if self.settle {
+                wobble_depth(total, taps, self.rate)
             } else {
-                self.sides[0].heads.delay()
+                let to = self.sides[0].heads.moving_to();
+                wobble_depth(to.last(), to.count(), self.rate)
             };
-            let depth = ((glided / self.rate) / WOBBLE_FULL_SECONDS).min(1.0) as f32;
-            let wanted = if mode == TAPE { wobble * depth } else { 0.0 };
+            let wanted = if WOBBLES.contains(&mode) { wobble * depth } else { 0.0 };
             if self.settle {
                 self.wobble_amount.reset(wanted);
             } else {
@@ -835,13 +693,14 @@ impl Module for Delay {
             }
             // Each side's wobble moves on every frame, so it is the same at
             // any block size.
-            let wobble_offsets = [self.sides[0].wobble.tick(), self.sides[1].wobble.tick()];
-            let amount = f64::from(self.wobble_amount.tick().min(depth));
-            let offsets = wobble_offsets.map(|offset| offset * amount * self.rate);
-
-            if mode != self.mode {
-                self.change_mode(mode, offsets);
+            let parts = [self.sides[0].wobble.tick_parts(), self.sides[1].wobble.tick_parts()];
+            let mut amount = self.wobble_amount.tick();
+            if mode != self.mode && self.change_mode(mode, parts, amount) {
+                // The taps now sit where the old mode's wobble put them.
+                amount = 0.0;
             }
+            self.follow_the_clock(total);
+            let colour = self.colour;
             if tone != self.last_tone {
                 self.last_tone = tone;
                 self.tone_coefficients = self.tone_coefficients(tone);
@@ -855,42 +714,58 @@ impl Module for Delay {
             // How the heads move to the time.
             self.shown_time = (total / self.rate) as f32;
             self.held = held;
-            let how = if self.refade {
-                Move::Fade
-            } else if mode == TAPE {
+            // A change of where the heads read, such as Diffuse's shorter
+            // read, is a fade whatever this says (rule 28).
+            let how = if mode == TAPE {
                 Move::Glide(TAPE_GLIDE_SECONDS)
-            } else if glide {
+            } else if mode == ANALOG || glide {
                 Move::Glide(GLIDE_SECONDS)
             } else {
                 Move::Fade
             };
 
-            // Read both sides before either writes.
+            // Read both sides before either writes. The wet signal is every
+            // tap at its level; the loop takes the last tap at full level
+            // (rule 26).
             let mut wet = [0.0f32; 2];
-            let mut started = true;
+            let mut last = [0.0f32; 2];
             for s in 0..2 {
                 let side = &mut self.sides[s];
-                let shift = if mode == DIFFUSE { side.chain } else { 0.0 };
-                let target = total - shift;
+                let target = Target {
+                    time: total,
+                    taps,
+                    shift: if mode == DIFFUSE { side.chain } else { 0.0 },
+                };
                 if self.settle {
                     side.heads.settle(target);
                 }
                 let now = side.heads.tick(target, how);
-                started &= side.heads.is_fading() || side.heads.delay() == target;
                 let line = &self.memory[s].line;
-                let offset = if mode == TAPE { offsets[s] } else { 0.0 };
-                let read = |delay: f64| line.read((delay + offset).clamp(2.0, most_read));
-                wet[s] = if now.level == 0.0 {
-                    read(now.old)
+                let (part, rate) = (parts[s], self.rate);
+                let play = |taps: &echo::Taps| {
+                    let offset = set_offset(mode, part, amount, taps, rate);
+                    let read = |delay: f64| line.read((delay + offset).clamp(2.0, most_read));
+                    let count = taps.count();
+                    // -0.0 adds nothing, even to -0.0, so one tap is its read.
+                    let mut sum = -0.0;
+                    let mut fed = 0.0;
+                    for (k, &delay) in taps.used().iter().enumerate() {
+                        fed = read(delay);
+                        sum += (count - k) as f32 / count as f32 * fed;
+                    }
+                    (sum, fed)
+                };
+                (wet[s], last[s]) = if now.level == 0.0 {
+                    play(&now.old)
                 } else {
-                    let (old, new) = (read(now.old), read(now.new));
-                    old + now.level * (new - old)
+                    let ((old, old_last), (new, new_last)) = (play(&now.old), play(&now.new));
+                    (
+                        old + now.level * (new - old),
+                        old_last + now.level * (new_last - old_last),
+                    )
                 };
             }
             self.settle = false;
-            if self.refade && started {
-                self.refade = false;
-            }
             // The loop's input and the crossed repeats (rule 27).
             let x = [loom_dsp::guard(left_in[i]), loom_dsp::guard(right_in[i])];
             // The loop takes the input with its offset removed (rule 14).
@@ -900,8 +775,8 @@ impl Module for Delay {
                 (1.0 - spread) * ac[1],
             ];
             let crossed = [
-                (1.0 - spread) * wet[0] + spread * wet[1],
-                (1.0 - spread) * wet[1] + spread * wet[0],
+                (1.0 - spread) * last[0] + spread * last[1],
+                (1.0 - spread) * last[1] + spread * last[0],
             ];
             let fading = self.leaving.map(|(from, n)| {
                 let length = self.sides[0].heads.fade_length();
@@ -957,6 +832,7 @@ impl Module for Delay {
             Self::TIME => self.time = value,
             Self::TIME_NOTE => self.time_note = value,
             Self::CHANGE => self.change = value,
+            Self::TAPS => self.taps = value,
             Self::FEEDBACK => self.feedback.set_target(value),
             Self::TONE => self.tone.set_target(value),
             Self::WOBBLE => self.wobble.set_target(value),
@@ -995,10 +871,12 @@ impl Module for Delay {
             side.rumble.reset();
             side.shaper.reset();
             side.dc.reset();
+            side.chain_filters.iter_mut().for_each(svf::Svf::reset);
+            side.chain_rumble.reset();
         }
         self.mode = Self::mode_of(self.mode_value);
         self.leaving = None;
-        self.refade = false;
+        self.chain_hz = f32::NAN;
         self.settle = true;
         for smoothed in [
             &mut self.feedback,
@@ -1020,6 +898,9 @@ impl Module for Delay {
         values[1] = if self.held { 1.0 } else { 0.0 };
     }
 }
+
+mod colour;
+mod text;
 
 #[cfg(test)]
 mod tests;

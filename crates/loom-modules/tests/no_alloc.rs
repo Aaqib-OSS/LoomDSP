@@ -499,10 +499,11 @@ fn the_delay_never_allocates_while_the_tempo_moves() {
     for i in 0..180usize {
         // Control thread: allocation allowed here.
         let c = &mut parts.controller;
-        c.set_param_named(delay, "mode", (i / 60) as f32).unwrap();
+        c.set_param_named(delay, "mode", (i / 45) as f32).unwrap();
         c.set_param_named(delay, "time_mode", (i / 30 % 2) as f32).unwrap();
         c.set_param_named(delay, "time_note", (i % 17) as f32).unwrap();
         c.set_param_named(delay, "change", (i / 15 % 2) as f32).unwrap();
+        c.set_param_named(delay, "taps", 1.0 + (i % 4) as f32).unwrap();
         c.set_param_named(delay, "time", 0.001 + (i % 9) as f32 * 0.9).unwrap();
         c.set_param_named(delay, "tone", (i % 5) as f32 * 0.5 - 1.0).unwrap();
         c.set_param_named(delay, "wobble", (i % 3) as f32 * 50.0).unwrap();
