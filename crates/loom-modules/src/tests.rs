@@ -42,6 +42,10 @@ fn panels_follow_the_spec() {
         ("loom.pitch.scale", "root6"),
         ("loom.pitch.scale", "root7"),
         ("loom.pitch.scale", "root8"),
+        // Chord's scale setting and root are in the inspector (p2-modules.md,
+        // Chord, Panel).
+        ("loom.note.chord", "scale"),
+        ("loom.note.chord", "root"),
     ];
     for descriptor in super::ALL {
         // The modules the editor and the flattener add have no panel: they
@@ -151,6 +155,8 @@ fn panels_follow_the_spec() {
                 ("loom.pitch.scale", "mode"),
                 ("loom.pitch.quantise", "mode"),
                 ("loom.pitch.quantise", "scale"),
+                ("loom.note.chord", "read"),
+                ("loom.note.chord", "mode"),
             ];
             if non_knob.contains(&(descriptor.id, param.name)) {
                 assert!(
@@ -169,6 +175,7 @@ fn panels_follow_the_spec() {
             use loom_core::WidgetKind::{Fader, Number, Range};
             let moved = match (descriptor.id, param.name) {
                 ("loom.midi.note", "voices")
+                | ("loom.note.chord", "voices")
                 | ("loom.voice.assign", "voices" | "unison")
                 | ("loom.clock.transport", "tempo")
                 | ("loom.gate.euclid", "steps" | "hits" | "rotation")
@@ -201,7 +208,7 @@ fn panels_follow_the_spec() {
             .map(|w| w.bind())
             .collect();
         let expected: &[&str] = match descriptor.id {
-            "loom.midi.note" | "loom.voice.assign" => &["gate"],
+            "loom.midi.note" | "loom.voice.assign" | "loom.note.chord" => &["gate"],
             "loom.io.audio-in" => &["active"],
             "loom.env.envelope" => &["level"],
             "loom.logic.memory" => &["state"],

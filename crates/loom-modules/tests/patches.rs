@@ -128,6 +128,10 @@ fn performance(patch: &Path) -> (usize, &'static [Note]) {
         // the key change, in bar 2, is checked by the engine tests in
         // `tests/quantise.rs`, not by this render.
         Some("wandering-in-key") => (38_400, &[]),
+        // 0.8 s holds the first chord as its envelopes rise. The chord
+        // changes, one a bar, are checked by the library item's test in
+        // `tests/chord.rs`, not by this render.
+        Some("chord-sequencer") => (38_400, &[]),
         // 1.2 s holds the first pluck and the hall ringing under the walk's
         // second step, a beat (0.6 s at 100 BPM) later.
         Some("hall-pluck") => (57_600, &[]),
