@@ -104,6 +104,98 @@ impl CanvasInput {
 }
 
 impl CanvasModel<'_> {
+    /// What the grid `widget` on `module` asks for while it is a grid with
+    /// chord lists whose one lane draws no entry: "Pick a root for step N",
+    /// N its selected cell's, and where it says it, the empty row under its
+    /// cells. The row is `None` while the scrollbar uses it, and the
+    /// caption row says it then. `None` for any other grid.
+    fn chord_prompt(&self, module: u32, widget: usize) -> Option<(String, Option<Rect>)> {
+        let (view, place, data) = self.grid_parts(module, widget)?;
+        if !(view.picker && view.lanes.len() == 1 && data.chords_empty(0)) {
+            return None;
+        }
+        let (_, step) = self.selected_cell(module, widget, data).unwrap_or((0, 0));
+        let row = view.bar_row(place.origin).filter(|_| !view.can_scroll(data));
+        Some((crate::data_view::chord_prompt(step), row))
+    }
+
+    /// Paints the prompt of each grid with chord lists whose lane is empty
+    /// in the empty row under its cells, centred, in the caption's colour
+    /// (p2-modules.md, The chord picker).
+    fn paint_chord_prompt(
+        &self,
+        module: &crate::scene::ModuleView,
+        zoom: f32,
+        label_px: f32,
+        clip: Rect,
+        to_screen: &dyn Fn(Point) -> Point,
+        painter: &mut dyn TextPainter,
+    ) {
+        for (index, widget) in module.panel.widgets.iter().enumerate() {
+            if !matches!(&widget.kind, WidgetViewKind::Grid(view) if view.picker) {
+                continue;
+            }
+            let Some((prompt, Some(row))) = self.chord_prompt(module.id, index) else {
+                continue;
+            };
+            painter.text(&one_line(
+                &prompt,
+                label_px,
+                row.width * zoom,
+                Align::Center,
+                to_screen(row.center()),
+                self.style.surfaces.text_dim,
+                clip,
+            ));
+        }
+    }
+
+    /// Paints each chord cell's text in view, centred on the cell in tile
+    /// colour, dark on the filled cell: the chord's symbol where it fits
+    /// the room every cell shares, else its root alone where it fits,
+    /// else nothing, never cut (panel-widgets.md, Step grid, Cells). At Full only: at the Reduced
+    /// step the hover text and a screen reader still give it.
+    fn paint_chord_text(
+        &self,
+        module: &crate::scene::ModuleView,
+        zoom: f32,
+        label_px: f32,
+        clip: Rect,
+        to_screen: &dyn Fn(Point) -> Point,
+        painter: &mut dyn TextPainter,
+    ) {
+        // The mark keeps its width on screen, so the room follows the zoom.
+        let room = crate::data_view::chord_text_room(self.style, 1.0 / zoom);
+        for (index, widget) in module.panel.widgets.iter().enumerate() {
+            if !matches!(widget.kind, WidgetViewKind::Grid(_)) {
+                continue;
+            }
+            let Some((view, place, data)) = self.grid_parts(module.id, index) else {
+                continue;
+            };
+            for (lane, marks) in data.chord_marks.iter().enumerate() {
+                if view.lanes.get(lane).map(|lane| lane.form) != Some(crate::LaneForm::Chords) {
+                    continue;
+                }
+                for step in view.in_view(place, data, lane) {
+                    let Some(text) = marks.get(step).and_then(|mark| mark.text(room)) else {
+                        continue;
+                    };
+                    let centre = view.cell_rect(place, lane, step).center();
+                    painter.text(&one_line(
+                        text,
+                        label_px,
+                        room * zoom,
+                        Align::Center,
+                        to_screen(centre),
+                        self.style.surfaces.tile,
+                        clip,
+                    ));
+                }
+            }
+        }
+    }
+
     /// Paints a tile's faces' words (module-faces.md): the legend's
     /// names under the curve (H3); the readouts under that (G8); and, for a face
     /// under its minimum size, its spoken line as text, cut from the end.
@@ -569,6 +661,26 @@ impl CanvasModel<'_> {
                         (label_px, self.style.surfaces.canvas, Weight::Regular)
                     }
                     TextKind::Option(..) => (label_px, self.style.surfaces.text, Weight::Regular),
+                    // A grid with chord lists and nothing in its lane asks
+                    // for a root in its caption row while the scrollbar
+                    // uses the row under its cells.
+                    TextKind::Caption(widget)
+                        if self
+                            .chord_prompt(module.id, widget)
+                            .is_some_and(|(_, row)| row.is_none()) =>
+                    {
+                        let prompt = self.chord_prompt(module.id, widget).map(|(prompt, _)| prompt);
+                        painter.text(&one_line(
+                            prompt.as_deref().unwrap_or_default(),
+                            label_px,
+                            item.width * zoom,
+                            item.align,
+                            to_screen(item.anchor),
+                            self.style.surfaces.text_dim,
+                            clip,
+                        ));
+                        return;
+                    }
                     // A button's label is on its face: light on the off
                     // face, dark on the orange face while on.
                     TextKind::Caption(widget)
@@ -612,9 +724,13 @@ impl CanvasModel<'_> {
                     weight,
                 ));
             });
+            if step != Detail::HeaderAndJacks {
+                self.paint_chord_prompt(module, zoom, label_px, clip, &to_screen, painter);
+            }
             // A face's words are part of its Full picture; at Reduced it
             // draws its main mark only (panel-widgets.md, rule 9).
             if step == Detail::Full {
+                self.paint_chord_text(module, zoom, label_px, clip, &to_screen, painter);
                 self.paint_face_text(state, module, values, zoom, label_px, clip, &to_screen, painter);
                 self.paint_corner_marks(state, module, zoom, label_px, clip, &to_screen, painter);
             }
@@ -663,6 +779,17 @@ impl CanvasModel<'_> {
     /// The text in a widget's box: a select list's choice, or the value text.
     fn box_text<'t>(&self, values: &'t PanelValues, module: &'t crate::scene::ModuleView, widget: usize) -> &'t str {
         match module.panel.widgets.get(widget).map(|w| &w.kind) {
+            // An app list shows the text the app gives it: a read-only
+            // list's reason, or a spelling its choices do not hold ("A#"),
+            // which no choice's name gives (panel-widgets.md, App list).
+            Some(WidgetViewKind::Select { app: Some(_), options }) => values
+                .get(module.id, widget)
+                .map(|v| v.text.as_str())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| {
+                    let chosen = values.position(module.id, widget).round().max(0.0) as usize;
+                    options.get(chosen).map_or("", String::as_str)
+                }),
             Some(WidgetViewKind::Select { options, .. }) => {
                 let chosen = values.position(module.id, widget).round().max(0.0) as usize;
                 options.get(chosen).map_or("", String::as_str)

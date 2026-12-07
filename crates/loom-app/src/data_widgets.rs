@@ -66,6 +66,10 @@ pub(crate) fn grid_view(d: &ModuleDescriptor, widget: &Widget, spec: &GridSpec) 
             .collect(),
         across: spec.across,
         scrolls: d.grid_scrolls(widget),
+        picker: d.panel.widgets.iter().any(|w| {
+            w.picks_chord()
+                .is_some_and(|(slot, _)| Some(slot) == widget.data_slot())
+        }),
     }
 }
 
@@ -139,16 +143,51 @@ impl Shown {
         })
     }
 
-    /// Each chord lane's entries in `words`, one for each drawn step, `None`
-    /// where the step holds no entry; empty for a lane of another kind.
-    fn chords(&self, words: fn(&loom_core::ChordEntry) -> String) -> Vec<Vec<Option<String>>> {
+    /// Each chord lane's cells as they draw, one for each drawn step: a
+    /// chord with its symbol, a Rest, a tie where an empty cell goes on with
+    /// a chord, or an empty cell that plays nothing, over the lane's drawn
+    /// length; empty for a lane of another kind.
+    fn chord_marks(&self) -> Vec<Vec<loom_canvas::ChordMark>> {
+        use loom_canvas::ChordMark;
         self.lengths
             .iter()
             .zip(self.kinds)
             .enumerate()
             .map(|(lane, (&length, kind))| match kind {
                 LaneKind::Chords => (0..length)
-                    .map(|step| self.pattern.chord(lane, step).map(|entry| words(&entry)))
+                    .map(|step| match self.pattern.chord(lane, step) {
+                        Some(loom_core::ChordEntry::Rest) => ChordMark::Rest,
+                        Some(loom_core::ChordEntry::Chord(chord)) if !chord.is_unknown() => {
+                            match crate::chord_words::cell_symbol(&chord) {
+                                Some((symbol, root)) => ChordMark::Chord { symbol, root },
+                                None => ChordMark::Empty,
+                            }
+                        }
+                        // An empty cell, and a chord this build does not
+                        // know, which plays as one, show what plays.
+                        _ => match self.pattern.chord_entry_at(lane, step, length) {
+                            Some(loom_core::ChordEntry::Chord(_)) => ChordMark::Tie,
+                            _ => ChordMark::Empty,
+                        },
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Each chord lane's cells in words of `form`, one for each drawn step:
+    /// its entry, or what an empty cell plays, worked out over the lane's
+    /// drawn length, the base `steps` value ([`crate::chord_words::cell_words`]);
+    /// empty for a lane of another kind.
+    fn chords(&self, form: crate::chord_words::Form) -> Vec<Vec<Option<String>>> {
+        self.lengths
+            .iter()
+            .zip(self.kinds)
+            .enumerate()
+            .map(|(lane, (&length, kind))| match kind {
+                LaneKind::Chords => (0..length)
+                    .map(|step| Some(crate::chord_words::cell_words(&self.pattern, lane, step, length, form)))
                     .collect(),
                 _ => Vec::new(),
             })
@@ -196,7 +235,8 @@ pub(crate) fn grid_data(node: &Node, widget: &Widget, spec: &GridSpec, newest: O
     GridData {
         steps: vec![shown.steps; shown.lengths.len().min(shown.kinds.len())],
         lanes,
-        chords: shown.chords(crate::chord_words::entry_words),
+        chords: shown.chords(crate::chord_words::Form::Written),
+        chord_marks: shown.chord_marks(),
         // The Value view: `DataWidgets::refresh` gives the grid's own.
         shows: loom_canvas::GridAttribute::Value,
     }
@@ -210,8 +250,7 @@ fn spoken_chords(
     spec: &GridSpec,
     newest: Option<&Arc<Pattern>>,
 ) -> Vec<Vec<Option<String>>> {
-    Shown::of(node, widget, spec, newest)
-        .map_or_else(Vec::new, |shown| shown.chords(crate::chord_words::spoken_entry_words))
+    Shown::of(node, widget, spec, newest).map_or_else(Vec::new, |shown| shown.chords(crate::chord_words::Form::Spoken))
 }
 
 /// Writes the words of every step grid lane's length mark into `values`,

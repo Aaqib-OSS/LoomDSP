@@ -196,6 +196,25 @@ fn panel_nodes(
             designed.hold(index, built);
             continue;
         }
+        // An app list with nothing to choose keeps its place in Tab order,
+        // so it is read-only, not turned off: a reader reaches it and hears
+        // why as its value (panel-widgets.md, App list).
+        if let Some(Detail {
+            kind:
+                WidgetViewKind::Select {
+                    app: Some(loom_canvas::AppList { inert: Some(why), .. }),
+                    ..
+                },
+            ..
+        }) = detail
+        {
+            let built = add(nodes, widget_id, read_only_list(widget, detail, why), bounds);
+            if !ids.is_live(widget_id) {
+                built.focusable();
+            }
+            designed.hold(index, built);
+            continue;
+        }
         // A control can take keyboard focus, and so can each of its
         // pieces, which focus the control.
         let control = !ids.is_live(widget_id);
@@ -210,7 +229,7 @@ fn panel_nodes(
         // 15 and 32).
         let open = list.filter(|list| !ids.is_covered() && list.control == (tile.id, index));
         let access = match detail.map(|detail| &detail.kind) {
-            Some(WidgetViewKind::Select { .. }) => select_access(access, widget_id, open),
+            Some(kind @ WidgetViewKind::Select { .. }) => select_access(access, widget_id, kind, open),
             _ => access,
         };
         let built = add(nodes, widget_id, access, bounds);
@@ -240,7 +259,13 @@ fn panel_nodes(
         }
         if let WidgetViewKind::Select { options, .. } = &detail.kind {
             if let Some(open) = open {
-                add_list(widget_id, &detail.name, options, open, &designed, index, nodes);
+                let list = SelectList {
+                    id: widget_id,
+                    kind: &detail.kind,
+                    name: &detail.name,
+                    options,
+                };
+                add_list(&list, open, &designed, index, nodes);
             }
             continue;
         }
@@ -433,6 +458,23 @@ fn slider(name: impl Into<String>, kind: &WidgetViewKind, spec: Option<&ParamSpe
         .action(Action::Increment)
         .action(Action::Decrement)
         .action(Action::SetValue)
+}
+
+/// The node of an app list with nothing to choose: a combo box that is
+/// read-only, named as it is while in use, whose value is its box's text
+/// ("Not used") and whose description is why ("A rest has no shape"). It
+/// offers nothing to open or step, so it reports no expanded state, and
+/// stays a focus stop, as a turned-off node would not.
+fn read_only_list(widget: &Widget, detail: Option<&Detail>, why: &str) -> Access {
+    let name = detail.map_or(widget.label.as_str(), |detail| detail.name.as_str());
+    let states = States {
+        read_only: true,
+        ..States::default()
+    };
+    Access::new(Role::ComboBox, name)
+        .states(states)
+        .value(Value::Text(widget.text.clone()))
+        .description(why)
 }
 
 /// The node of a control with nothing behind it: the role its kind gives a
@@ -636,7 +678,8 @@ fn grid_access(name: &str, view: &GridView, cells: Option<&GridCells>) -> Access
 }
 
 /// The description of the step grid named `name`: for a grid of one lane,
-/// the lane's name when `name` is not it, and the lane's summary; then that
+/// the lane's name when `name` is not it, and the lane's summary, and on an
+/// empty lane with chord lists, that a chord is chosen there; then that
 /// Enter goes inside.
 fn grid_description(name: &str, view: &GridView, cells: Option<&GridCells>) -> String {
     let mut words = Vec::new();
@@ -647,6 +690,10 @@ fn grid_description(name: &str, view: &GridView, cells: Option<&GridCells>) -> S
         words.push(lane_summary(lane.form, cells, 0));
         words.extend(showing(cells, view.across, 0));
         words.extend(attribute_note(lane.form, cells.data.shows));
+        // An empty lane whose chords the lists below set says where.
+        if view.picker && cells.data.chords_empty(0) {
+            words.push(loom_canvas::CHORD_LISTS_HINT.to_owned());
+        }
     }
     words.push(GRID_INSIDE.to_owned());
     sentences(&words)
@@ -730,13 +777,14 @@ fn lane_summary(form: LaneForm, cells: &GridCells, lane: usize) -> String {
         }
         LaneForm::Chords => {
             let set = shown.iter().filter(|cell| cell.on).count();
-            // An entry that is not a chord is a Rest.
+            // A Rest says the table's word; an empty cell says what it plays.
             let spoken = cells
                 .spoken
                 .get(lane)
                 .map_or(&[][..], |words| &words[..drawn.min(words.len())]);
-            let rests = (spoken.iter().zip(shown))
-                .filter(|(words, cell)| words.is_some() && !cell.on)
+            let rests = spoken
+                .iter()
+                .filter(|words| words.as_deref() == Some(crate::chord_words::REST.spoken))
                 .count();
             format!("Chords set on {set}, rests on {rests} of {drawn} steps")
         }
@@ -1042,7 +1090,7 @@ fn attribute_note(form: LaneForm, shows: GridAttribute) -> Option<String> {
 /// highlighted option as its active descendant (ui-layer.md, section 7,
 /// rules 15 and 32; the WAI-ARIA select-only combobox pattern,
 /// <https://www.w3.org/WAI/ARIA/apg/patterns/combobox/>).
-fn select_access(access: Access, id: &UiId, open: Option<&CanvasList>) -> Access {
+fn select_access(access: Access, id: &UiId, kind: &WidgetViewKind, open: Option<&CanvasList>) -> Access {
     let states = States {
         expanded: Some(open.is_some()),
         ..States::default()
@@ -1051,25 +1099,40 @@ fn select_access(access: Access, id: &UiId, open: Option<&CanvasList>) -> Access
     match open {
         Some(list) => access
             .action(Action::Collapse)
-            .active_descendant(list_id(id).with(list.highlight as u64))
+            .active_descendant(piece_id(id, kind, Piece::Option(list.highlight)))
             .controlling(list_id(id)),
         None => access.action(Action::Expand),
     }
 }
 
-/// Adds the open list of the select `id`, named `name`: a list box beside
-/// the select in its tile or in the pane, as the pattern places it, and its
-/// options, each named by its choice. Widget `index` of the tile is the
-/// select.
+/// A select whose list is open, as [`add_list`] reads it.
+struct SelectList<'a> {
+    /// The select's ID.
+    id: &'a UiId,
+    /// Its kind, which keys its options' IDs ([`piece_id`]).
+    kind: &'a WidgetViewKind,
+    /// The name its list box takes.
+    name: &'a str,
+    /// Its choices, in order.
+    options: &'a [String],
+}
+
+/// Adds the open list of `select`: a list box beside the select in its
+/// tile or in the pane, as the pattern places it, and its options, each
+/// named by its choice. Widget `index` of the tile is the select.
 fn add_list(
-    id: &UiId,
-    name: &str,
-    options: &[String],
+    select: &SelectList<'_>,
     open: &CanvasList,
     designed: &Designed<'_>,
     index: usize,
     nodes: &mut CustomNodes,
 ) {
+    let SelectList {
+        id,
+        kind,
+        name,
+        options,
+    } = *select;
     let list = list_id(id);
     let access = Access::new(Role::ListBox, name.to_owned()).size_of_set(options.len());
     let built = add(nodes, &list, access, open.bounds);
@@ -1090,7 +1153,12 @@ fn add_list(
             })
             .position_in_set(at)
             .action(Action::Click);
-        add(nodes, &list.clone().with(at as u64), access, open.option_bounds(at));
+        add(
+            nodes,
+            &piece_id(id, kind, Piece::Option(at)),
+            access,
+            open.option_bounds(at),
+        );
     }
 }
 

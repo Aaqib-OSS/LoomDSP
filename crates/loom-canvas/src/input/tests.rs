@@ -421,6 +421,7 @@ fn a_lane_name_hovers_whatever_its_slots_text() {
         lanes: vec![lane("A lane with a long name"), lane("B")],
         across: 4,
         scrolls: false,
+        picker: false,
     };
     let mut m = module(1, 0.0);
     m.panel = PanelView {
@@ -893,6 +894,119 @@ fn select_popup_preserves_choice_and_tile_gestures() {
     assert!(state.focus.popup().is_none());
 }
 
+/// A read-only app list says why it is not used as its hover text's value
+/// line, while its box says "Not used"; a list in use has no value line
+/// (panel-widgets.md, App list).
+#[test]
+fn a_read_only_list_says_why_in_its_hover_text() {
+    let list = |inert| {
+        let mut view = module(1, 0.0);
+        view.panel = PanelView {
+            width: 6,
+            height: 2,
+            widgets: vec![widget(
+                WidgetViewKind::Select {
+                    app: Some(crate::AppList {
+                        inert,
+                        ..crate::AppList::default()
+                    }),
+                    options: vec!["a".into(), "b".into()],
+                },
+                0,
+            )],
+            ..PanelView::default()
+        };
+        Scene::new(vec![view], Vec::new())
+    };
+    let mut values = PanelValues::new();
+    values.set(
+        1,
+        0,
+        crate::WidgetValue {
+            text: "Not used".to_string(),
+            ..crate::WidgetValue::default()
+        },
+    );
+    let none = BTreeSet::new();
+    let why = "A rest has no shape";
+    for (inert, says) in [(Some(why), Some(why)), (None, None)] {
+        let scene = list(inert);
+        let canvas = CanvasModel::new(&scene, &none).values(&values);
+        let (_, _, value, _) = canvas
+            .hover_content(&CanvasInput::default(), HoverTarget::Control(1, 0))
+            .unwrap();
+        assert_eq!(value.as_deref(), says);
+    }
+}
+
+/// On a compact keyboard, the shortcut key (Cmd on a Mac, Ctrl elsewhere)
+/// with Up and Down goes to the first and the last choice of an open list,
+/// as Home and End do, but not with Shift or Alt; on a closed list, an app
+/// list too, it edits nothing and goes on, as on the inspector's select
+/// (panel-widgets.md, Select list).
+#[test]
+fn the_shortcut_arrows_go_to_the_ends_of_an_open_list() {
+    for app in [None, Some(crate::AppList::default())] {
+        let mut view = module(1, 0.0);
+        view.panel = PanelView {
+            width: 6,
+            height: 2,
+            widgets: vec![widget(
+                WidgetViewKind::Select {
+                    app,
+                    options: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                },
+                0,
+            )],
+            ..PanelView::default()
+        };
+        let scene = Scene::new(vec![view], Vec::new());
+        let selected = BTreeSet::from([1]);
+        let canvas = CanvasModel::new(&scene, &selected);
+        let mut state = CanvasInput {
+            focus: FocusState::at(1, 0, false, FocusMode::Browse),
+            ..CanvasInput::default()
+        };
+        let at = scene.module(1).unwrap().widget_bounds(0).unwrap().center();
+        let (command, _) = shortcut_keys();
+        let held = |key, modifiers| {
+            Event::Key(KeyEvent::Pressed {
+                key,
+                modifiers,
+                text: None,
+                repeat: false,
+                code: loom_ui_core::Code::Other,
+            })
+        };
+        // Closed, no edit, and the key goes on.
+        for key in [Key::Down, Key::Up] {
+            let mut out = Reaction::default();
+            let bounds = Rect::new(Point::ORIGIN, Size::new(800.0, 600.0));
+            canvas.handle(
+                &mut state,
+                Some(&held(key, command)),
+                Some(at),
+                bounds,
+                Instant::now(),
+                &mut out,
+            );
+            assert!(!out.taken, "{app:?} {key:?}");
+            assert!(out.events.is_empty(), "{app:?} {:?}", out.events);
+            assert!(state.focus.popup().is_none());
+        }
+        drive(&canvas, &mut state, &key_event(Key::Space, true), at);
+        drive(&canvas, &mut state, &key_event(Key::Down, true), at);
+        for (key, highlight) in [(Key::Down, 3), (Key::Up, 0)] {
+            assert!(drive(&canvas, &mut state, &held(key, command), at).is_empty());
+            assert_eq!(state.focus.popup().map(|popup| popup.highlight), Some(highlight));
+        }
+        // With Shift too, Down moves one choice, not to the end.
+        let shifted = Modifiers { shift: true, ..command };
+        drive(&canvas, &mut state, &held(Key::Down, shifted), at);
+        assert_eq!(state.focus.popup().map(|popup| popup.highlight), Some(1));
+    }
+}
+
 /// Focused select lists open with Space, move the highlight with vertical
 /// arrows, and commit with Enter. Other navigation cannot edit or move
 /// focus behind the list. Escape dismisses it without an edit.
@@ -980,6 +1094,7 @@ fn hiding_the_focused_select_closes_it_and_uses_up_the_key() {
                 false,
                 FocusMode::Popup(SelectPopup {
                     highlight: 1,
+                    generation: 0,
                     scroll: 0,
                     wheel: 0.0,
                 }),
@@ -1007,6 +1122,7 @@ fn stale_select_popup_passes_escape_to_normal_key_handling() {
                 false,
                 FocusMode::Popup(SelectPopup {
                     highlight: 0,
+                    generation: 0,
                     scroll: 0,
                     wheel: 0.0,
                 }),
@@ -1034,6 +1150,7 @@ fn stale_select_popup_passes_the_pointer_to_normal_handling() {
             false,
             FocusMode::Popup(SelectPopup {
                 highlight: 0,
+                generation: 0,
                 scroll: 0,
                 wheel: 0.0,
             }),
@@ -1090,6 +1207,7 @@ fn select_popup_commits_to_its_own_widget_and_closes_with_no_edit() {
             false,
             FocusMode::Popup(SelectPopup {
                 highlight: 1,
+                generation: 0,
                 scroll: 0,
                 wheel: 0.0,
             }),
@@ -4784,6 +4902,7 @@ fn focus_left_by_the_selection_is_dropped_once_an_open_list_closes() {
         0,
         SelectPopup {
             highlight: 0,
+            generation: 0,
             scroll: 0,
             wheel: 0.0,
         },
@@ -6755,7 +6874,10 @@ fn a_press_in_learn_mode_arms_no_app_list() {
     let learns = |events: &[CanvasEvent]| events.iter().any(|e| matches!(e, CanvasEvent::Learn { .. }));
     assert!(learns(&events_of(None)), "a select list arms");
     assert!(
-        !learns(&events_of(Some(crate::AppList { reset: 0 }))),
+        !learns(&events_of(Some(crate::AppList {
+            reset: Some(0),
+            ..crate::AppList::default()
+        }))),
         "an app list arms nothing"
     );
 }

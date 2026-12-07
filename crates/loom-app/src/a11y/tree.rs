@@ -79,6 +79,10 @@ pub(crate) enum WidgetKey {
     /// app list, not a parameter or a display (panel-widgets.md, Step
     /// attributes).
     Show,
+    /// A chord list, keyed `chord`, its field's word, and its grid's slot:
+    /// an app list that edits the grid's current cell (p2-modules.md, The
+    /// chord picker).
+    Chord(&'static str),
 }
 
 impl WidgetKey {
@@ -91,6 +95,7 @@ impl WidgetKey {
             Self::Face => "face",
             Self::Grid => "grid",
             Self::Show => "show",
+            Self::Chord(_) => "chord",
         }
     }
 }
@@ -187,8 +192,8 @@ pub(crate) struct Detail {
 pub(crate) struct GridCells {
     /// Each lane's drawn cells, from the data the canvas draws.
     pub data: loom_canvas::GridData,
-    /// Each chord lane's chords in spoken words ("B flat major"), one for
-    /// each drawn step, `None` where the step holds no chord; empty for a
+    /// Each chord lane's cells in spoken words ("B flat major, module
+    /// setting", "continues A minor"), one for each drawn step; empty for a
     /// lane of another kind.
     pub spoken: Vec<Vec<Option<String>>>,
     /// The first step in view, on a grid scrolled past its first steps.
@@ -317,8 +322,16 @@ pub(crate) fn piece_id(widget: &UiId, kind: &WidgetViewKind, piece: Piece) -> Ui
     {
         return widget.clone().with(axis.param.clone());
     }
-    if let (WidgetViewKind::Select { .. }, Piece::Option(index)) = (kind, piece) {
-        return list_id(widget).with(index as u64);
+    // An app list's options are keyed by its generation too, which moves
+    // only when its rows change and close it: a screen reader's Click from
+    // a tree before the change names no option, and is dropped
+    // (panel-widgets.md, App list).
+    if let (WidgetViewKind::Select { app, .. }, Piece::Option(index)) = (kind, piece) {
+        let list = match app {
+            Some(app) => list_id(widget).with(app.generation),
+            None => list_id(widget),
+        };
+        return list.with(index as u64);
     }
     // A step grid's lane is `grid/<slot>/lane/<lane>`, and its cell that
     // and then its step. A grid of one lane has no lane node: its cells sit
@@ -367,7 +380,7 @@ impl WidgetIds {
             let id = name.map(|name| {
                 let id = under.clone().with(kind.word());
                 let id = match kind {
-                    WidgetKey::Display(word) => id.with(word),
+                    WidgetKey::Display(word) | WidgetKey::Chord(word) => id.with(word),
                     WidgetKey::Param | WidgetKey::Exposed | WidgetKey::Face | WidgetKey::Grid | WidgetKey::Show => id,
                 }
                 .with(name);

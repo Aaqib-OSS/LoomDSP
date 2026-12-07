@@ -98,13 +98,22 @@ impl App {
             CanvasEvent::GridHint(hint) => self.session.grid.hint = hint,
             CanvasEvent::HandleFocused(handle) => self.a11y.handle = handle,
             CanvasEvent::GridScrolled { module, widget, first } => self.scroll_grid(module, widget, first),
-            CanvasEvent::AppListPicked { module, widget, choice } => self.pick_app_list(module, widget, choice),
+            CanvasEvent::AppListPicked {
+                module,
+                widget,
+                choice,
+                generation,
+            } => self.pick_app_list(module, widget, choice, generation),
             CanvasEvent::GridCurrent {
                 module,
                 widget,
                 lane,
                 step,
-            } => self.session.grid_cells.moved(module, widget, lane, step),
+            } => {
+                self.session.grid_cells.moved(module, widget, lane, step);
+                // A grid's chord lists edit its current cell.
+                self.fill_chord_lists();
+            }
             // A pointer's scroll took a grabbed cell out of view: the grab
             // lets go, and that is said, as Escape's let-go is
             // (panel-widgets.md, Step grid, Scrolling).
@@ -226,7 +235,15 @@ impl App {
                 }
                 self.end_gesture();
             }
-            CanvasEvent::ArrowStep { at } => self.arrow_event(ArrowEvent::Step(at)),
+            CanvasEvent::ArrowStep { at } => {
+                // An arrow on a chord list whose grid's edit waits for room
+                // joins that edit's step, as its pick does.
+                let focus = self.a11y.focus_in(view);
+                let joins = focus.is_some_and(|(tile, widget)| self.chord_arrow_joins_waiting(tile, widget));
+                if !joins {
+                    self.arrow_event(ArrowEvent::Step(at));
+                }
+            }
             CanvasEvent::ArrowPressed { at } => {
                 // A key press ends a screen reader's group, which the
                 // canvas was shown as an open edit group.
