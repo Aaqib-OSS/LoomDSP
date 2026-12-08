@@ -161,6 +161,12 @@ pub struct Centred {
     pub centre: &'static str,
     /// The word above 0, such as "Thin".
     pub above: &'static str,
+    /// A longer word a player may also type for the side below 0, where
+    /// `below` is short, such as "Left" for "L". Empty for none.
+    pub below_typed: &'static str,
+    /// A longer word a player may also type for the side above 0, such as
+    /// "Right" for "R". Empty for none.
+    pub above_typed: &'static str,
 }
 
 /// A condition on one choice parameter of the same module (ADR-0030).
@@ -421,7 +427,9 @@ impl ParamSpec {
 
     /// A typed value of a centred parameter: a plain number, the centre's
     /// word, or a side's word with a share of the way to its end, such as
-    /// "dark 40%" or "thin 40". `text` is trimmed and in lower case.
+    /// "dark 40%" or "thin 40". A side's longer typed word reads as its
+    /// word, so "left 40" and "l 40" are the same. `text` is trimmed and in
+    /// lower case.
     fn read_centred(&self, centred: &Centred, text: &str) -> Option<f32> {
         if text == centred.centre.to_lowercase() {
             return Some(0.0);
@@ -435,9 +443,16 @@ impl ParamSpec {
                 .filter(|share| share.is_finite())
                 .map(|share| share / 100.0)
         };
-        let value = if let Some(rest) = text.strip_prefix(centred.below.to_lowercase().as_str()) {
+        // The longer word first: "left" starts with "l".
+        let side = |typed: &str, word: &str| {
+            [typed, word]
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .find_map(|word| text.strip_prefix(word.to_lowercase().as_str()))
+        };
+        let value = if let Some(rest) = side(centred.below_typed, centred.below) {
             -share(rest)? * self.min.abs()
-        } else if let Some(rest) = text.strip_prefix(centred.above.to_lowercase().as_str()) {
+        } else if let Some(rest) = side(centred.above_typed, centred.above) {
             share(rest)? * self.max.abs()
         } else {
             text.parse::<f32>().ok()?
@@ -855,6 +870,18 @@ impl ParamSpec {
                 .any(|word| is_blank(word))
             {
                 return problem("a centred word is empty");
+            }
+            // A typed word is a longer form of its side's word, "Left" for
+            // "L", so the shown word and the typed one name the same side.
+            for (typed, word) in [
+                (centred.below_typed, centred.below),
+                (centred.above_typed, centred.above),
+            ] {
+                if !typed.is_empty()
+                    && !(typed.len() > word.len() && typed.to_lowercase().starts_with(&word.to_lowercase()))
+                {
+                    return problem("a centred typed word must start with its side's word and be longer");
+                }
             }
         }
         let names = self.options.choices;

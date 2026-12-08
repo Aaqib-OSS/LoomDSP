@@ -858,7 +858,8 @@ fn gate_shapers_hidden_times_are_not_reached() {
 
 /// A control with a short caption is named by its whole label when that has the
 /// caption in it, and by the caption when it does not (ui-layer.md, section 7,
-/// rule 18; WCAG 2.2, 2.5.3 Label in Name).
+/// rule 18; WCAG 2.2, 2.5.3 Label in Name). A control with no caption is named
+/// by its label.
 #[test]
 fn a_short_caption_is_not_a_controls_whole_name() {
     assert_eq!(whole_name("Thresh".into(), "Threshold"), "Threshold");
@@ -873,6 +874,31 @@ fn a_short_caption_is_not_a_controls_whole_name() {
     let names = ui.a11y_tree().names();
     let faders: Vec<_> = names.iter().filter(|name| name.starts_with("Level ")).collect();
     assert_eq!(faders, ["Level 1", "Level 2", "Level 3", "Level 4"]);
+    // A mute has no caption, so its parameter's label names it, not its ID.
+    let mutes: Vec<_> = names.iter().filter(|name| name.starts_with("Mute ")).collect();
+    assert_eq!(mutes, ["Mute 1", "Mute 2", "Mute 3", "Mute 4"]);
+    assert!(!names.iter().any(|name| name.starts_with("mute")), "{names:?}");
+}
+
+/// The Stereo Mixer's pan knobs, captioned "Pan", and its mutes, with no
+/// caption, are each named with their strip: "Pan 1" to "Pan 4" and "Mute 1"
+/// to "Mute 4", so a screen reader says which strip a control is on.
+#[test]
+fn the_stereo_mixers_pans_and_mutes_name_their_strip() {
+    let mut app = crate::tests::app();
+    app.session.controller.add_module("loom.mix.stereo").unwrap();
+    app.commit();
+    let mut ui = crate::ui_test::Ui::with_app(app);
+    let names = ui.a11y_tree().names();
+    let named = |word: &str| -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| name.starts_with(word))
+            .map(|name| name.to_string())
+            .collect()
+    };
+    assert_eq!(named("Pan "), ["Pan 1", "Pan 2", "Pan 3", "Pan 4"]);
+    assert_eq!(named("Mute "), ["Mute 1", "Mute 2", "Mute 3", "Mute 4"]);
 }
 
 /// A widget with no name has no UI ID, so it gets no node, and the other
