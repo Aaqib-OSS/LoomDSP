@@ -166,6 +166,7 @@ fn panels_follow_the_spec() {
                 ("loom.env.envelope", "loop"),
                 ("loom.note.chord", "read"),
                 ("loom.note.chord", "mode"),
+                ("loom.display.number", "show"),
                 ("loom.time.delay", "quality"),
                 ("loom.time.allpass", "quality"),
             ];
