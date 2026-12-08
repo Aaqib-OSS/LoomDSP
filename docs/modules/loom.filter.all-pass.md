@@ -6,10 +6,10 @@ A delay-based filter that passes every frequency at the same level but smears th
 
 | | |
 |---|---|
-| ID | `loom.time.allpass` |
+| ID | `loom.filter.all-pass` |
 | Version | 1 |
 | Family | Filters and effects |
-| Category | Time |
+| Category | Filter |
 | Fills roles | [Effect](loom.role.effect.md) |
 
 ## Inputs
@@ -62,7 +62,7 @@ Patch(
     metadata: Metadata(name: "Allpass Diffuser"),
     modules: [
         PatchModule(id: 1, kind: "loom.osc.pulse@1", params: {"width": 0.1}),
-        PatchModule(id: 2, kind: "loom.time.allpass@1", params: {"time": 0.02, "gain": 0.6}),
+        PatchModule(id: 2, kind: "loom.filter.all-pass@1", params: {"time": 0.02, "gain": 0.6}),
         PatchModule(id: 3, kind: "loom.io.audio-out@1"),
     ],
     cables: [
@@ -75,4 +75,4 @@ Patch(
 ## See also
 
 - [Delays and interpolation](../learn/delays-and-interpolation.md)
-- [Delay](loom.time.delay.md)
+- [Delay](loom.fx.delay-line.md)

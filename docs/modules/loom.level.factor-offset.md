@@ -6,7 +6,7 @@ Multiplies a signal by a factor and adds an offset: an attenuverter, which is a 
 
 | | |
 |---|---|
-| ID | `loom.level.scale` |
+| ID | `loom.level.factor-offset` |
 | Version | 1 |
 | Family | Level and routing |
 | Category | Level |
@@ -44,7 +44,7 @@ Multiplies a signal by a factor and adds an offset: an attenuverter, which is a 
 
 Use Scale to fit a signal to the range another module expects. Factor multiplies the signal and Offset adds to it. When you know the ends of the range you have and the range you want, [Remap](loom.level.remap.md) takes the four ends instead.
 
-Scale is also the depth knob before a cable input, as an attenuverter is: on the default range of -1 to 1, left flips the signal, the middle silences it, and right passes it. A wider range reaches a factor of 10, and the finest, -0.01 to 0.01, sets a small pitch depth such as a vibrato. For loudness, use [Amplifier](loom.level.amp.md).
+Scale is also the depth knob before a cable input, as an attenuverter is: on the default range of -1 to 1, left flips the signal, the middle silences it, and right passes it. A wider range reaches a factor of 10, and the finest, -0.01 to 0.01, sets a small pitch depth such as a vibrato. For loudness, use [Amplifier](loom.level.amplifier.md).
 
 A factor of -1 turns a signal upside down. A factor of 0.5 with an offset of 0.5 turns a signal from -1 to 1 into one from 0 to 1.
 
@@ -58,9 +58,9 @@ Patch(
     metadata: Metadata(name: "Bipolar to Unipolar"),
     modules: [
         PatchModule(id: 1, kind: "loom.mod.lfo@1", params: {"rate": 1}),
-        PatchModule(id: 2, kind: "loom.level.scale@1", params: {"factor": 0.15, "offset": 0.15}),
+        PatchModule(id: 2, kind: "loom.level.factor-offset@1", params: {"factor": 0.15, "offset": 0.15}),
         PatchModule(id: 3, kind: "loom.osc.saw@1"),
-        PatchModule(id: 4, kind: "loom.filter.svf@1"),
+        PatchModule(id: 4, kind: "loom.filter.multimode@1"),
         PatchModule(id: 5, kind: "loom.io.audio-out@1"),
     ],
     cables: [

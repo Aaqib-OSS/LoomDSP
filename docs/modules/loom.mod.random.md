@@ -6,10 +6,10 @@ A new random value on each trigger, within a range, or a random walk. The seed m
 
 | | |
 |---|---|
-| ID | `loom.rand.random` |
+| ID | `loom.mod.random` |
 | Version | 1 |
 | Family | Modulation |
-| Category | Random |
+| Category | Modulation source |
 
 ## Inputs
 
@@ -67,11 +67,11 @@ Patch(
     metadata: Metadata(name: "Wandering Tone"),
     modules: [
         PatchModule(id: 1, kind: "loom.clock.transport@1"),
-        PatchModule(id: 2, kind: "loom.phase.scale@1", params: {"multiply": 4}),
+        PatchModule(id: 2, kind: "loom.phase.ratio@1", params: {"multiply": 4}),
         PatchModule(id: 3, kind: "loom.phase.trigger@1"),
-        PatchModule(id: 4, kind: "loom.rand.random@1", params: {"mode": 1, "low": -0.2, "high": 0.2, "step": 0.3, "glide": 0.05}),
+        PatchModule(id: 4, kind: "loom.mod.random@1", params: {"mode": 1, "low": -0.2, "high": 0.2, "step": 0.3, "glide": 0.05}),
         PatchModule(id: 5, kind: "loom.osc.sine@1"),
-        PatchModule(id: 6, kind: "loom.level.amp@1", params: {"gain": 0.3}),
+        PatchModule(id: 6, kind: "loom.level.amplifier@1", params: {"gain": 0.3}),
         PatchModule(id: 7, kind: "loom.io.audio-out@1"),
     ],
     cables: [
@@ -87,5 +87,5 @@ Patch(
 ## See also
 
 - [Repeatable randomness](../learn/repeatable-randomness.md)
-- [Chance](loom.rand.chance.md)
-- [Sample and Hold](loom.rand.sample-hold.md)
+- [Chance](loom.gate.chance.md)
+- [Sample and Hold](loom.mod.sample-hold.md)

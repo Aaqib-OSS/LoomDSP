@@ -2,11 +2,11 @@
 
 <!-- Generated from the module's descriptor by `loom modules --markdown`. Edit the descriptor, not this part. -->
 
-A resonant filter with low-pass, band-pass, high-pass, and notch outputs. The cutoff input adds pitch: each +0.1 raises the cutoff one octave.
+A resonant multimode filter with low-pass, band-pass, high-pass, and notch outputs, all four running at once. The cutoff input adds pitch: each +0.1 raises the cutoff one octave.
 
 | | |
 |---|---|
-| ID | `loom.filter.svf` |
+| ID | `loom.filter.multimode` |
 | Version | 1 |
 | Family | Filters and effects |
 | Category | Filter |
@@ -47,7 +47,7 @@ A resonant filter with low-pass, band-pass, high-pass, and notch outputs. The cu
 
 ## When to use it
 
-Use SVF when you want a resonant filter with several outputs at once. Lowpass, Bandpass, Highpass, and Notch all follow the same cutoff and resonance, so you can blend them or switch between them by moving one cable.
+Use SVF when you want a resonant filter with several outputs. Lowpass, Bandpass, Highpass, and Notch all run at once and follow the same cutoff and resonance, so you can blend them or switch between them by moving one cable.
 
 It cuts 12 dB per octave. Raise the resonance to boost the frequencies near the cutoff; high values ring. The cutoff input tracks pitch at 0.1 per octave, so an envelope or the note's pitch can move it.
 
@@ -60,9 +60,9 @@ Patch(
     version: 1,
     metadata: Metadata(name: "Resonant Filter"),
     modules: [
-        PatchModule(id: 1, kind: "loom.midi.note@1"),
+        PatchModule(id: 1, kind: "loom.io.midi-note@1"),
         PatchModule(id: 2, kind: "loom.osc.saw@1"),
-        PatchModule(id: 3, kind: "loom.filter.svf@1", params: {"cutoff": 600, "resonance": 0.4}),
+        PatchModule(id: 3, kind: "loom.filter.multimode@1", params: {"cutoff": 600, "resonance": 0.4}),
         PatchModule(id: 4, kind: "loom.io.audio-out@1"),
     ],
     cables: [
@@ -76,4 +76,4 @@ Patch(
 ## See also
 
 - [Subtractive patch](../../examples/patches/subtractive.ron)
-- [One-Pole](loom.filter.onepole.md)
+- [One-Pole](loom.filter.one-pole.md)
