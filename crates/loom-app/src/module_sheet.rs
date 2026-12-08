@@ -12,7 +12,7 @@ use loom_canvas::{
     Camera, CanvasDrawing, CanvasInput, CanvasModel, DEFAULT_ZOOM, FaceLayout, FrameCache, Moment, Opening, PortRef,
     READABLE_ZOOM, Still, TARGET,
 };
-use loom_core::{EngineConfig, ModuleDescriptor, ParamSpec, WidgetKind};
+use loom_core::{DbSpan, EngineConfig, ModuleDescriptor, ParamSpec, WidgetKind};
 use loom_modules::lfo::LFO;
 use loom_patch::{NoLibrary, Patch, PatchModulation, PatchModule};
 use loom_style::measure::Vision;
@@ -1025,13 +1025,18 @@ fn with_lfo<'a>(patch: &mut Patch, targets: impl IntoIterator<Item = &'a str>) {
         }));
 }
 
-/// The parameters that decide which controls, choices, or graph show.
+/// The parameters that decide which controls, choices, or graph show, or
+/// which span a value reads in.
 fn modes(module: &ModuleDescriptor) -> Vec<usize> {
     let of_params = module.params.iter().flat_map(|spec| {
         [
             spec.options.shown_when.map(|when| when.param),
             spec.options.count_choices.map(|count| count.param),
             spec.options.shapes_graph.then_some(spec.name),
+            match spec.options.db_span {
+                Some(DbSpan::PerChoice { param, .. }) => Some(param),
+                _ => None,
+            },
         ]
     });
     let of_widgets = module.panel.widgets.iter().flat_map(|widget| {
@@ -1082,13 +1087,18 @@ fn widest(module: &ModuleDescriptor, param: usize, text: &mut dyn TextMeasure) -
         words: String::new(),
         width: 0.0,
     };
-    for value in values {
-        let value = spec.clamp(value);
-        // The text follows the range the control takes for the value.
-        let ranged = spec
-            .load_range(None, value)
-            .map_or(*spec, |(range, _)| spec.in_range(range));
-        let words = param::format(&ranged, value);
+    // A value that reads in dB by a choice is measured in every choice's span.
+    let texts = values.into_iter().flat_map(|value| {
+        spec.each_db_span().map(move |spec| {
+            let value = spec.clamp(value);
+            // The text follows the range the control takes for the value.
+            let ranged = spec
+                .load_range(None, value)
+                .map_or(spec, |(range, _)| spec.in_range(range));
+            (value, param::format(&ranged, value))
+        })
+    });
+    for (value, words) in texts {
         if seen.contains(&words) {
             continue;
         }

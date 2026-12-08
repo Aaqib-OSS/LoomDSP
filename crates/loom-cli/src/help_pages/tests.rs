@@ -120,8 +120,9 @@ fn page_lists_ports_and_parameters() {
         for p in d.inputs.iter().chain(d.outputs) {
             assert!(text.contains(&port_name(p)), "{} {}", d.id, p.name);
         }
-        for p in d.params {
-            assert!(text.contains(&format!("| {} | {} |", name(p.label, p.name), cell(&p.range_text()))));
+        for (index, p) in d.params.iter().enumerate() {
+            let range = cell(&d.range_text_at_defaults(index).unwrap_or_default());
+            assert!(text.contains(&format!("| {} | {} |", name(p.label, p.name), range)));
         }
     }
 }
