@@ -114,6 +114,7 @@ fn panels_follow_the_spec() {
                 ("loom.io.audio-in", "pair"),
                 ("loom.io.audio-in", "mute"),
                 ("loom.gate.euclidean", "source"),
+                ("loom.clock.quantise", "source"),
                 ("loom.route.selector", "mode"),
                 ("loom.phase.wrap", "mode"),
                 ("loom.phase.warp", "shape"),
@@ -211,6 +212,9 @@ fn panels_follow_the_spec() {
                 | ("loom.clock.counter", "steps")
                 | ("loom.gate.step-select", "steps")
                 | ("loom.phase.ratio", "multiply" | "divide")
+                | ("loom.phase.split", "parts")
+                | ("loom.clock.quantise", "steps")
+                | ("loom.phase.span", "bars")
                 | ("loom.voice.split", "first")
                 | ("loom.fx.delay", "taps") => Some(Number),
                 ("loom.mix.mixer" | "loom.mix.stereo", "level1" | "level2" | "level3" | "level4") => {
@@ -245,7 +249,9 @@ fn panels_follow_the_spec() {
             // Trigger lights (panels.md, Lights for one-sample triggers).
             // Phase Trigger's face has the lamp instead (module-faces.md,
             // Which phase ring is which; #947 plan, question 12).
-            "loom.clock.divide" => &["fired"],
+            "loom.clock.divide" | "loom.phase.span" => &["fired"],
+            "loom.clock.quantise" => &["waiting", "fired"],
+            "loom.clock.start-reset" => &["started", "stopped", "reset"],
             "loom.clock.clock" => &["fired", "fired2", "fired3", "fired4"],
             "loom.clock.transport" => &["beat"],
             "loom.phase.from-clock" => &["running"],
@@ -298,12 +304,13 @@ fn level_trims_read_in_decibels() {
 
 /// The times that must reach 0, so they are on the time mapping: 0 at the
 /// bottom, then logarithmic from 1 ms (modulation.md, Parameter mapping).
-const TIMES_FROM_0: [(&str, &str); 5] = [
+const TIMES_FROM_0: [(&str, &str); 6] = [
     ("loom.route.selector", "fade"),
     ("loom.io.midi-controller", "smoothing"),
     ("loom.mod.random", "glide"),
     ("loom.gate.shaper", "delay"),
     ("loom.fx.reverb", "pre_delay"),
+    ("loom.clock.start-reset", "delay"),
 ];
 
 /// Every time that reaches 0 is on the time mapping, and the short times a
@@ -928,9 +935,11 @@ fn keys_and_labels(d: &loom_core::ModuleDescriptor) -> Vec<(&'static str, &'stat
 
 /// Keys that use other words than their labels, each for a reason
 /// (port-and-parameter-text.md, Keys).
-const KEYS_NOT_FROM_LABELS: [(&str, &str); 7] = [
-    // A light named for its event, captioned with the event's verb.
+const KEYS_NOT_FROM_LABELS: [(&str, &str); 9] = [
+    // Lights named for their event, captioned with the event's verb.
     ("loom.clock.counter", "wrapped"),
+    ("loom.clock.start-reset", "started"),
+    ("loom.clock.start-reset", "stopped"),
     // The echo time now, a display; its label is what a player calls it.
     ("loom.fx.delay", "time_now"),
     // Named for the phase they move; the labels give the number.
@@ -995,11 +1004,11 @@ const SHORT_WORDS: &[&str] = &["lfo", "svf", "midi", "adsr", "mod", "freq", "q"]
 /// word, such as `res` for resonance, is a visible decision. `a`, `b`,
 /// `x`, and `y` are the names of an input pair or an axis.
 const WHOLE_SHORT_WORDS: &[&str] = &[
-    "a", "as", "auto", "b", "band", "bar", "beat", "bend", "bias", "bits", "cut", "done", "drop", "edge", "end",
-    "fade", "fall", "fire", "form", "gain", "gate", "hand", "held", "high", "hits", "hold", "in", "jump", "keep",
-    "knee", "law", "left", "loop", "low", "mid", "mix", "mode", "mute", "note", "now", "off", "on", "open", "out",
-    "pair", "pan", "pass", "peak", "pre", "pull", "rate", "read", "rise", "root", "run", "seed", "show", "size",
-    "step", "sync", "taps", "tilt", "time", "tone", "tune", "unit", "view", "walk", "wrap", "x", "y",
+    "a", "as", "auto", "b", "band", "bar", "bars", "beat", "bend", "bias", "bits", "cut", "done", "drop", "edge",
+    "end", "fade", "fall", "fire", "form", "gain", "gate", "hand", "held", "high", "hits", "hold", "in", "jump",
+    "keep", "knee", "law", "left", "loop", "low", "mid", "mix", "mode", "mute", "note", "now", "off", "on", "open",
+    "out", "pair", "pan", "part", "pass", "peak", "pre", "pull", "rate", "read", "rise", "root", "run", "seed", "show",
+    "size", "step", "stop", "sync", "taps", "tilt", "time", "tone", "tune", "unit", "view", "walk", "wrap", "x", "y",
 ];
 
 /// Every key is lower-case words joined by underscores, a number right

@@ -80,6 +80,8 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "trigger",
         "A huge trigger is a real rising edge, so it takes a value at another moment.",
     ),
+    ("loom.clock.quantise", "trigger", QUANTISE_ORDER),
+    ("loom.clock.quantise", "reset", QUANTISE_ORDER),
     ("loom.filter.comb", "in", COMB_RINGS),
     (
         "loom.filter.all-pass",
@@ -87,6 +89,10 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "A 300 dB peak recirculates in the line, and takes longer than the settling time to ring down.",
     ),
 ];
+
+/// Why Quantise to Clock cannot match a clean render on its event and reset
+/// inputs, on busy inputs and on port defaults alike.
+const QUANTISE_ORDER: &str = "A huge value is a real rising edge, and an event waits for the next grid point, up to a bar, which is longer than the settling time. With busy inputs it also moves the event before or after the reset, so the reset rightly drops a held event, or lets one through.";
 
 /// Why a living system with a reset input differs after a huge one: a reset
 /// puts its state back at the start, so it runs from another point in time.
