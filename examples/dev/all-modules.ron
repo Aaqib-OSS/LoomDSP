@@ -101,6 +101,10 @@ Patch(
         PatchModule(id: 121, kind: "loom.clock.start-reset@1", position: Some((600.0, 7980.0))),
         PatchModule(id: 122, kind: "loom.phase.split@1", position: Some((1200.0, 7980.0))),
         PatchModule(id: 123, kind: "loom.phase.span@1", position: Some((1800.0, 7980.0))),
+        PatchModule(id: 140, kind: "loom.math.function@1", position: Some((0.0, 9180.0))),
+        PatchModule(id: 141, kind: "loom.gate.repeater@1", position: Some((600.0, 9180.0))),
+        PatchModule(id: 142, kind: "loom.logic.shift-register@1", position: Some((1200.0, 9180.0))),
+        PatchModule(id: 143, kind: "loom.logic.state-machine@1", position: Some((1800.0, 9180.0))),
     ],
     cables: [],
 )

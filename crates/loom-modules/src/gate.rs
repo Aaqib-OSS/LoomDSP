@@ -34,11 +34,13 @@ pub(crate) const fn gate_output(name: &'static str, label: &'static str, descrip
     }
 }
 
+mod repeater;
 mod shaper;
 pub(crate) mod step_follower;
 
 use step_follower::{StepFollower, StepFrame, StepSource};
 
+pub use repeater::REPEATER;
 pub use shaper::SHAPER;
 
 /// `loom.gate.euclidean` (MT-GATE-02): spreads a number of hits as evenly as
