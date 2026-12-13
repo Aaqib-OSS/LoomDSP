@@ -117,6 +117,7 @@ One row per specification, sorted by the whole row with case ignored, which is b
 | [Port ranges](port-ranges.md) | None (builds on [ADR-0007](../adr/0007-polymorphic-signal-model.md)) | Tier 1 Agreed (M1), Tiers 2 and 3 Agreed (M3.5) |
 | [Release downloads](releases.md) | [ADR-0027](../adr/0027-prebuilt-release-downloads.md) | Agreed, M1 |
 | [Reverb](reverb.md) | None (builds on [ADR-0020](../adr/0020-inferred-channel-count.md), [ADR-0030](../adr/0030-panels-hide-controls-a-mode-does-not-use.md), and [ADR-0035](../adr/0035-pure-dsp-algorithms-in-loom-dsp.md)) | Agreed, M3 |
+| [Sampling](sampling.md) | None (builds on [ADR-0069](../adr/0069-a-buffer-reader-owns-its-audio.md) and [ADR-0081](../adr/0081-a-module-does-its-job-once.md)) | Slice Map: Agreed, M3 |
 | [Scale and tuning](scale-and-tuning.md) | [ADR-0033](../adr/0033-one-scale-and-tuning-per-patch.md) | Agreed, M3 |
 | [Shapers and Drive](shapers.md) | None (builds on [ADR-0030](../adr/0030-panels-hide-controls-a-mode-does-not-use.md), [ADR-0035](../adr/0035-pure-dsp-algorithms-in-loom-dsp.md), and [ADR-0043](../adr/0043-unpatched-means-normalled.md)) | Agreed, M3 |
 | [Stereo cables](stereo.md) | [ADR-0020](../adr/0020-inferred-channel-count.md), [ADR-0022](../adr/0022-copies-take-state-from-the-running-instance.md), [ADR-0070](../adr/0070-a-module-can-widen-by-its-audio.md) | Agreed, M1 |

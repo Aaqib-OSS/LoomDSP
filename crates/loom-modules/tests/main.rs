@@ -62,6 +62,7 @@ mod scale;
 mod scale_phase;
 mod selector_stereo;
 mod shapers;
+mod slice_map;
 mod slots;
 mod spike_recovery;
 mod stereo_mixer;
