@@ -8,11 +8,11 @@ use loom_modules::dynamics;
 pub(super) const EXCEPTIONS: &[(loom_core::InputKey, &str)] = &[
     (
         input!(dynamics::DYNAMICS, "in"),
-        "A huge input is a real 300 dB peak. Its release takes longer than the settling time.",
+        "A huge input is a real peak, read at the detector's +24 dB ceiling. Its release from there takes longer than the settling time.",
     ),
     (
         input!(dynamics::DYNAMICS, "sidechain"),
-        "A huge key is a real 300 dB peak. Its release takes longer than the settling time.",
+        "A huge key is a real peak, read at the detector's +24 dB ceiling. Its release from there takes longer than the settling time.",
     ),
 ];
 
