@@ -364,6 +364,8 @@ fn every_dsp_module_has_a_reference_test() {
         &osc::TRIANGLE,
         &osc::NOISE,
         &osc::SWEEP,
+        &osc::MODAL,
+        &osc::ADDITIVE,
         &filter::SVF,
         &filter::ONEPOLE,
         &filter::LADDER,
