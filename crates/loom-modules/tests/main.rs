@@ -34,6 +34,7 @@ mod fm_operator;
 mod follows_the_bar;
 mod gate_thresholds;
 mod hot_patch;
+mod keyboard;
 mod live_changes;
 mod markov_learner;
 mod matched_bell;

@@ -90,6 +90,7 @@ const MOVED: &[(&[ParamKey], WidgetKind)] = &[
             param!(note::REPEAT, "repeats"),
             param!(note::REPEAT, "scale_steps"),
             param!(note::REPEAT, "voices"),
+            param!(ui::KEYBOARD, "octave"),
         ],
         Number,
     ),
@@ -107,7 +108,13 @@ const MOVED: &[(&[ParamKey], WidgetKind)] = &[
         Fader { vertical: true },
     ),
     (&[param!(mix::CROSSFADE, "mix")], Fader { vertical: false }),
-    (&[param!(ui::XY_PAD, "x"), param!(ui::XY_PAD, "y")], XyPad { y: "y" }),
+    (
+        &[param!(ui::XY_PAD, "x"), param!(ui::XY_PAD, "y")],
+        XyPad {
+            y: "y",
+            corners: Some(["top_left", "top_right", "bottom_left", "bottom_right"]),
+        },
+    ),
     (
         &[
             param!(rand::RANDOM, "low"),
