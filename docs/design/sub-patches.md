@@ -136,7 +136,7 @@ Exposing follows [Panels: exposed controls](panels.md#exposed-controls-in-a-sub-
 
 ### Built-in abstractions (Agreed 2026-11-14)
 
-The maintainer agreed these on the plan for [#700](https://github.com/brylie/LoomDSP/issues/700). The built-ins are the Synth voice and the Effect chain (below), the [Chord sequencer](p2-modules.md#the-chord-sequencer-mt-seq-07), and [Euclidean rings](logic-and-gate-tools.md#euclidean-rings-mt-gate-04).
+The maintainer agreed these on the plan for [#700](https://github.com/brylie/LoomDSP/issues/700). The built-ins are the Synth voice and the Effect chain (below), the [Chord sequencer](p2-modules.md#the-chord-sequencer-mt-seq-07), [Euclidean rings](logic-and-gate-tools.md#euclidean-rings-mt-gate-04), the [Vibrato](modulation-sources.md#vibrato-mt-mod-04), [Scale melody and Changing melody](generators.md#scale-melody-and-changing-melody-mt-seq-04), the [Fade](arrangement.md#fade-mt-arr-06), and the [Envelope filter](effect-built-ins.md#envelope-filter-mt-fx-15).
 
 - **They ship as patch files bundled with the app** (`crates/loom-app/library/`, embedded in the binary). They are not copied into the player's library folder. *Why:* copying would write to the player's Documents folder, leave stale copies after an update, and bring back a built-in the player deleted. *Why files and not code:* a built-in is an ordinary patch, the same thing Save to library writes.
 - **The module browser lists them first** in an empty search, with the mark `Built in`. Each row's text is its name, and the area under the list shows its one-sentence description, with the detail `Built in, inserted as a copy`. A row has no menu. Search finds a built-in by its name, `sub-patch`, and `built in` ([module browser](module-browser.md)).
@@ -705,6 +705,7 @@ Points settled while building slice 6 (2026-11-09), beyond what the proposal put
 - Saving a sub-patch with a mode to the library, a sub-patch with a mode filling a role, one surface control across members, and pausing unselected members: follow-ups of slice 6.
 - Follow-ups of [#700](https://github.com/brylie/LoomDSP/issues/700): swapping a nested slot from the outer tile's menu ([#765](https://github.com/brylie/LoomDSP/issues/765)); and a stack filling the roles its inside fills, so the Synth voice can declare Voice ([#766](https://github.com/brylie/LoomDSP/issues/766)).
 - Sharing the library online (M4, FR-SHARE).
+- A built-in that switches between paths by a named choice. A built-in can expose a module's own choice, but no module picks a path by name: the Selector picks by a number, and Select mode gives each member its own inside, so the members cannot share one surface control. So Tremolo, Harmonic tremolo, and Auto-pan are three built-ins ([effect built-ins](effect-built-ins.md#tremolo-harmonic-tremolo-and-auto-pan-mt-fx-03)). Higher-order panels ([#1168](https://github.com/brylie/LoomDSP/issues/1168)) are where this is solved.
 
 ## Open points
 
