@@ -19,7 +19,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod keys;
 pub(crate) mod ring;
+pub use keys::{GridNotes, ROOT_WORD};
 #[cfg(test)]
 mod tests;
 
@@ -114,6 +116,9 @@ pub enum GridLayout {
     /// Each lane a ring of cells, clockwise from the top, the first lane
     /// outermost. Every step its slot holds is drawn, so it never scrolls.
     Ring,
+    /// One lane of 12 cells as the keys of one octave of a piano, in pitch
+    /// order from C.
+    Keys,
 }
 
 /// Steps in one block of a rows grid's larger view, which wraps a longer
@@ -123,6 +128,10 @@ pub const BLOCK_STEPS: u8 = 16;
 
 /// The gap between two blocks, in canvas units.
 const BLOCK_GAP: f32 = loom_style::DARK.canvas.controls.block_gap;
+
+/// The room left of the lane names in the larger view, in canvas units, so
+/// they stand clear of the focus frame.
+const NAMES_EDGE: f32 = loom_style::DARK.canvas.panel_edit.larger_margin;
 
 /// One lane of a step grid, as the panel declares it.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +236,10 @@ impl GridView {
         if !self.larger {
             return None;
         }
+        if self.layout == GridLayout::Keys {
+            let (width, height) = keys::KEYS_UNITS;
+            return Some(Size::new(f32::from(width) * GRID, f32::from(height) * GRID));
+        }
         if self.layout == GridLayout::Ring {
             let side = f32::from(self.ring_half_units()) * 2.0 * GRID;
             return Some(Size::new(side, side));
@@ -279,6 +292,16 @@ impl GridView {
         Some(self.expand(rect, controls.curve_expand)?.expand(beyond))
     }
 
+    /// The room left of the column of lane names: [`NAMES_EDGE`] in the larger
+    /// view, taken from the room right of the cells, and none on a tile.
+    fn names_edge(&self) -> f32 {
+        if self.larger && self.label_units() > 0 {
+            NAMES_EDGE
+        } else {
+            0.0
+        }
+    }
+
     /// Grid units of the column of lane names: [`Self::names`] with more
     /// than one lane. A grid of one lane has none: its lane's name is its
     /// caption, in a row under its cells.
@@ -294,6 +317,10 @@ impl GridView {
     /// and a lane, a row above for the playing step's marker, one below for
     /// a scrollbar, and the caption's row under a grid of one lane.
     pub fn size(&self) -> (u8, u8) {
+        if self.layout == GridLayout::Keys {
+            let (width, height) = keys::KEYS_UNITS;
+            return (width, height + 1);
+        }
         if self.layout == GridLayout::Ring {
             let side = self.ring_half_units().saturating_mul(2);
             return (side, side.saturating_add(u8::from(self.lanes.len() == 1)));
@@ -333,7 +360,7 @@ impl GridView {
         let side = f32::from(CELL_UNITS) * GRID;
         let top = self.lane_origin(origin, lane, block).y;
         Rect::new(
-            Point::new(origin.x, top),
+            Point::new(origin.x + self.names_edge(), top),
             Size::new(f32::from(self.label_units()) * GRID, side),
         )
     }
@@ -353,7 +380,7 @@ impl GridView {
     pub fn lane_origin(&self, origin: Point, lane: usize, block: usize) -> Point {
         let side = f32::from(CELL_UNITS) * GRID;
         Point::new(
-            origin.x + f32::from(self.label_units()) * GRID,
+            origin.x + self.names_edge() + f32::from(self.label_units()) * GRID,
             origin.y + block as f32 * self.block_pitch() + self.head() + lane as f32 * side,
         )
     }
@@ -366,6 +393,9 @@ impl GridView {
     pub fn cell_rect(&self, place: GridPlace, lane: usize, step: usize) -> Rect {
         if self.layout == GridLayout::Ring {
             return self.sector(place.origin, lane, step, 0.0).bounds();
+        }
+        if self.layout == GridLayout::Keys {
+            return keys::key_rect(place.origin, step);
         }
         let side = f32::from(CELL_UNITS) * GRID;
         let (block, step) = self.in_block(step);
@@ -421,6 +451,10 @@ impl GridView {
             let step = self.ring_step(place.origin, point);
             return self.in_view(place, data, lane).contains(&step).then_some((lane, step));
         }
+        if self.layout == GridLayout::Keys {
+            let key = keys::key_at(place.origin, point)?;
+            return self.in_view(place, data, 0).contains(&key).then_some((0, key));
+        }
         let side = f32::from(CELL_UNITS) * GRID;
         let block = ((point.y - place.origin.y) / self.block_pitch()).max(0.0) as usize;
         let block = block.min(self.blocks() - 1);
@@ -445,8 +479,9 @@ impl GridView {
     /// every cell it draws, and while the line is out of view
     /// (panel-widgets.md, Step grid, Length mark).
     pub fn mark_rect(&self, place: GridPlace, data: &GridData, lane: usize, inset: f32) -> Option<Rect> {
-        // A ring shows its length by its thin cells alone.
-        if self.layout == GridLayout::Ring {
+        // A ring shows its length by its thin cells alone, and keys have
+        // no length.
+        if self.layout != GridLayout::Rows {
             return None;
         }
         let played = data.played(lane);
@@ -496,6 +531,11 @@ impl GridView {
             // The nearest step by its angle, wherever the pointer is.
             return Some(self.ring_step(place.origin, point).min(last));
         }
+        if self.layout == GridLayout::Keys {
+            // Keys next to each other in pitch are in different rows, so a
+            // drag off the keys has no nearest one: it stays where it was.
+            return Some(keys::key_at(place.origin, point).unwrap_or(from).min(last));
+        }
         let along = ((point.x - self.lane_origin(place.origin, lane, block).x) / side).floor();
         Some(if along < 0.0 {
             view.start
@@ -509,8 +549,8 @@ impl GridView {
     /// Autoscroll steps that way while it is not 0 (panel-widgets.md, Step
     /// grid, Scrolling).
     pub fn beside(&self, place: GridPlace, x: f32) -> i8 {
-        // A ring shows every step, so it never scrolls.
-        if self.layout == GridLayout::Ring {
+        // A ring and keys show every step, so they never scroll.
+        if self.layout != GridLayout::Rows {
             return 0;
         }
         let start = self.lane_origin(place.origin, 0, 0).x;
@@ -819,6 +859,9 @@ pub struct GridData {
     /// What every cell shows and edits, as the grid's attribute picker
     /// says: Value on a grid with none.
     pub shows: crate::GridAttribute,
+    /// The names and the root of a keys grid's notes; `None` in any other
+    /// layout, whose cells are steps.
+    pub notes: Option<GridNotes>,
 }
 
 impl GridData {
@@ -1186,6 +1229,10 @@ fn grid_picture(view: &GridView, data: &GridData, place: GridPlace, style: &Styl
         }
     }
     shapes.extend(bar_shapes(view, data, place, style));
+    let root = data.notes.as_ref().and_then(|notes| notes.root);
+    if let Some(root) = root.filter(|&root| view.layout == GridLayout::Keys && root < data.drawn(0)) {
+        shapes.push(keys::root_bar(view, place, root, style));
+    }
     GridPicture {
         shapes,
         arcs: Vec::new(),
