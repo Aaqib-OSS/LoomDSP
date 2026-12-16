@@ -4,31 +4,9 @@ use super::*;
 use crate::instrument::{Play, catalogue, find};
 use crate::player::Player;
 use crate::scene::Scene;
-use loom_analysis::tone;
 
 /// The rate of every test.
 const RATE: f32 = 48_000.0;
-
-/// A mode rings at its pitch and falls by 60 dB in its time. One too high for
-/// the rate is silent.
-#[test]
-fn a_mode_rings_as_set() {
-    let mut modes: Modes<2> = Modes::new(RATE);
-    modes.set(0, 500.0, 0.5, 1.0);
-    modes.set(1, 23_000.0, 0.5, 1.0);
-    let sound: Vec<f32> = (0..24_000)
-        .map(|i| modes.tick(if i == 0 { 1.0 } else { 0.0 }))
-        .collect();
-    let rate = f64::from(RATE);
-    let found = tone::pitch(&sound[..4800], rate, 200.0, 2000.0).unwrap();
-    assert!(tone::cents(found.hz, 500.0).abs() < 1.0);
-    let read = tone::envelopes(&sound, rate, 500.0, 1, 0.01);
-    let decay = tone::decay_seconds(&read.harmonics[0], read.step).unwrap();
-    assert!((decay - 0.5).abs() < 0.01, "{decay}");
-    assert_eq!(modes.gain[1], 0.0);
-    modes.stop();
-    assert_eq!(modes.tick(0.0), 0.0);
-}
 
 /// A gesture rises while the note is held, falls after it, and starts at the
 /// first note's pitch with no glide.
@@ -40,7 +18,7 @@ fn a_gesture_follows_the_note() {
         gate: true,
         strike: true,
         velocity: 1.0,
-        controls: [0.0; 4],
+        controls: &[0.0; 4],
     };
     hand.tick(&play);
     assert_eq!(hand.hz, 300.0);
@@ -98,4 +76,32 @@ fn a_copy_knows_its_size() {
         assert!((64..64 * 1024).contains(&bytes), "{}: {bytes}", entry.id);
     }
     assert!((find("bowed-string").map(|i| (catalogue()[i].make)(RATE).bytes())) > Some(16_000));
+}
+
+/// A filter set for 48 kHz does the same at another rate.
+#[test]
+fn a_filter_keeps_its_tone_at_another_rate() {
+    assert!((at_rate(0.6, RATE) - 0.6).abs() < 1e-6);
+    let seconds = |share: f32, rate: f32| -1.0 / (1.0 - share).ln() / rate;
+    let (here, there) = (seconds(0.3, RATE), seconds(at_rate(0.3, 96_000.0), 96_000.0));
+    assert!((here / there - 1.0).abs() < 1e-4);
+    assert_eq!(lag(0.5), 1.0);
+    let mut kept = Kept::new();
+    assert_eq!(kept.of(2.0, |x| x + 1.0), 3.0);
+    assert_eq!(kept.of(2.0, |_| unreachable!()), 3.0);
+}
+
+/// Every instrument plays the lowest and the highest notes that the lab takes,
+/// and some between, also where a string has few partials.
+#[test]
+fn the_whole_range_can_be_played() {
+    use crate::player::{HIGHEST, LOWEST};
+    for (index, entry) in catalogue().iter().enumerate() {
+        for hz in [LOWEST, 1000.0, 3999.0, 4000.0, 4001.0, HIGHEST] {
+            let mut player = Player::of_scene(Scene::of_one_note(index, hz, 0.05, 0.1), RATE);
+            let sound = player.play(0.1);
+            assert_eq!(player.faults().not_finite, 0, "{} at {hz} Hz", entry.id);
+            assert!(sound.iter().all(|x| x.is_finite()));
+        }
+    }
 }

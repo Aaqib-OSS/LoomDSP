@@ -45,8 +45,8 @@ fn the_page_reads_the_catalogue() {
     assert_eq!(list.as_array().unwrap().len(), catalogue().len());
     assert_eq!(list[0]["id"], "bowed-string");
     assert_eq!(list[0]["controls"][1]["scale"], "ratio");
-    let solid = &list[find("struck-solid").unwrap()];
-    assert_eq!(solid["controls"][0]["scale"]["choice"][2], "Bell");
+    let solid = &list[find("modal-resonator").unwrap()];
+    assert_eq!(solid["controls"][0]["scale"]["choice"][2], "Plate");
 }
 
 /// Live play: silence with no instrument, then a note that follows the calls.
@@ -71,7 +71,7 @@ fn the_page_plays_live() {
 /// The page plays a scene as the command does, bit for bit on one machine.
 #[test]
 fn the_page_plays_what_the_command_plays() {
-    let text = "instrument = plucked-string\nseconds = 1\nnote = 0 1 220\nlfo = body 3 0.2";
+    let text = "instrument = nylon-guitar\nseconds = 1\nnote = 0 1 220\nlfo = body 3 0.2";
     let expected = Player::of_scene(Scene::parse(text).unwrap(), RATE).play(0.2);
     lab_play_scene(write(text), RATE);
     let heard: Vec<f32> = (0..9600 / BLOCK).flat_map(|_| run()).collect();

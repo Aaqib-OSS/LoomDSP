@@ -24,7 +24,7 @@ fn a_scene_is_read() {
     assert_eq!(scene.lfo, Some(force));
     assert_eq!(scene.notes.len(), 2);
     assert_eq!(scene.notes[1].hz, 220.5);
-    let solid = Scene::parse("instrument = struck-solid\nbody = singing BOWL").unwrap();
+    let solid = Scene::parse("instrument = modal-resonator\nbody = mEMBRANE").unwrap();
     assert_eq!(solid.controls[0], 3.0);
 }
 
@@ -52,7 +52,7 @@ fn a_mistake_names_its_line() {
     ] {
         assert!(after(line).starts_with("line 2: "), "{line}");
     }
-    assert!(problem("instrument = struck-solid\nbody = jelly").contains("Tuned bar, Kalimba"));
+    assert!(problem("instrument = modal-resonator\nbody = jelly").contains("String, Bar"));
 }
 
 /// A note that starts where another ends goes on with its voice. One that
@@ -68,7 +68,7 @@ fn notes_share_voices_when_they_can() {
     let crowd = "note = 0 1 100\n".repeat(MOST_VOICES + 1);
     assert_eq!(
         problem(&format!("instrument = reed\n{crowd}")),
-        "more than 16 notes sound at once"
+        "more than 16 notes of one instrument sound at once"
     );
 }
 
@@ -84,4 +84,39 @@ fn the_scenes_in_the_repository_are_read() {
         count += 1;
     }
     assert!(count >= 2);
+}
+
+/// A scene can hold several instruments, each with its own settings, level,
+/// random source, and notes, and is as long as its longest part.
+#[test]
+fn a_scene_holds_several_instruments() {
+    let scene = Scene::parse(
+        "seconds = 2\ninstrument = reed\nbreath = 60\nnote = 0 1 220 0.5\ninstrument = shaker\nlevel = -6\nseconds = 5\nrandom = beads 4 0.25\nnote = 1 1 220\n",
+    )
+    .unwrap();
+    assert_eq!((scene.seconds, scene.level, scene.notes[0].velocity), (5.0, 0.0, 0.5));
+    let [other] = &scene.others[..] else {
+        panic!("{scene:?}")
+    };
+    assert_eq!(catalogue()[other.instrument].id, "shaker");
+    assert_eq!((other.level, other.notes[0].velocity), (-6.0, 1.0));
+    let beads = Lfo {
+        control: 1,
+        hz: 4.0,
+        depth: 0.25,
+    };
+    assert_eq!((other.random, other.lfo, scene.random), (Some(beads), None, None));
+    let bad = "instrument = reed\nnote = 0 1 220\ninstrument = shaker\nbreath = 1";
+    assert!(problem(bad).starts_with("line 4: shaker has no \"breath\""));
+    assert!(problem("instrument = reed\nlevel = 40").contains("-60 to 12 dB"));
+    assert!(problem("instrument = reed\nnote = 0 1 220 2").contains("velocity from 0 to 1"));
+}
+
+/// Each part of a scene has voices of its own, so an ensemble can have more
+/// notes at once than one instrument.
+#[test]
+fn each_part_has_its_own_voices() {
+    let part = format!("instrument = reed\n{}", "note = 0 1 100\n".repeat(MOST_VOICES));
+    let scene = Scene::parse(&(part.clone() + &part)).unwrap();
+    assert_eq!(scene.notes.len() + scene.others[0].notes.len(), 2 * MOST_VOICES);
 }

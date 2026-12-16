@@ -39,16 +39,16 @@ A patch in the library plays a short piece with at least 24 instrument voices fr
 
 The numbers come from what the prototypes already reach, with room for what is missing. They are measured in the lab, at 48 kHz, on the reference machine of NFR-PERF-01.
 
-| Limit | Value | Today's prototypes |
+| Limit | Value | Today's sketches |
 |---|---|---|
-| Cost of one voice with its body | Under 0.3% of real time | 0.09% to 0.21% |
-| Cost of 64 voices | Under 16% of real time | 3% to 13% |
-| Memory of one voice | Under 64 KB | 1 to 17 KB |
+| Cost of one voice with its body | Under 0.3% of real time | 0.10% to 0.27% |
+| Cost of 64 voices | Under 16% of real time | 2% to 13% |
+| Memory of one voice | Under 64 KB | 1 to 18 KB |
 | Data one family adds to the program | Under 100 KB | None |
-| Pitch, over the instrument's normal range, at its normal settings | Within 5 cents | 0.1 to 12 cents |
+| Pitch, over the instrument's normal range, at its normal settings | Within 5 cents | Struck and plucked: 0 to 4 cents. Bowed and blown: up to 12. |
 | Time a normal attack needs to speak | Under 100 ms from middle C up. Lower notes may take longer, as real ones do. | 0 to 640 ms |
-| Random controls for 20 s | No value that is not finite, and no sample at the lab's limit | Finite. Six of nine reach the limit. |
-| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Not measured |
+| Random controls for 20 s | No value that is not finite, and no sample at the lab's limit | Finite. Of the sketches, only the brass reaches the limit. |
+| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Struck, plucked, and shaken: within 4 cents, and 2.3 dB in each octave. Bowed and blown: within 12 cents, and up to 16 dB. |
 
 An instrument that needs more than this may still be worth it. Then its specification says why, and Brylie decides.
 
@@ -71,7 +71,8 @@ Full physical detail is not the aim. The aim is an instrument that sounds right 
 | What makes the sound start: bow, reed, lips, air jet, pluck, mallet | The physics of the contact, as it decides how the instrument answers | A shaped pulse or noise |
 | What rings: a string or an air column | A delay line with a loss filter | A few modes |
 | What rings: a bar, a bell, a skin | A bank of modes | Fewer modes |
-| The body, the bell, the room around the bridge | A small bank of modes or a few filters | An EQ |
+| The body of a plucked string | Its answer in the pluck, before the string | A tone filter after the string |
+| The body of a bowed string, the bell, the room around the bridge | A tone filter: peaks, dips, and cuts in a row | An EQ |
 | Breath, bow hair, keys, frets | Filtered noise that follows the movement | A short burst |
 | A section of players | Several voices with small differences | Fewer voices and an ensemble effect |
 
@@ -118,7 +119,7 @@ flowchart LR
    - *Why a new crate:* an instrument joins many algorithms and carries data, while `loom-dsp` holds one algorithm at a time. A separate crate also lets other projects use the instruments alone. No `loom-math` crate is needed until two crates need the same mathematics.
 2. **One module for each family, not for each instrument.** The player picks the instrument from a select list: violin, viola, cello, double bass. Instruments of one family share code and differ in numbers. *Why:* a new instrument is then a new set of numbers, and the module browser stays short.
 3. **The exciter and the resonator are one module.** A bow and its string push on each other within one sample, and a cable between two modules adds a delay of one sample. That is the exception [ADR-0081](../adr/0081-a-module-does-its-job-once.md) allows for parts that work together by design.
-4. **The body may be a module of its own,** since sound passes from the string to the body and hardly comes back. Other sounds can then use a violin's body too.
+4. **The body of a string is not a bank of modes that the string drives.** A plucked string has its body in the pluck. A bowed string has a tone filter after it. That filter may be a module of its own, so that other sounds can use a violin's body too. *Why:* a live patent describes a string in a loop whose force drives a body of modes, and both other ways are older ([plucked strings](../research/2026-12-15-plucked-strings.md#sources)).
 5. **The gesture is a layer of its own.** A note says "play this pitch, this hard". A violin needs bow speed, force, and position that move together through the note. The gesture layer turns the first into the second. A technique is a set of numbers in that layer, and a cable into a control takes over from it. *Why:* the lab shows that a plain note makes a poor attack, and that most techniques are movements, not new models.
 6. **Techniques are reached in more than one way:** a select list on the module, which a cable, a mapping, or a key can also move. How exactly is open.
 
@@ -145,28 +146,28 @@ The [catalogue](../product/instrument-catalogue.md#the-order) orders the work in
 3. its picture and numbers have been compared with published measurements, or with a recording whose terms allow it, and the differences are written down;
 4. it plays from a keyboard alone, and from an LFO and a random source, in scenes kept in the repository;
 5. the new foundation has tests of its own, and names its method, source, and year;
-6. every earlier instrument does as well as before: `loom-lab report --against` compares it with a report saved from `main` on the same machine;
+6. every earlier instrument does as well as before: `loom-lab report --against` compares it with a report saved from `main` on the same machine, or, for one that an earlier step of the same stage added, from the last commit of that step;
 7. its snapshot in `docs/research/` is written, and it is on the listening list.
 
 The relatives of the first instrument meet points 1 to 4 too.
 
-**The gate is a gate of the lab.** A step that passes it is finished, with no module yet, and the next step can start. Its pull request holds the sketch or the algorithm, its tests and scenes, and its snapshot. When the family's first instrument is in it, its description also holds a draft of the family's specification.
+**The gate is a gate of the lab.** A step that passes it is finished, with no module yet, and the next step can start. Its commits hold the sketch or the algorithm, its tests and scenes, and its snapshot. A stage is one pull request with at least one commit for each step, and its description holds the draft of each family's specification that is not yet agreed.
 
-**The module follows.** When Brylie agrees to the specification of a family, building its modules, faces, help, and example patch goes before any new step.
+**The module follows.** When Brylie agrees to the specification of a family, building its modules, faces, help, and example patch goes before any new step, in the pull request of the stage that is open. With no stage open, as after the last one, it gets a pull request of its own.
 
 ### Working without stopping
 
 A coding agent can work through the whole order alone, with [natural places to stop, review, and merge](../product/instrument-catalogue.md#the-order). These rules keep it going, and keep it honest:
 
-1. **One step at a time, in order,** each in its own pull request of a size a person can review. Branch from `main`. A step that needs an unmerged one branches from that step's branch, and says so in its pull request.
-2. **Brylie's listening does not block the next step.** Each pull request has a listening list: which scenes to play, how to play the instrument in the lab, what to listen for, and what the agent is unsure of. Never write that something sounds good. An agent cannot hear; write what was measured.
+1. **One step at a time, in order,** each in one or more commits of its own. A stage is one pull request, ready for review when the whole stage is finished. It may open as a draft before that, and it does so when the first specification is drafted, so the draft has a place. Branch from `main`. A stage that needs an unmerged one branches from that stage's branch, and says so in its pull request. *Why:* the steps of a stage are judged together, and fewer, bigger reviews cost Brylie less time.
+2. **Brylie's listening does not block the next step.** Each stage's pull request has a listening list: which scenes to play, how to play the instrument in the lab, what to listen for, and what the agent is unsure of. Never write that something sounds good. An agent cannot hear; write what was measured.
 3. **What Brylie hears comes first.** When Brylie says that an instrument needs work, that goes before any new step.
-4. **At most three steps wait for Brylie's review.** After that the agent improves what exists instead of adding more. *Why:* a wrong foundation is cheap to change under three steps and costly under ten.
+4. **The agent works at most one stage ahead of Brylie's review.** After that it improves what exists instead of adding more. *Why:* a wrong foundation is cheap to change under one stage and costly under three.
 5. **At the end of each stage, look back.** Play the stage's instruments together in one scene. Then improve the weakest one before the next stage.
 6. **When a step does not pass after three different recipes,** write down what was tried and what went wrong, mark the step as waiting, and take the next one that does not build on it.
 7. **Never change a limit, a test, or a saved report to make a step pass.** Propose the change, with the evidence, and wait for Brylie.
 8. **Stop and ask** before building a method that a live patent may cover, adding a dependency, using a recording with unclear terms, or building an instrument that may be sacred or restricted. The rest of the work goes on.
-9. **Modules wait for agreement, and steps do not.** Sketches, algorithms, and research need none. A specification that is not yet agreed stays in the description of the pull request, not in a file, because `main` holds only agreed ones. Go on with the next step while it waits.
+9. **Modules wait for agreement, and steps do not.** Sketches, algorithms, and research need none. A specification that is not yet agreed stays in the description of the stage's pull request, not in a file, because `main` holds only agreed ones. Go on with the next step while it waits.
 
 The work is finished when every step has passed its gate, and Brylie has listened to each instrument and agreed.
 

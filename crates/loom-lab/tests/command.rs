@@ -84,8 +84,8 @@ fn a_scene_is_rendered_and_measured() {
 fn a_report_is_saved_and_compared() {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("before.json").display().to_string();
-    assert!(printed(&["report", "struck-solid", "--save", &saved]).contains("64 copies"));
-    let again = printed(&["report", "struck-solid", "--against", &saved]);
+    assert!(printed(&["report", "marimba", "--save", &saved]).contains("64 copies"));
+    let again = printed(&["report", "marimba", "--against", &saved]);
     assert!(
         again.contains("Nothing changed.") || again.contains("% of real time"),
         "{again}"
@@ -107,7 +107,7 @@ fn mistakes_are_explained() {
     assert!(complaint(&["report", "kazoo"]).contains("no instrument \"kazoo\""));
     assert!(complaint(&["sweep", "kazoo", "breath"]).contains("no instrument"));
     assert!(complaint(&["sweep", "reed", "x"]).contains("It has breath"));
-    assert!(complaint(&["sweep", "reed", "breath", "--hz", "5"]).contains("30 to 4000"));
+    assert!(complaint(&["sweep", "reed", "breath", "--hz", "5"]).contains("30 to 5000"));
     assert!(complaint(&["render", "missing.scene"]).contains("missing.scene"));
     assert!(complaint(&["measure", "missing.wav"]).contains("missing.wav"));
     let folder = tempfile::tempdir().unwrap();
