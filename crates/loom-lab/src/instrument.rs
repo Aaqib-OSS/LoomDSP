@@ -157,6 +157,12 @@ pub trait Instrument: Send {
 
     /// The bytes one copy takes, its buffers included.
     fn bytes(&self) -> usize;
+
+    /// How many voices one copy is: 1, or the most players of a section. A limit
+    /// for one voice holds for each of them.
+    fn voices(&self) -> usize {
+        1
+    }
 }
 
 /// One instrument of the lab.
@@ -188,8 +194,17 @@ pub struct Entry {
 /// Every instrument, in the order of the page's list.
 #[must_use]
 pub fn catalogue() -> &'static [Entry] {
-    const ALL: [Entry; 30] = [
-        sketch::bowed::ENTRY,
+    const ALL: [Entry; 39] = [
+        sketch::fiddles::VIOLIN_ENTRY,
+        sketch::fiddles::VIOLA_ENTRY,
+        sketch::fiddles::CELLO_ENTRY,
+        sketch::fiddles::BASS_ENTRY,
+        sketch::fiddles::GAMBA_ENTRY,
+        sketch::fiddles::ERHU_ENTRY,
+        sketch::section::VIOLINS_ENTRY,
+        sketch::section::VIOLAS_ENTRY,
+        sketch::section::CELLOS_ENTRY,
+        sketch::section::BASSES_ENTRY,
         sketch::plucks::GUITAR_ENTRY,
         sketch::plucks::HARP_ENTRY,
         sketch::plucks::STEEL_ENTRY,
