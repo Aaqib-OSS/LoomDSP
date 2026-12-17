@@ -1,0 +1,160 @@
+//! Reference renders of the acoustic set's modules.
+
+use super::*;
+use loom_core::{input, param};
+
+/// Reference render for `loom.acoustic.bars-and-bells`: a vibraphone struck
+/// twice, the second time higher and softer, with Let ring off.
+#[test]
+fn bars_and_bells() {
+    Harness::new(&acoustic::BARS_AND_BELLS)
+        .seconds(0.25)
+        .input(
+            input!(acoustic::BARS_AND_BELLS, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame % 6000 < 4000))),
+        )
+        .input(
+            input!(acoustic::BARS_AND_BELLS, "pitch"),
+            Signal::from_fn(|frame| if frame < 6000 { 0.0 } else { 0.07 }),
+        )
+        .input(
+            input!(acoustic::BARS_AND_BELLS, "velocity"),
+            Signal::from_fn(|frame| if frame < 6000 { 1.0 } else { 0.5 }),
+        )
+        .param(param!(acoustic::BARS_AND_BELLS, "instrument"), 2.0)
+        .param(param!(acoustic::BARS_AND_BELLS, "let_ring"), 0.0)
+        .check(reference!("bars_and_bells"));
+}
+
+/// Reference render for `loom.acoustic.plucked-string`: a koto plucked, bent up
+/// while it rings as a hand presses the string, and plucked again softer, with
+/// Let ring off.
+#[test]
+fn plucked_string() {
+    Harness::new(&acoustic::PLUCKED_STRING)
+        .seconds(0.25)
+        .input(
+            input!(acoustic::PLUCKED_STRING, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame % 6000 < 4800))),
+        )
+        .input(
+            input!(acoustic::PLUCKED_STRING, "pitch"),
+            Signal::from_fn(|frame| ((frame as f32 - 1500.0) / 1500.0).clamp(0.0, 1.0) / 60.0),
+        )
+        .input(
+            input!(acoustic::PLUCKED_STRING, "velocity"),
+            Signal::from_fn(|frame| if frame < 6000 { 1.0 } else { 0.5 }),
+        )
+        .param(param!(acoustic::PLUCKED_STRING, "instrument"), 4.0)
+        .param(param!(acoustic::PLUCKED_STRING, "let_ring"), 0.0)
+        .check(reference!("plucked_string"));
+}
+
+/// Reference render for `loom.acoustic.drum`: a snare drum struck hard on its
+/// usual note, tuned up while it rings, and struck again softer.
+#[test]
+fn drum() {
+    Harness::new(&acoustic::DRUM)
+        .seconds(0.25)
+        .input(
+            input!(acoustic::DRUM, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame % 6000 < 2400))),
+        )
+        .input(
+            input!(acoustic::DRUM, "pitch"),
+            Signal::from_fn(|frame| ((frame as f32 - 1500.0) / 1500.0).clamp(0.0, 1.0) / 60.0 - 0.05),
+        )
+        .input(
+            input!(acoustic::DRUM, "velocity"),
+            Signal::from_fn(|frame| if frame < 6000 { 1.0 } else { 0.5 }),
+        )
+        .param(param!(acoustic::DRUM, "instrument"), 3.0)
+        .check(reference!("drum"));
+}
+
+/// Reference render for `loom.acoustic.shaker-and-scraper`: maracas struck by a
+/// gate, whose end is the stroke back, and then shaken by a moving hand.
+#[test]
+fn shaker_and_scraper() {
+    Harness::new(&acoustic::SHAKER_AND_SCRAPER)
+        .seconds(0.5)
+        .input(
+            input!(acoustic::SHAKER_AND_SCRAPER, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame < 4800))),
+        )
+        .input(
+            input!(acoustic::SHAKER_AND_SCRAPER, "motion"),
+            Signal::from_fn(|frame| {
+                let turn = (frame as f32 - 12_000.0).max(0.0) / 48_000.0 * 6.0;
+                (std::f32::consts::TAU * turn).sin()
+            }),
+        )
+        .check(reference!("shaker_and_scraper"));
+}
+
+/// A güiro scraped by a gate that ends before the notches do, and then by the hand
+/// alone.
+#[test]
+fn shaker_and_scraper_guiro() {
+    Harness::new(&acoustic::SHAKER_AND_SCRAPER)
+        .seconds(0.5)
+        .input(
+            input!(acoustic::SHAKER_AND_SCRAPER, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame < 9600))),
+        )
+        .input(
+            input!(acoustic::SHAKER_AND_SCRAPER, "motion"),
+            Signal::from_fn(|frame| ((frame as f32 - 14_000.0) / 8000.0).clamp(0.0, 1.0)),
+        )
+        .param(param!(acoustic::SHAKER_AND_SCRAPER, "instrument"), 4.0)
+        .check(reference!("shaker_and_scraper_guiro"));
+}
+
+/// Reference render for `loom.acoustic.bowed-string`: a viola bowed by a gate while
+/// its note slides, and then drawn by the arm alone.
+#[test]
+fn bowed_string() {
+    Harness::new(&acoustic::BOWED_STRING)
+        .seconds(0.5)
+        .input(
+            input!(acoustic::BOWED_STRING, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame < 12_000))),
+        )
+        .input(
+            input!(acoustic::BOWED_STRING, "pitch"),
+            Signal::from_fn(|frame| ((frame as f32 - 6000.0) / 3000.0).clamp(0.0, 1.0) / 60.0),
+        )
+        .input(
+            input!(acoustic::BOWED_STRING, "arm"),
+            Signal::from_fn(|frame| ((frame as f32 - 14_000.0) / 48_000.0).max(0.0)),
+        )
+        .check(reference!("bowed_string"));
+}
+
+/// The string that a hand plucks, on a cello, with no bow.
+#[test]
+fn bowed_string_plucked() {
+    Harness::new(&acoustic::BOWED_STRING)
+        .seconds(0.25)
+        .input(
+            input!(acoustic::BOWED_STRING, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame < 6000))),
+        )
+        .param(param!(acoustic::BOWED_STRING, "instrument"), 2.0)
+        .param(param!(acoustic::BOWED_STRING, "technique"), 6.0)
+        .check(reference!("bowed_string_plucked"));
+}
+
+/// Reference render for `loom.acoustic.string-section`: four violas that differ,
+/// and stop.
+#[test]
+fn string_section() {
+    Harness::new(&acoustic::STRING_SECTION)
+        .seconds(0.5)
+        .input(
+            input!(acoustic::STRING_SECTION, "gate"),
+            Signal::from_fn(|frame| f32::from(u8::from(frame < 18_000))),
+        )
+        .param(param!(acoustic::STRING_SECTION, "players"), 2.0)
+        .check(reference!("string_section"));
+}

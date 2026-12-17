@@ -209,6 +209,7 @@ pub use descriptor::wavetable_frames;
 pub use descriptor::wavetable_length_choices;
 pub use descriptor::wavetable_length_problem;
 pub use descriptor::wavetable_level_samples;
+pub use descriptor::{BodyShape, BodyWords};
 pub use descriptor::{CURVE_SNAP, CurveSnap, CurveWidget};
 pub use descriptor::{CurveMarker, CurveSpec, MarkerFlag};
 pub use descriptor::{LinkEnd, ModuleRole};

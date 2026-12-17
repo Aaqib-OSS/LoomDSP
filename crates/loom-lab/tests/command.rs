@@ -28,7 +28,7 @@ fn complaint(words: &[&str]) -> String {
 #[test]
 fn the_list_names_the_instruments() {
     let list = printed(&["list"]);
-    assert!(list.contains("viola (sketch)"));
+    assert!(list.contains("flute (sketch)"));
     assert!(list.contains("\nmodal-resonator\n"));
     assert!(list.contains("speed"));
 }
@@ -115,4 +115,16 @@ fn mistakes_are_explained() {
     std::fs::write(&bad, "instrument = reed\nbreath = lots\n").unwrap();
     assert!(complaint(&["render", &bad.display().to_string()]).contains("line 2"));
     assert!(complaint(&["report", "reed", "--against", &bad.display().to_string()]).contains("bad.scene"));
+}
+
+/// A rate too low for the highest notes is refused, and says what is taken.
+#[test]
+fn a_low_rate_is_refused() {
+    for words in [
+        ["render", "--rate", "8000"].as_slice(),
+        ["sweep", "violin", "weight", "--rate", "8000"].as_slice(),
+    ] {
+        let said = complaint(words);
+        assert!(said.contains("44100..=192000"), "{said}");
+    }
 }

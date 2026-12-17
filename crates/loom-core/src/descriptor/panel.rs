@@ -2293,6 +2293,28 @@ impl ModuleDescriptor {
             }
         }
         match face.draws {
+            FaceDraw::Body {
+                glow,
+                swing,
+                rings,
+                rattle,
+                moves,
+                ..
+            } => {
+                for name in [Some(swing), Some(rings), rattle, moves].into_iter().flatten() {
+                    if !face.reads.contains(&name) {
+                        return Err(format!("a body face draws `{name}`, so it must read it"));
+                    }
+                }
+                if let Some(glow) = glow
+                    && self.param_index(glow).is_none()
+                {
+                    return Err(format!("the body glows with `{glow}`: no such parameter"));
+                }
+                if face.handles.len() > 1 || face.handles.iter().any(|h| h.across.is_some() || h.level) {
+                    return Err("a body face has one handle at most, along the body".to_string());
+                }
+            }
             FaceDraw::Chain { words, .. } => {
                 if words == 0 || words > crate::MAX_READOUT {
                     return Err(format!(

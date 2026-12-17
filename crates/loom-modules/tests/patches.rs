@@ -183,6 +183,16 @@ fn performance(patch: &Path) -> (usize, &'static [Note]) {
         // hall under them. The swing's timing is checked by its own module
         // reference.
         Some("pendulum-bells") => (96_000, &[]),
+        // 1 s holds the first notes and five turns of the motor.
+        Some("vibraphone-motor") => (48_000, &[]),
+        // 1 s holds the first plucks.
+        Some("moving-hand") => (48_000, &[]),
+        // 2 s holds a bar, with every drum in it.
+        Some("wandering-stick") => (96_000, &[]),
+        // 2 s holds a quarter of a breath, from the hand's usual speed to its fastest.
+        Some("hand-on-an-lfo") => (96_000, &[]),
+        // 2 s holds one swing of the arm, there and back, under the section's first note.
+        Some("arm-on-an-lfo") => (96_000, &[]),
         // 1 s holds two beats: four of Markov's eighth notes on the string.
         Some("markov-strings") => (48_000, &[]),
         // 2 s holds the first chord's 1.5 s swell. The slow moves of the

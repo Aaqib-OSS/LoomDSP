@@ -1,0 +1,246 @@
+//! The wooden body of a bowed string, as a tone filter.
+//!
+//! The wave on the string is taken from its loop and goes through one filter
+//! after another: peaks, a dip, and a cut at each end. The sections are the
+//! peaking and cut filters of R. Bristow-Johnson's "Audio EQ Cookbook", from
+//! the bilinear transform of second-order analogue filters. [`crate::filter::eq`]
+//! has the same shapes one at a time. Here all eight work at once, which is what a
+//! section of players can afford.
+
+use crate::exact::exp2_wide;
+use crate::filter::flushed;
+use crate::share::{far, sin_cos};
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
+
+/// How many sections the body has.
+const PARTS: usize = 8;
+
+/// One section.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Part {
+    /// A peak, or a dip if its level is below 0: hertz, decibels, and Q.
+    Peak(f32, f32, f32),
+    /// Nothing below this, in hertz.
+    LowCut(f32),
+    /// Nothing above this, in hertz.
+    HighCut(f32),
+}
+
+/// The highest a section's frequency goes, as a share of the sample rate.
+const HIGHEST: f32 = 0.45;
+
+/// What sets one body apart.
+pub(super) type Body = [Part; PARTS];
+
+/// A violin's body. The first four peaks are the modes A0, C2, T1, and A2 in A. W.
+/// Brown's table (*Acoustical Studies on the Flat-backed and Round-backed Double
+/// Bass*, Vienna, 2004, table 6.1), which is partly from other authors. The last
+/// is the bridge's, from J. Woodhouse's *Euphonics*, section 5.3. As for each body
+/// here, the dip, the levels, the widths, and the cuts are our own round numbers.
+pub(super) const VIOLIN: Body = [
+    Part::LowCut(150.0),
+    Part::Peak(275.0, 8.0, 4.0),
+    Part::Peak(405.0, 6.0, 6.0),
+    Part::Peak(460.0, 8.0, 6.0),
+    Part::Peak(620.0, -8.0, 4.0),
+    Part::Peak(816.0, 5.0, 5.0),
+    Part::Peak(2300.0, 6.0, 1.0),
+    Part::HighCut(5500.0),
+];
+
+/// A viola's body. The frequencies are read by eye from a plot of one viola's
+/// bridge (E. Maestre, G. P. Scavone, and J. O. Smith, 2013). The levels, the
+/// widths, and the cuts are our own round numbers.
+pub(super) const VIOLA: Body = [
+    Part::LowCut(130.0),
+    Part::Peak(245.0, 8.0, 4.0),
+    Part::Peak(360.0, 6.0, 6.0),
+    Part::Peak(450.0, 8.0, 6.0),
+    Part::Peak(585.0, -8.0, 4.0),
+    Part::Peak(780.0, 5.0, 5.0),
+    Part::Peak(2100.0, 6.0, 1.0),
+    Part::HighCut(5000.0),
+];
+
+/// A cello's body: the same modes in the same table. The bridge's peak is cello 1's
+/// in A. Zhang and J. Woodhouse, *JASA* 140(4), 2016.
+pub(super) const CELLO: Body = [
+    Part::LowCut(56.0),
+    Part::Peak(102.0, 8.0, 4.0),
+    Part::Peak(170.0, 6.0, 6.0),
+    Part::Peak(203.0, 8.0, 6.0),
+    Part::Peak(250.0, -8.0, 4.0),
+    Part::Peak(302.0, 5.0, 5.0),
+    Part::Peak(1200.0, 6.0, 1.0),
+    Part::HighCut(3500.0),
+];
+
+/// A double bass's body: A0, T1, and C2 in the same table, and the first brace of
+/// Brown's flat-backed bass. No source was found for its bridge, so that peak is
+/// ours too.
+pub(super) const BASS: Body = [
+    Part::LowCut(36.0),
+    Part::Peak(65.0, 8.0, 4.0),
+    Part::Peak(115.0, 8.0, 6.0),
+    Part::Peak(145.0, 6.0, 6.0),
+    Part::Peak(185.0, -8.0, 4.0),
+    Part::Peak(240.0, 5.0, 5.0),
+    Part::Peak(700.0, 6.0, 1.0),
+    Part::HighCut(2500.0),
+];
+
+/// A bass viola da gamba's body. No source was read that gives the modes of one,
+/// so every number is ours: those of the cello, moved up a little.
+pub(super) const GAMBA: Body = [
+    Part::LowCut(65.0),
+    Part::Peak(123.0, 8.0, 4.0),
+    Part::Peak(143.0, 5.0, 6.0),
+    Part::Peak(296.0, 7.0, 6.0),
+    Part::Peak(220.0, -6.0, 4.0),
+    Part::Peak(450.0, 4.0, 5.0),
+    Part::Peak(1400.0, 5.0, 1.0),
+    Part::HighCut(3800.0),
+];
+
+/// An erhu's sound box: a skin on a short tube. C. Waltham, "A simple model of the
+/// Erhu soundbox", *POMA* 35, 2018, says that pairs of skin and air
+/// resonances stand out, as the formants of a voice do. So there are such pairs
+/// here. No source was read that gives their pitches, so every number is ours.
+pub(super) const ERHU: Body = [
+    Part::LowCut(260.0),
+    Part::Peak(500.0, 9.0, 4.0),
+    Part::Peak(600.0, 5.0, 5.0),
+    Part::Peak(1300.0, 9.0, 4.0),
+    Part::Peak(900.0, -8.0, 3.0),
+    Part::Peak(1550.0, 5.0, 5.0),
+    Part::Peak(2700.0, 8.0, 2.5),
+    Part::HighCut(6500.0),
+];
+
+impl Part {
+    /// The section's filter at `rate`: three numbers for what comes in, and two
+    /// for what went out.
+    fn at(self, rate: f32) -> [f32; 5] {
+        let (hz, q) = match self {
+            Self::Peak(hz, _, q) => (hz, q),
+            Self::LowCut(hz) | Self::HighCut(hz) => (hz, FRAC_1_SQRT_2),
+        };
+        // Above half the rate there is no filter, so a section stops short of it.
+        let (sin, cos) = sin_cos(TAU * (hz / rate).min(HIGHEST));
+        let alpha = sin / (2.0 * q);
+        let (forward, a0, a2) = match self {
+            Self::Peak(_, db, _) => {
+                let a = exp2_wide(f64::from(db) / 40.0 * core::f64::consts::LOG2_10);
+                (
+                    [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
+                    1.0 + alpha / a,
+                    1.0 - alpha / a,
+                )
+            }
+            Self::LowCut(_) => {
+                let b = 0.5 * (1.0 + cos);
+                ([b, -2.0 * b, b], 1.0 + alpha, 1.0 - alpha)
+            }
+            Self::HighCut(_) => {
+                let b = 0.5 * (1.0 - cos);
+                ([b, 2.0 * b, b], 1.0 + alpha, 1.0 - alpha)
+            }
+        };
+        let [b0, b1, b2] = forward;
+        [b0, b1, b2, -2.0 * cos, a2].map(|x| x / a0)
+    }
+}
+
+/// `body`, `size` times as large: what it does happens that much lower.
+pub(super) fn sized(body: &Body, size: f32) -> Body {
+    body.map(|part| match part {
+        Part::Peak(hz, db, q) => Part::Peak(hz / size, db, q),
+        Part::LowCut(hz) => Part::LowCut(hz / size),
+        Part::HighCut(hz) => Part::HighCut(hz / size),
+    })
+}
+
+/// How much louder a wave at `hz` comes out of [`Wood::mixed`] with `body` at `share`, worked
+/// out well below half of any sample rate.
+pub(super) fn answer(body: &Body, hz: f32, share: f32) -> f32 {
+    let (mut re, mut im) = (1.0f32, 0.0f32);
+    for part in body {
+        let [b0, b1, b2, a1, a2] = part.at(96_000.0);
+        let (sin, cos) = sin_cos(TAU * hz / 96_000.0);
+        let (sin2, cos2) = (2.0 * sin * cos, 1.0 - 2.0 * sin * sin);
+        let (nr, ni) = (b0 + b1 * cos + b2 * cos2, -b1 * sin - b2 * sin2);
+        let (dr, di) = (1.0 + a1 * cos + a2 * cos2, -a1 * sin - a2 * sin2);
+        let d = dr * dr + di * di;
+        let (hr, hi) = ((nr * dr + ni * di) / d, (ni * dr - nr * di) / d);
+        (re, im) = (re * hr - im * hi, re * hi + im * hr);
+    }
+    far(1.0 - share + share * re, share * im)
+}
+
+/// A wooden body.
+///
+/// Each section hands its sound to the next one sample later, so no section
+/// waits for another and the processor works them all out at once. The wave
+/// comes out seven samples late for it, and the wave without the body is kept
+/// as long, so that the two can be mixed.
+///
+/// What a section gives is read again one place further on. That is slow when the
+/// numbers lie across the blocks of 16 bytes that a processor reads and writes, so
+/// they start on one. It takes a tenth off the cost of a string.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(align(16))]
+pub(super) struct Wood {
+    /// The five numbers of every section, by number.
+    set: [[f32; PARTS]; 5],
+    /// What each section holds, in the transposed direct form II.
+    held: [[f32; PARTS]; 2],
+    /// What each section gave last.
+    out: [f32; PARTS],
+    /// The last samples of the wave without the body.
+    plain: [f32; PARTS],
+}
+
+impl Wood {
+    /// A silent `body`.
+    pub(super) fn new(body: &Body, rate: f32) -> Self {
+        let parts = body.map(|part| part.at(rate));
+        Self {
+            set: std::array::from_fn(|n| parts.map(|part| part[n])),
+            held: [[0.0; PARTS]; 2],
+            out: [0.0; PARTS],
+            plain: [0.0; PARTS],
+        }
+    }
+
+    /// The next sample of `wave`, with `share` of it through the body.
+    #[inline]
+    pub(super) fn mixed(&mut self, wave: f32, share: f32) -> f32 {
+        let (plain, body) = self.tick(wave);
+        plain + share * (body - plain)
+    }
+
+    /// The next sample of `wave`: as it is, and as the body colours it.
+    #[inline]
+    pub(super) fn tick(&mut self, wave: f32) -> (f32, f32) {
+        let after = |first: f32, all: [f32; PARTS]| -> [f32; PARTS] {
+            let mut next = [first; PARTS];
+            next[1..].copy_from_slice(&all[..PARTS - 1]);
+            next
+        };
+        let wave = flushed(wave);
+        let input = after(wave, self.out);
+        self.plain = after(wave, self.plain);
+        let [b0, b1, b2, a1, a2] = &self.set;
+        let [first, second] = &mut self.held;
+        for k in 0..PARTS {
+            let out = b0[k] * input[k] + first[k];
+            first[k] = flushed(b1[k] * input[k] - a1[k] * out + second[k]);
+            second[k] = flushed(b2[k] * input[k] - a2[k] * out);
+            self.out[k] = out;
+        }
+        (self.plain[PARTS - 1], self.out[PARTS - 1])
+    }
+}
+
+#[cfg(test)]
+mod tests;

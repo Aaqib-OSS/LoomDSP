@@ -3,7 +3,7 @@
 Acoustic instruments that LoomDSP calculates as they are played: strings, reeds, pipes, bars, bells, drums, and more. No recordings.
 
 - **Kind:** living specification.
-- **Status:** Outcome, limits, and way of working Agreed by Brylie, 2026-12-15. The recipe of each instrument and the final architecture are open on purpose ([Who decides what](#who-decides-what)). No instrument module is built yet.
+- **Status:** Outcome, limits, and way of working Agreed by Brylie, 2026-12-15. The recipe of each instrument and the final architecture are open on purpose ([Who decides what](#who-decides-what)). The struck, plucked, shaken, and bowed families have modules. The blown ones do not yet.
 - **Use case and requirements:** UC13, FR-LIB-32, NFR-PERF-09.
 - **Decisions behind it:** [ADR-0087](../adr/0087-build-from-published-methods-free-of-known-patents.md) (published methods), [ADR-0018](../adr/0018-clean-room-module-development.md) (clean room), [ADR-0035](../adr/0035-pure-dsp-algorithms-in-loom-dsp.md) (algorithms apart from modules).
 - **What to build, and in which order:** the [instrument catalogue](../product/instrument-catalogue.md).
@@ -41,14 +41,14 @@ The numbers come from what the prototypes already reach, with room for what is m
 
 | Limit | Value | Today's sketches |
 |---|---|---|
-| Cost of one voice with its body | Under 0.3% of real time | 0.06% to 0.25% |
-| Cost of 64 voices | Under 16% of real time | 2% to 13%. 64 players in sections: 15% to 16.3%. |
+| Cost of one voice with its body | Under 0.3% of real time | 0.07% to 0.25% |
+| Cost of 64 voices | Under 16% of real time | 3% to 12%. 64 players in sections: 16.7% when 128 play, and about 18% when 512 play, which is over ([why](bowed-string.md#acceptance-criteria)). |
 | Memory of one voice | Under 64 KB | 1 to 20 KB |
 | Data one family adds to the program | Under 100 KB | None |
 | Pitch, over the instrument's normal range, at its normal settings | Within 5 cents | Struck, plucked, and bowed: 0 to 4 cents. Blown: up to 12. |
 | Time a normal attack needs to speak | Under 100 ms from middle C up. Lower notes may take longer, as real ones do. | From middle C up, struck, plucked, and bowed: 0 to 25 ms, and each player of a section 65 ms. Blown: up to 260 ms. Lower bowed notes: up to 215 ms. |
-| Random controls for 20 s | No value that is not finite, and no sample at the lab's limit | Finite. Of the sketches, only the brass reaches the limit. |
-| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Struck, plucked, and shaken: within 4 cents, and 2.3 dB in each octave. Bowed: within 4 cents and 3.1 dB. Blown: within 12 cents, and up to 14 dB. |
+| Random controls for 20 s | No value that is not finite, and no sample at the lab's limit | Finite. Of the instruments, only the brass sketch reaches the limit. |
+| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Struck, plucked, and shaken: within 4 cents, and 2.3 dB in each octave. Bowed: within 4.2 cents and 3.3 dB. Blown: within 12 cents, and up to 14 dB. |
 
 **A section counts its limits by the player.** Each player is one voice, for cost and for memory. *Why:* each one is a whole instrument, so eight players do the work of eight voices.
 
@@ -155,7 +155,7 @@ The relatives of the first instrument meet points 1 to 4 too.
 
 **The gate is a gate of the lab.** A step that passes it is finished, with no module yet, and the next step can start. Its commits hold the sketch or the algorithm, its tests and scenes, and its snapshot. A stage is one pull request with at least one commit for each step, and its description holds the draft of each family's specification that is not yet agreed.
 
-**The module follows.** When Brylie agrees to the specification of a family, building its modules, faces, help, and example patch goes before any new step, in the pull request of the stage that is open. With no stage open, as after the last one, it gets a pull request of its own.
+**The module follows.** When Brylie agrees to the specification of a family, building its modules, faces, help, and example patch goes before any new step, in a pull request of their own. *Why:* the instruments of a stage can then merge and be heard in the lab while the modules are built.
 
 ### Working without stopping
 
@@ -196,7 +196,7 @@ The developer does not stop to ask about the first two rows. A wrong turn in a s
 5. What does a whole voice cost inside the engine, with its gesture and its cables?
 6. How do strings that share one instrument work: a strummed guitar, a piano with its pedal down, a sitar's sympathetic strings?
 7. Can a light model give a believable gong or cymbal?
-8. Which module category and ID prefix do the instruments take? `phys` already means moving bodies such as springs. The recommendation is `loom.acoustic.*`, in the Sources family. The first family's specification settles it.
+8. Which module category and ID prefix do the instruments take? `phys` already means moving bodies such as springs. Settled: `loom.acoustic.*`, in the Sources family ([Bars and Bells](bars-and-bells.md#name-and-id)).
 9. How does the [cycle of breath and bow](#breath-and-bow-are-cycles) feel best: is an endless supply the normal setting, how does a note change as the supply runs low, and what happens to a note that is held past its end?
 
 ## Acceptance criteria

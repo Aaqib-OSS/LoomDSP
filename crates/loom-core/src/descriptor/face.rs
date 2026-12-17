@@ -26,6 +26,9 @@ pub enum FaceKind {
     /// line, moves as arcs, and the note now (module-faces.md, The chain
     /// form).
     Chain,
+    /// The State space archetype in its body form: what rings, how far it
+    /// swings, and where it is struck (module-faces.md, The body form).
+    Body,
 }
 
 impl FaceKind {
@@ -38,6 +41,7 @@ impl FaceKind {
             Self::PhaseRing => "phase ring",
             Self::Taps => "taps",
             Self::Chain => "chain",
+            Self::Body => "body",
         }
     }
 }
@@ -517,6 +521,85 @@ pub enum FaceDraw {
         /// module owns the layout of its words; the face reads only this.
         chain: fn(&[u32]) -> ChainState,
     },
+    /// What rings, the band it swings in, and where it is struck
+    /// (module-faces.md, The body form). Its one handle, if it has one, is
+    /// that place.
+    Body {
+        /// What rings, by the module's parameters.
+        shape: fn(&[f32]) -> BodyShape,
+        /// Where its handle stands, by the module's parameters: a share of the
+        /// body from its left end, so half is its middle.
+        place: fn(&[f32]) -> f32,
+        /// The parameter that says how much of the sound comes from the body
+        /// behind a string, which glows with it.
+        glow: Option<&'static str>,
+        /// The display value of its swing, from 0 at rest to 1.
+        swing: &'static str,
+        /// The display value of how long its note rings, in seconds; 0 before
+        /// the module has run.
+        rings: &'static str,
+        /// The display value of how far the wires under a skin are thrown,
+        /// from 0 at rest to 1, on a module that has them.
+        rattle: Option<&'static str>,
+        /// The display value of where the hand or the stick is, from 0 at the
+        /// left to 1 at the right, on a module that a hand moves.
+        moves: Option<&'static str>,
+        /// The words at its corner, by the module's parameters.
+        words: fn(&[f32]) -> BodyWords,
+    },
+}
+
+/// The words at the corner of a body face: the one thing a player most needs to
+/// know now (module-faces.md, The body form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyWords {
+    /// A word for the value of `rings`, and that time: "Rings 720 ms". Nothing
+    /// before the module has run.
+    Time(&'static str),
+    /// One word alone: "Growls".
+    Says(&'static str),
+    /// A number of something: "8 players".
+    Counts(u8, &'static str),
+}
+
+/// What rings on a body face: its outline, and how it swings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyShape {
+    /// A bar free at both ends, over two cords.
+    Bar,
+    /// A tube hung by its top.
+    Tube,
+    /// A bowl on its foot.
+    Bowl,
+    /// A tine held at one end.
+    Tine,
+    /// A string from its bridge, on the left, to its nut, over a body.
+    String,
+    /// A drum's round skin, seen from above at a slant. Its left end is the
+    /// rim.
+    Skin {
+        /// Whether wires lie under it, as a snare drum's do.
+        wires: bool,
+    },
+    /// A closed shell that a hand shakes, with beads in it.
+    Shell {
+        /// How many beads are drawn. They stand for many more.
+        beads: u8,
+    },
+    /// A row of notches that a stick runs over.
+    Notches {
+        /// How many notches are drawn. They stand for more.
+        count: u8,
+    },
+    /// The part of a string next to its bridge, with the bows that cross it.
+    Bowed {
+        /// How many bows cross it. None is a string that the hand plucks.
+        bows: u8,
+        /// How hard a bow presses, in percent of what the string bears.
+        weight: u8,
+        /// Whether a bow has ends, and turns there.
+        turns: bool,
+    },
 }
 
 /// The most notes a chain face draws: as many as a Markov register holds.
@@ -611,6 +694,24 @@ impl PartialEq for FaceDraw {
                 },
             ) => a == b && ab == bb && sa == sb && ac.is_some() == bc.is_some(),
             (Self::Chain { words: a, .. }, Self::Chain { words: b, .. }) => a == b,
+            (
+                Self::Body {
+                    glow: ag,
+                    swing: a,
+                    rings: ar,
+                    rattle: at,
+                    moves: am,
+                    ..
+                },
+                Self::Body {
+                    glow: bg,
+                    swing: b,
+                    rings: br,
+                    rattle: bt,
+                    moves: bm,
+                    ..
+                },
+            ) => ag == bg && a == b && ar == br && at == bt && am == bm,
             // Every variant named, so a new one fails to build here until
             // it says how it compares.
             (
@@ -619,7 +720,8 @@ impl PartialEq for FaceDraw {
                 | Self::NumberLine { .. }
                 | Self::PhaseRing { .. }
                 | Self::Taps { .. }
-                | Self::Chain { .. },
+                | Self::Chain { .. }
+                | Self::Body { .. },
                 _,
             ) => false,
         }
@@ -637,7 +739,8 @@ impl FaceSpec {
             | FaceDraw::NumberLine { .. }
             | FaceDraw::PhaseRing { .. }
             | FaceDraw::Taps { .. }
-            | FaceDraw::Chain { .. } => None,
+            | FaceDraw::Chain { .. }
+            | FaceDraw::Body { .. } => None,
         }
     }
 
@@ -650,7 +753,8 @@ impl FaceSpec {
             | FaceDraw::NumberLine { .. }
             | FaceDraw::PhaseRing { .. }
             | FaceDraw::Taps { .. }
-            | FaceDraw::Chain { .. } => &[],
+            | FaceDraw::Chain { .. }
+            | FaceDraw::Body { .. } => &[],
         }
     }
 

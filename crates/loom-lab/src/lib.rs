@@ -8,14 +8,19 @@
 //!
 //! An instrument that no algorithm crate holds yet is a sketch, in [`sketch`].
 
+pub mod bowed;
 pub mod instrument;
 pub mod modal;
 pub mod page;
 pub mod picture;
 pub mod player;
+pub mod plucks;
 pub mod report;
 pub mod scene;
+pub mod shaken;
 pub mod sketch;
+pub mod skins;
+pub mod solids;
 pub mod sound;
 
 pub use instrument::{Control, Entry, Instrument, Play, catalogue, find};

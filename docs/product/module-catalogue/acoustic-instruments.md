@@ -6,14 +6,14 @@ Instruments calculated as they are played, with no recordings. One type is one f
 
 | ID | Type | What it does | Traits | Phase | Req. | Status |
 |---|---|---|---|---|---|---|
-| MT-ACOUS-01 | Struck bars and bells | Bars, bells, bowls, and tines struck with a mallet or plucked with a thumb. Builds on the Modal resonator (MT-SRC-06). | | M4 | FR-LIB-32 | Planned |
-| MT-ACOUS-02 | Plucked strings | A string plucked by a finger or a pick, with a body: guitars, harps, lutes, zithers. | | M4 | FR-LIB-32 | Planned |
-| MT-ACOUS-03 | Bowed strings | A string driven by a bow whose speed, force, and place can each be moved: the violin family and its relatives. | | M4 | FR-LIB-32 | Planned |
+| MT-ACOUS-01 | Struck bars and bells | Bars, bells, bowls, and tines struck with a mallet or plucked with a thumb. Builds on modal synthesis, as the Modal resonator (MT-SRC-06) does. | | M4 | FR-LIB-32 | Built (`loom.acoustic.bars-and-bells`, [Bars and Bells](../../design/bars-and-bells.md)) |
+| MT-ACOUS-02 | Plucked strings | A string plucked by a finger or a pick, with a body: guitars, harps, lutes, zithers. | | M4 | FR-LIB-32 | Built (`loom.acoustic.plucked-string`, [Plucked String](../../design/plucked-string.md)) |
+| MT-ACOUS-03 | Bowed strings | A string driven by a bow whose speed, force, and place can each be moved: the violin family and its relatives. | Seed | M4 | FR-LIB-32 | Built (`loom.acoustic.bowed-string` and `loom.acoustic.string-section`, [Bowed String and String Section](../../design/bowed-string.md)) |
 | MT-ACOUS-04 | Reeds | A reed on a tube or a cone, driven by breath: clarinets, saxophones, oboes, bassoons. | Seed | M4 | FR-LIB-32 | Planned |
 | MT-ACOUS-05 | Flutes | A jet of air across an edge, driven by breath: flutes, whistles, pan pipes. | Seed | M4 | FR-LIB-32 | Planned |
 | MT-ACOUS-06 | Brass | Lips on a tube, with breath, lip tension, and mutes: trumpets, horns, trombones, tubas. | Seed | M4 | FR-LIB-32 | Planned |
-| MT-ACOUS-07 | Drums | A skin over air, struck by a hand, a stick, or a mallet, with a pitch that falls after a hard hit. | Seed | M4 | FR-LIB-32 | Planned |
-| MT-ACOUS-08 | Shaken and scraped | Many small hits that die away: shakers, rattles, scrapers. | Seed | M4 | FR-LIB-32 | Planned |
+| MT-ACOUS-07 | Drums | A skin over air, struck by a hand, a stick, or a mallet, with a pitch that falls after a hard hit. | Seed | M4 | FR-LIB-32 | Built (`loom.acoustic.drum`, [Drum](../../design/drum.md)) |
+| MT-ACOUS-08 | Shaken and scraped | Many small hits that die away: shakers, rattles, scrapers. | Seed | M4 | FR-LIB-32 | Built (`loom.acoustic.shaker-and-scraper`, [Shaker and Scraper](../../design/shaker-and-scraper.md)) |
 | MT-ACOUS-09 | Struck strings | Strings struck by hammers, which ring together while a pedal is down: pianos, cimbaloms, dulcimers. | | M4 | FR-LIB-32 | Idea |
 | MT-ACOUS-10 | Free reeds and organ pipes | Reeds that set their own pitch, and pipes in ranks: accordions, harmonicas, organs. | Seed | M4 | FR-LIB-32 | Idea |
 | MT-ACOUS-11 | Buzzing and sympathetic strings | Strings that touch their bridge, or ring because others do: tanpura, sitar, hurdy-gurdy. | | M4 | FR-LIB-32 | Idea |

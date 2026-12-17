@@ -37,6 +37,7 @@ use loom_dsp::saw_table::SawTable;
 use loom_dsp::shaper::match_table::{self, DRIVE_MODES};
 use loom_dsp::shaper::{Curve, Order, Waveshaper};
 use loom_dsp::slew::Slew;
+use loom_dsp::solids::{Instrument, Settings as SolidSettings, Solid};
 use loom_dsp::subharmonic::Subharmonic;
 use loom_dsp::systems::bounce::Bounce;
 use loom_dsp::systems::brownian::{Brownian, Settings as BrownianSettings};
@@ -790,5 +791,130 @@ fn living_systems_never_allocate() {
         ball.reset();
         particle.restart(Rng::new(5));
         phases.set_phases([0.0; 4]);
+    });
+}
+
+/// Each struck solid, and the change from one to the next at a strike.
+#[test]
+fn solids_never_allocate() {
+    let mut solid = Solid::new(RATE);
+    assert_no_alloc(|| {
+        for instrument in Instrument::ALL {
+            for i in 0..FRAMES {
+                let settings = SolidSettings::usual(instrument, 220.0 + i as f32);
+                let _ = solid.tick(&settings, (i % 300 == 0).then_some(1.0), i % 2 == 0);
+            }
+        }
+        solid.reset();
+    });
+}
+
+/// Each plucked string, and the change from one to the next at a pluck, a bend,
+/// a reset, and a copy.
+#[test]
+fn plucked_strings_never_allocate() {
+    use loom_dsp::plucks::{Instrument, Plucked, Settings, Technique};
+    let mut string = Plucked::new(RATE);
+    let mut other = Plucked::new(RATE);
+    assert_no_alloc(|| {
+        for instrument in Instrument::ALL {
+            for i in 0..FRAMES {
+                let settings = Settings {
+                    technique: Technique::ALL[i % 3],
+                    ..Settings::usual(instrument, 220.0 + i as f32)
+                };
+                let _ = string.tick(&settings, (i % 300 == 0).then_some(1.0), i % 2 == 0);
+            }
+        }
+        assert!(other.copy_from(&string));
+        string.reset();
+    });
+}
+
+/// Each drum, and the change from one to the next at a stroke, a tuned skin,
+/// and a reset.
+#[test]
+fn drums_never_allocate() {
+    use loom_dsp::skins::{Instrument, Settings, Skin};
+    let mut skin = Skin::new(RATE, 1);
+    assert_no_alloc(|| {
+        for instrument in Instrument::ALL {
+            for i in 0..FRAMES {
+                let settings = Settings::usual(instrument, 110.0 + i as f32);
+                let _ = skin.tick(&settings, (i % 300 == 0).then_some(1.0));
+            }
+        }
+        skin.reseed(2);
+        skin.reset(3);
+    });
+}
+
+/// Each shaken and scraped instrument, by its gate and by a moving hand, the
+/// change from one to the next, and a reset.
+#[test]
+fn shaken_instruments_never_allocate() {
+    use loom_dsp::shaken::{Instrument, Play, Settings, Shaken};
+    let mut shaken = Shaken::new(RATE, 1);
+    assert_no_alloc(|| {
+        for instrument in Instrument::ALL {
+            for i in 0..FRAMES {
+                let play = Play {
+                    hand: (i as f32 * 0.01).sin(),
+                    gate: i % 300 < 200,
+                    strike: (i % 300 == 0).then_some(1.0),
+                };
+                let _ = shaken.tick(&Settings::usual(instrument), play);
+            }
+        }
+        shaken.reseed(2);
+        shaken.reset(3);
+    });
+}
+
+/// Each bowed string with each technique, by its gate and by a moving arm, the
+/// change from one to the next, a copy, and a reset. Then a section whose players
+/// come and go.
+#[test]
+fn bowed_strings_never_allocate() {
+    use loom_dsp::bowed::section::{self, Section};
+    use loom_dsp::bowed::{Bowed, Instrument, Play, Settings, Technique};
+    let play = |i: usize| Play {
+        hz: 220.0 + i as f32 * 0.1,
+        gate: i % 300 < 200,
+        strike: i.is_multiple_of(300).then_some(1.0),
+        arm: (i as f32 * 0.001).sin(),
+    };
+    let (mut bowed, other) = (Bowed::new(RATE, 1), Bowed::new(RATE, 2));
+    let (mut players, others) = (
+        Section::new(RATE, &[1; section::SEEDS]),
+        Section::new(RATE, &[2; section::SEEDS]),
+    );
+    assert_no_alloc(|| {
+        for instrument in Instrument::ALL {
+            for technique in Technique::ALL {
+                let settings = Settings {
+                    technique,
+                    ..Settings::usual(instrument)
+                };
+                for i in 0..FRAMES {
+                    let _ = bowed.tick(&settings, play(i));
+                }
+            }
+            for count in [2, 12] {
+                let settings = section::Settings {
+                    players: count,
+                    ..section::Settings::usual(instrument)
+                };
+                for i in 0..FRAMES {
+                    let _ = players.tick(&settings, play(i));
+                }
+            }
+        }
+        bowed.reseed(2);
+        let _ = bowed.copy_from(&other);
+        bowed.reset(3);
+        players.reseed(&[2; section::SEEDS]);
+        let _ = players.copy_from(&others);
+        players.reset(&[3; section::SEEDS]);
     });
 }

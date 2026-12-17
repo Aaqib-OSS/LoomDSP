@@ -136,7 +136,7 @@ impl Case {
 use Set::{Choice, Number};
 use loom_canvas::READABLE_ZOOM;
 use loom_core::ModuleDescriptor;
-use loom_modules::{display, dynamics, eq, filter, fx, gate, lfo, route, seq, time};
+use loom_modules::{acoustic, display, dynamics, eq, filter, fx, gate, lfo, route, seq, time};
 
 /// The Delay's cases: the taps face's combinations (module-faces.md, The
 /// taps face, Acceptance criteria).
@@ -343,8 +343,14 @@ const LANES: &[Case] = &[Case::of(
 .driven()];
 
 /// The modules with cases of their own, and their cases.
-const OWN: [(&ModuleDescriptor, &[Case]); 12] = [
+const OWN: [(&ModuleDescriptor, &[Case]); 18] = [
     (&dynamics::DYNAMICS, DYNAMICS),
+    (&acoustic::BARS_AND_BELLS, BARS_AND_BELLS),
+    (&acoustic::BOWED_STRING, BOWED_STRING),
+    (&acoustic::STRING_SECTION, STRING_SECTION),
+    (&acoustic::DRUM, DRUM),
+    (&acoustic::SHAKER_AND_SCRAPER, SHAKER_AND_SCRAPER),
+    (&acoustic::PLUCKED_STRING, PLUCKED_STRING),
     (&gate::MARKOV, MARKOV),
     (&eq::EQ, EQ),
     (&fx::delay::DELAY, DELAY),
@@ -356,6 +362,77 @@ const OWN: [(&ModuleDescriptor, &[Case]); 12] = [
     (&route::SEND, SEND),
     (&route::RECEIVE, RECEIVE),
     (&seq::LANES, LANES),
+];
+
+/// The bodies that Bars and Bells rings with, each while it swings
+/// (module-faces.md, The body form).
+const BARS_AND_BELLS: &[Case] = &[
+    Case::of("Struck: tubular bells", &[("instrument", Choice("Tubular bells"))]).driven(),
+    Case::of("Struck: singing bowl", &[("instrument", Choice("Singing bowl"))]).driven(),
+    Case::of("Struck: kalimba", &[("instrument", Choice("Kalimba"))]).driven(),
+];
+
+/// The bow at both ends of its place and its weight, one without end, and the string
+/// that a hand plucks.
+const BOWED_STRING: &[Case] = &[
+    Case::of(
+        "Bowed: light, at the bridge",
+        &[("weight", Number(0.08)), ("position", Number(0.04))],
+    )
+    .driven(),
+    Case::of(
+        "Bowed: too hard, far from the bridge",
+        &[("weight", Number(1.5)), ("position", Number(0.25))],
+    )
+    .driven(),
+    Case::of("Bowed: an endless bow", &[("bow_length", Choice("Endless"))]).driven(),
+    Case::of("Plucked", &[("technique", Choice("Plucked"))]).driven(),
+];
+
+/// The fewest players, and the most at both ends of the bow's place.
+const STRING_SECTION: &[Case] = &[
+    Case::of("Two players", &[("players", Choice("2"))]).driven(),
+    Case::of(
+        "Twelve players, at the bridge",
+        &[("players", Choice("12")), ("position", Number(0.04))],
+    )
+    .driven(),
+    Case::of(
+        "Twelve players, far from the bridge",
+        &[("players", Choice("12")), ("position", Number(0.25))],
+    )
+    .driven(),
+];
+
+/// The skin struck at its rim and in its middle, and the one with wires.
+const DRUM: &[Case] = &[
+    Case::of(
+        "Struck: snare drum, ringing long",
+        &[("instrument", Choice("Snare drum")), ("ring", Number(3.0))],
+    )
+    .driven(),
+    Case::of("Struck: at the rim", &[("position", Number(0.05))]).driven(),
+    Case::of("Struck: in the middle", &[("position", Number(1.0))]).driven(),
+];
+
+/// The fewest and the most beads, and the stick over close and wide notches.
+const SHAKER_AND_SCRAPER: &[Case] = &[
+    Case::of("Shaken: the fewest beads", &[("beads", Number(0.0))]).driven(),
+    Case::of("Shaken: the most beads", &[("beads", Number(1.0))]).driven(),
+    Case::of("Scraped", &[("instrument", Choice("Güiro"))]).driven(),
+    Case::of(
+        "Scraped: close notches",
+        &[("instrument", Choice("Güiro")), ("notches", Number(2.0))],
+    )
+    .driven(),
+];
+
+/// The string plucked in three ways, and the body behind it at both ends of its
+/// share.
+const PLUCKED_STRING: &[Case] = &[
+    Case::of("Plucked: koto", &[("instrument", Choice("Koto"))]).driven(),
+    Case::of("Plucked: no body", &[("body", Number(0.0))]).driven(),
+    Case::of("Plucked: the body alone", &[("body", Number(1.0))]).driven(),
 ];
 
 /// Markov as a player meets it: in a seven-note scale, not the module

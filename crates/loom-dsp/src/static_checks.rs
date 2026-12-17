@@ -4,9 +4,9 @@
 //! the build here.
 
 use crate::{
-    additive, blend, decimate, delay, dynamics, echo, envelope, euclid, fft, filter, gradient_noise, hard_sync,
-    limiter, loudness, modal, noise, oscillator, phase, pitch_shift, random, resample, reverb, sample_read, saw_table,
-    shaper, slew, sweep, systems, voice, wavetable,
+    additive, blend, bowed, decimate, delay, dynamics, echo, envelope, euclid, fft, filter, gradient_noise, hard_sync,
+    limiter, loudness, modal, noise, oscillator, phase, pitch_shift, plucks, random, resample, reverb, ring,
+    sample_read, saw_table, shaken, shaper, skins, slew, solids, string, sweep, systems, voice, wavetable,
 };
 
 const fn is_send<T: Send>() {}
@@ -14,6 +14,8 @@ const fn is_copy<T: Copy>() {}
 
 const _: () = {
     is_send::<blend::MemberFade>();
+    is_send::<bowed::Bowed>();
+    is_send::<bowed::section::Section>();
     is_send::<delay::Allpass>();
     is_send::<delay::DelayLine>();
     is_send::<dynamics::Dynamics>();
@@ -61,6 +63,13 @@ const _: () = {
     is_send::<slew::Slew>();
     is_send::<sweep::Sweep>();
     is_send::<modal::Bank>();
+    is_send::<plucks::Plucked>();
+    is_send::<string::Wire>();
+    is_send::<ring::Mallet>();
+    is_send::<ring::Ring<8>>();
+    is_send::<shaken::Shaken>();
+    is_send::<skins::Skin>();
+    is_send::<solids::Solid>();
     is_send::<additive::Bank>();
     is_send::<systems::bounce::Bounce>();
     is_send::<systems::brownian::Brownian>();
@@ -100,6 +109,16 @@ const _: () = {
     is_copy::<shaper::Curve>();
     is_copy::<sweep::Sweep>();
     is_copy::<modal::Bank>();
+    is_copy::<plucks::Settings>();
+    is_copy::<string::Loop>();
+    is_copy::<bowed::Settings>();
+    is_copy::<bowed::section::Settings>();
+    is_copy::<shaken::Settings>();
+    is_copy::<shaken::Shaken>();
+    is_copy::<skins::Settings>();
+    is_copy::<skins::Skin>();
+    is_copy::<solids::Settings>();
+    is_copy::<solids::Solid>();
     is_copy::<additive::Bank>();
     is_copy::<additive::Partials>();
     is_copy::<systems::bounce::Bounce>();
