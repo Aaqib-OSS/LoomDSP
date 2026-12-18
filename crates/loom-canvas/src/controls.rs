@@ -1152,12 +1152,11 @@ impl ControlGeometry {
                     }
                     WidgetViewKind::Light => {
                         let b = position.clamp(0.0, 1.0);
-                        let fill = style.light(b);
                         shapes.push(circle(
                             light_centre(rect, style),
                             style.canvas.controls.light,
-                            fill,
-                            style.surfaces.tile_edge,
+                            style.lamp_fill(b),
+                            style.light(b),
                             style.canvas.controls.light_edge,
                         ));
                     }
@@ -1208,7 +1207,7 @@ impl ControlGeometry {
                             0.0,
                         ));
                     }
-                    WidgetViewKind::XyScope => {
+                    WidgetViewKind::XyScope { .. } => {
                         // The frame and a faint cross at 0. The trace has its
                         // own buffer.
                         let area = crate::trace::trace_draw_area(rect, &widget.kind, aged);
@@ -1692,7 +1691,7 @@ fn modulation_dot(kind: &WidgetViewKind, rect: Rect, mark: ModulationMark, style
             | WidgetViewKind::Scope { .. }
             | WidgetViewKind::LevelHistory
             | WidgetViewKind::Spectrum
-            | WidgetViewKind::XyScope
+            | WidgetViewKind::XyScope { .. }
             | WidgetViewKind::Shape { .. },
             _,
         ) => None,
@@ -1731,6 +1730,29 @@ pub fn modulation_dot_centre(kind: &WidgetViewKind, rect: Rect, style: &Style) -
             Point::new(rect.x + rect.width - right, rect.y + top)
         }
     }
+}
+
+/// An XY pad's focus ring, round the square and the bars on its left and
+/// bottom edges, for a stroke `focus.width * px` wide, where `px` is one
+/// screen pixel in canvas units. The stroke is drawn in screen pixels, so
+/// below 100% zoom it is wider in canvas units, and the ring stands further
+/// out so the stroke still covers neither bar. Its foot never passes the
+/// top of the caption's letters: far out, where the room under the bottom
+/// bar runs out, the caption keeps its room and the stroke may lie on the
+/// bottom bar.
+pub(crate) fn xy_focus_ring(rect: Rect, px: f32, style: &Style) -> Rect {
+    let controls = &style.canvas.controls;
+    let area = xy_area(rect, style);
+    let stroke = style.chrome.focus.width * px;
+    let away = controls.xy_bar_away + controls.xy_bar * 0.5 + stroke;
+    let over = style.chrome.focus.gap * px + stroke;
+    let top = area.y - over;
+    let letters = rect.y + rect.height - (GRID + crate::tile_text::LABEL_SIZE) * 0.5;
+    let foot = (area.y + area.height + away).min(letters);
+    Rect::new(
+        Point::new(area.x - away, top),
+        Size::new(area.width + 2.0 * away, foot - top),
+    )
 }
 
 /// Centre of a knob's dial: in the top rows of its 3 × 3 cell.
@@ -1893,7 +1915,10 @@ pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f3
             )
         }
         WidgetViewKind::Fader { vertical: false, .. } => (fader_drawn(rect, false, style), plain.radius),
-        WidgetViewKind::XyPad { .. } => (fader_drawn(rect, true, style), plain.radius),
+        // Round the square and the bars on its left and bottom edges, not
+        // the cell, which is wider. Over the square there is no bar, only
+        // the focus ring's own gap, so it is clear of what is above.
+        WidgetViewKind::XyPad { .. } => (xy_focus_ring(rect, 1.0, style), plain.radius),
         WidgetViewKind::Range { vertical, .. } => (fader_drawn(rect, *vertical, style), plain.radius),
         WidgetViewKind::Toggle => (toggle_track(rect, style).expand(round.gap), round.radius),
         WidgetViewKind::Number { .. } => (number_box(rect, style).expand(boxed.gap), boxed.radius),
@@ -1928,7 +1953,7 @@ pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f3
         | WidgetViewKind::Scope { .. }
         | WidgetViewKind::LevelHistory
         | WidgetViewKind::Spectrum
-        | WidgetViewKind::XyScope
+        | WidgetViewKind::XyScope { .. }
         | WidgetViewKind::Shape { .. }
         | WidgetViewKind::Note { .. }
         // A curve is no focus stop, so it takes no ring.
@@ -1940,6 +1965,35 @@ pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f3
         // (module-faces.md, A face as a focus stop). The overlay keeps the
         // inset in screen pixels.
         WidgetViewKind::Face(_) => (rect.expand(-crate::face::FOCUS_INSET), style.faces.well.radius),
+    }
+}
+
+/// MIDI learn's armed mark on a control that also has the focus ring, inside
+/// that ring, so the focus stays the outer mark (visual-system.md, Marks on
+/// controls).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArmedInFocus {
+    /// A whole ring: its outer box and its corner radius.
+    Ring(Rect, f32),
+    /// A bar at each end of a list's or a number's box. Their text fills the
+    /// box's height and their caption stands close above it, so a second ring
+    /// would cover letters inside the focus ring or outside it.
+    Ends([Rect; 2]),
+}
+
+/// Where the armed mark goes inside the focus ring of a control, at `px`
+/// world units a screen pixel.
+pub fn armed_in_focus(kind: &WidgetViewKind, rect: Rect, style: &Style, px: f32) -> ArmedInFocus {
+    let (ring, radius) = focus_ring(kind, rect, style);
+    let focus = style.chrome.focus.width * px;
+    let inner = ring.expand(-focus);
+    match kind {
+        WidgetViewKind::Select { .. } | WidgetViewKind::Number { .. } => {
+            let width = style.canvas.learn_armed_width * px;
+            let bar = |x: f32| Rect::new(Point::new(x, inner.y), Size::new(width, inner.height));
+            ArmedInFocus::Ends([bar(inner.x), bar(inner.x + inner.width - width)])
+        }
+        _ => ArmedInFocus::Ring(inner, (radius - focus).max(0.0)),
     }
 }
 

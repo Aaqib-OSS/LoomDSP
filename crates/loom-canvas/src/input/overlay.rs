@@ -256,6 +256,7 @@ impl CanvasModel<'_> {
         // MIDI learn mode outlines every control on screen, and the armed
         // one more strongly, so the user sees what a click will do.
         if let Some(learn) = self.learn {
+            let focus = self.ringed_control(state);
             let visible_modules = self
                 .scene
                 .modules()
@@ -271,22 +272,66 @@ impl CanvasModel<'_> {
                     let Some(rect) = module.widget_bounds(index) else {
                         continue;
                     };
-                    // The armed control's outline in the value orange, and
-                    // the others a thinner ring in the focus blue, each its
-                    // token's width on screen (visual-system.md, Marks on
-                    // controls).
+                    // The armed control has a whole ring in the value
+                    // orange, and the others a dashed one, so the one solid
+                    // blue ring is the focus (visual-system.md, Marks on
+                    // controls). Every width is its token's on screen.
                     let (ring, radius) = focus_ring(&view.kind, rect, self.style);
-                    let (colour, width) = if learn.armed.contains(&(module.id, index)) {
-                        (p.canvas.learn_armed, p.canvas.learn_armed_width)
-                    } else {
-                        (p.roles.focus, p.canvas.learn_ready_width)
-                    };
-                    overlay.shapes.push(marks::ring(ring, radius, width * px, colour));
+                    let focused = focus == Some((module.id, index));
+                    if learn.armed.contains(&(module.id, index)) {
+                        let (width, colour) = (p.canvas.learn_armed_width * px, p.canvas.learn_armed);
+                        let mark = if focused {
+                            armed_in_focus(&view.kind, rect, self.style, px)
+                        } else {
+                            ArmedInFocus::Ring(ring, radius)
+                        };
+                        match mark {
+                            ArmedInFocus::Ring(ring, radius) => {
+                                overlay.shapes.push(marks::ring(ring, radius, width, colour));
+                            }
+                            ArmedInFocus::Ends(bars) => overlay
+                                .shapes
+                                .extend(bars.map(|bar| Shape::new(bar, 0.0, colour, Color::TRANSPARENT, 0.0))),
+                        }
+                    } else if !focused {
+                        let [on, off] = p.canvas.learn_ready_dash;
+                        overlay.shapes.extend(marks::dashed(
+                            ring,
+                            p.canvas.learn_ready_width * px,
+                            on * px,
+                            off * px,
+                            p.roles.focus,
+                        ));
+                    }
                 }
             }
         }
         self.panel_edit_marks(state, visible, &mut overlay);
         overlay
+    }
+
+    /// The widget that draws the focus ring, by its module and its place in
+    /// the panel: the one question both the ring and MIDI learn's marks ask,
+    /// so a control always has one of them.
+    ///
+    /// The ring shows for keyboard focus only. After a click or a drag the
+    /// pointer already shows where the user is, and the ring would only crowd
+    /// the value text (#92). In a larger view the widget keeps its place while
+    /// the dialog's list or button has the keys, so it draws no ring then: one
+    /// ring at a time. A control that went inert under the focus, such as one
+    /// bound to a slot whose part was just removed, gets no ring. A face draws
+    /// its own (`face_marks`). A step grid is no control but takes the ring
+    /// round it, as a control does.
+    fn ringed_control(&self, state: &CanvasInput) -> Option<(u32, usize)> {
+        let keys_beside = self.larger && self.focus_policy.text_field_keys;
+        let (module, widget) = state.focus.tab_control().filter(|_| !keys_beside)?;
+        let view = self.scene.module(module)?.panel.widgets.get(widget)?;
+        let takes_ring = view.is_control()
+            || matches!(
+                view.kind,
+                WidgetViewKind::Grid(_) | WidgetViewKind::Keys | WidgetViewKind::Curve(_)
+            );
+        (self.selection.contains(&module) && takes_ring).then_some((module, widget))
     }
 
     /// The overlay with nothing left out for being off screen. `lines`
@@ -424,7 +469,7 @@ impl CanvasModel<'_> {
                     index: cable.to.1,
                 };
                 if let (Some(a), Some(b)) = (self.scene.port_position(from), self.scene.port_position(to)) {
-                    overlay.cables.push(Cable::installed(a, b, cable, p).focused());
+                    overlay.cables.push(Cable::installed(a, b, cable, p));
                 }
             }
         }
@@ -451,7 +496,7 @@ impl CanvasModel<'_> {
                 }),
             );
             if let (Some(a), Some(b)) = ends {
-                let line = Cable::installed(a, b, cable, p).focused();
+                let line = Cable::installed(a, b, cable, p);
                 let (zoom, scale) = (state.camera.zoom, self.display_scale);
                 let edge = p.canvas.selection.edge;
                 let gap = p.chrome.focus.gap;
@@ -498,21 +543,9 @@ impl CanvasModel<'_> {
         self.row_marks(state, &mut overlay);
         self.face_marks(state, &mut overlay);
         self.corner_marks(state, &mut overlay);
-        // The focus ring shows for keyboard focus only. After a click or a
-        // drag the pointer already shows where the user is, and the ring
-        // would only crowd the value text (#92). In a larger view the widget
-        // keeps its place while the dialog's list or button has the keys,
-        // so it draws no ring then: one ring at a time.
-        let keys_beside = self.larger && self.focus_policy.text_field_keys;
-        if let Some((module, widget)) = state.focus.tab_control().filter(|_| !keys_beside)
-            && self.selection.contains(&module)
+        if let Some((module, widget)) = self.ringed_control(state)
             && let Some(m) = self.scene.module(module)
             && let (Some(rect), Some(view)) = (m.widget_bounds(widget), m.panel.widgets.get(widget))
-            // A control that went inert under the focus, such as one bound
-            // to a slot whose part was just removed, gets no ring. A face
-            // draws its own (`face_marks`). A step grid is no control but
-            // takes the ring round it, as a control does.
-            && (view.is_control() || matches!(view.kind, WidgetViewKind::Grid(_) | WidgetViewKind::Keys | WidgetViewKind::Curve(_)))
         {
             let (ring, radius) = match view.kind {
                 // A step grid's lane names and cells reach its edges, so its
@@ -522,6 +555,12 @@ impl CanvasModel<'_> {
                     let reach = (p.chrome.focus.gap + p.chrome.focus.width) * px;
                     (rect.expand(reach), p.canvas.controls.focus_plain.radius + reach)
                 }
+                // An XY pad's ring clears its bars at every zoom: its
+                // stroke is in screen pixels.
+                WidgetViewKind::XyPad { .. } => (
+                    crate::controls::xy_focus_ring(rect, px, self.style),
+                    p.canvas.controls.focus_plain.radius,
+                ),
                 _ => focus_ring(&view.kind, rect, self.style),
             };
             overlay
@@ -654,8 +693,7 @@ impl CanvasModel<'_> {
                         Cable::new(start, end, colour, false, p)
                     } else {
                         Cable::new(end, start, colour, false, p)
-                    }
-                    .focused();
+                    };
                     overlay.cables.push(cable);
                 }
             }
@@ -776,7 +814,7 @@ impl CanvasModel<'_> {
             } else {
                 p.assignment_off()
             };
-            let mut line = Cable::new(start, end, colour, true, p).thin().focused();
+            let mut line = Cable::new(start, end, colour, true, p).thin();
             if !m.enabled {
                 line = line.half_width();
             }

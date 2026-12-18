@@ -275,7 +275,9 @@ fn a_spectrum_has_a_grid_only_close_up() {
 #[test]
 fn an_xy_scope_fades_and_has_a_dot_at_the_reduced_step() {
     let mut scene_module = history_scene().modules()[0].clone();
-    scene_module.panel.widgets[0].kind = WidgetViewKind::XyScope;
+    scene_module.panel.widgets[0].kind = WidgetViewKind::XyScope {
+        signal: loom_style::SignalRole::Modulation,
+    };
     let scene = Scene::new(vec![scene_module], Vec::new());
     let style = loom_style::DARK;
     let mut traces = ScopeTraces::new();
@@ -297,6 +299,9 @@ fn an_xy_scope_fades_and_has_a_dot_at_the_reduced_step() {
     );
     assert_eq!(close.segments.len(), 3);
     assert_ne!(close.segments[0], close.segments[2]);
+    let role = loom_style::SignalRole::Modulation;
+    let newest = loom_ui::paint::packed(style.trace_fade(role, 1.0));
+    assert_eq!(close.segments[2].colour(), newest, "the path has its signal's colour");
     traces.set(
         7,
         0,
@@ -316,6 +321,8 @@ fn an_xy_scope_fades_and_has_a_dot_at_the_reduced_step() {
     assert_eq!(middle.segments.len(), 1);
     let (from, to) = middle.segments[0].ends();
     assert_eq!(from, to, "a dot");
+    let colour = loom_ui::paint::packed(style.signal(role));
+    assert_eq!(middle.segments[0].colour(), colour, "the point has its signal's colour");
 }
 
 /// An XY scope in dot mode draws each point as a dot, the newest
@@ -324,7 +331,9 @@ fn an_xy_scope_fades_and_has_a_dot_at_the_reduced_step() {
 #[test]
 fn an_xy_scope_in_dot_mode_draws_dots() {
     let mut scene_module = history_scene().modules()[0].clone();
-    scene_module.panel.widgets[0].kind = WidgetViewKind::XyScope;
+    scene_module.panel.widgets[0].kind = WidgetViewKind::XyScope {
+        signal: loom_style::SignalRole::Modulation,
+    };
     let scene = Scene::new(vec![scene_module], Vec::new());
     let style = loom_style::DARK;
     let mut traces = ScopeTraces::new();
@@ -356,13 +365,30 @@ fn an_xy_scope_in_dot_mode_draws_dots() {
         geometry.segments[2].colour(),
         "older dots fade"
     );
+    // A run's one dot has the age of the run's first point: the fourth of five.
+    let fadest = style.canvas.trace.xy_fadest;
+    let age = fadest + (1.0 - fadest) * 0.75;
+    let newest = style.trace_fade(loom_style::SignalRole::Modulation, age);
+    assert_eq!(
+        geometry.segments[2].colour(),
+        loom_ui::paint::packed(newest),
+        "the dots have their signal's colour"
+    );
 }
 
 /// A grown XY scope stays square and centred, so a circle stays a circle, and
 /// its trace is drawn inside that square (panel-widgets.md, XY scope).
 #[test]
 fn an_xy_scope_stays_square_when_it_grows() {
-    let xy = |rect| trace_draw_area(rect, &WidgetViewKind::XyScope, false);
+    let xy = |rect| {
+        trace_draw_area(
+            rect,
+            &WidgetViewKind::XyScope {
+                signal: loom_style::SignalRole::Audio,
+            },
+            false,
+        )
+    };
     let wide = xy(Rect::new(Point::new(10.0, 20.0), Size::new(400.0, 100.0)));
     assert_eq!(wide.width, wide.height);
     assert_eq!(wide.center(), Point::new(210.0, 70.0));
@@ -375,7 +401,9 @@ fn an_xy_scope_stays_square_when_it_grows() {
     assert_eq!(tall.center(), Point::new(50.0, 200.0));
 
     let mut module = history_scene().modules()[0].clone();
-    module.panel.widgets[0].kind = WidgetViewKind::XyScope;
+    module.panel.widgets[0].kind = WidgetViewKind::XyScope {
+        signal: loom_style::SignalRole::Audio,
+    };
     module.size = Some((60, 20));
     let rect = module.widget_bounds(0).unwrap();
     assert!(rect.width > rect.height, "the widget itself is wide");
@@ -456,7 +484,9 @@ fn snapshot_kinds() -> [WidgetViewKind; 5] {
         },
         WidgetViewKind::LevelHistory,
         WidgetViewKind::Spectrum,
-        WidgetViewKind::XyScope,
+        WidgetViewKind::XyScope {
+            signal: loom_style::SignalRole::Audio,
+        },
         WidgetViewKind::Face(Box::new(face)),
     ]
 }
@@ -524,12 +554,12 @@ fn an_age_has_a_row_of_its_own_under_the_picture() {
             let area = trace_draw_area(rect, &kind, true);
             assert!(area.y + area.height <= row + 0.01, "{name}: {area:?}");
             assert!(area.height >= 0.5 * whole.height.min(area.width), "{name}: {area:?}");
-            if kind == WidgetViewKind::XyScope {
+            if matches!(kind, WidgetViewKind::XyScope { .. }) {
                 assert!((area.width - area.height).abs() < 1e-3, "{name}: {area:?}");
             }
             let values = crate::PanelValues::new();
             let controls = crate::controls::ControlGeometry::build(&scene, &values, STILL, &loom_style::DARK);
-            if matches!(kind, WidgetViewKind::Scope { .. } | WidgetViewKind::XyScope) {
+            if matches!(kind, WidgetViewKind::Scope { .. } | WidgetViewKind::XyScope { .. }) {
                 let zero = loom_style::DARK.canvas.controls.zero_line;
                 let middle = area.center_y() - zero / 2.0;
                 assert!(
@@ -563,7 +593,7 @@ fn a_display_with_no_age_keeps_its_whole_area() {
         let whole = trace_draw_area(rect, &kind, false);
         match &kind {
             WidgetViewKind::Face(face) => assert_eq!(whole, crate::face::FaceLayout::new(rect, face).plot),
-            WidgetViewKind::XyScope => assert_eq!(whole.center(), trace_area(rect).center()),
+            WidgetViewKind::XyScope { .. } => assert_eq!(whole.center(), trace_area(rect).center()),
             _ => assert_eq!(whole, trace_area(rect)),
         }
     }
