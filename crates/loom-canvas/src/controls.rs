@@ -101,6 +101,11 @@ pub struct WidgetValue {
     /// a veil of the tile's colour, and its hover text says why
     /// (sub-patches.md, Empty slots).
     pub dimmed: bool,
+    /// Knob: the position the value arc starts from, from 0 to 1: the
+    /// place of 0 when the span holds 0 inside it, such as an offset, a
+    /// pan, or Macro on -1 to 1, otherwise 0, the minimum
+    /// (visual-system.md, Knobs).
+    pub origin: f32,
     /// Set while the value is past an end of the control's travel: an arrow
     /// at that end points past it (panels.md, Values on the front panel).
     pub beyond: Option<Beyond>,
@@ -782,6 +787,7 @@ impl ControlGeometry {
                 // A control with nothing behind it shows no value: its
                 // track and body only (sub-patches.md, Empty slots).
                 let dimmed = values.get(module.id, index).is_some_and(|v| v.dimmed);
+                let origin = values.get(module.id, index).map_or(0.0, |v| v.origin);
                 let modulation = values
                     .get(module.id, index)
                     .map_or(ModulationMark::None, |v| v.modulation);
@@ -805,12 +811,25 @@ impl ControlGeometry {
                         // At least a short cap, so a knob at its minimum
                         // still reads as live (visual-system.md, Knobs).
                         if !dimmed {
+                            // From the origin to the value, either way,
+                            // with at least a short cap at the origin, so
+                            // a value there still reads as live
+                            // (visual-system.md, Knobs).
+                            let origin = origin.clamp(0.0, 1.0);
+                            let (from, to) = if t >= origin { (origin, t) } else { (t, origin) };
+                            let (from, to) = if to - from >= knob.start_cap {
+                                (from, to)
+                            } else if origin > 0.0 {
+                                (origin - knob.start_cap / 2.0, origin + knob.start_cap / 2.0)
+                            } else {
+                                (0.0, knob.start_cap)
+                            };
                             arcs.push(ArcShape::new(
                                 centre,
                                 knob.radius,
                                 knob.arc,
-                                knob.start,
-                                knob.sweep * t.max(knob.start_cap),
+                                knob.start + knob.sweep * from,
+                                knob.sweep * (to - from),
                                 style.roles.value,
                             ));
                         }

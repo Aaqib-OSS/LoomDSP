@@ -147,6 +147,15 @@ pub struct ParamOptions {
     /// "+9 dB" at 0.25 of +36 dB, or `None`. Set with
     /// [`ParamSpec::reads_in_db`] and [`ParamSpec::reads_in_db_per`].
     pub db_span: Option<DbSpan>,
+    /// The bounds for each choice of another parameter, when the value's
+    /// span follows a choice, such as Macro's Value, 0 to 1 or -1 to 1
+    /// (ADR-0095), or `None`. Set with [`ParamSpec::bounds_per`].
+    pub bounds: Option<BoundsPerChoice>,
+    /// True for an absolute value whose span holds 0, such as a note or a
+    /// trigger level: its knob's arc runs from its minimum, not from 0,
+    /// because 0 does not mean "no change" (visual-system.md, Knobs). Set
+    /// with [`ParamSpec::arc_from_minimum`].
+    pub arc_from_minimum: bool,
     /// The unit's word for one, when a value that moves smoothly reads in
     /// whole units, such as the Bit Reducer's Bits, "8 bits" and "1 bit",
     /// or `None`. Set with [`ParamSpec::reads_whole`].
@@ -229,6 +238,21 @@ pub enum DbSpan {
         /// The span for each choice, by index from 0.
         spans: &'static [f32],
     },
+}
+
+/// The bounds of a value for each choice of another parameter of the same
+/// module (ADR-0095). [`ModuleDescriptor::spec_at`] resolves it to the
+/// bounds of the choice the module holds. The registry checks that `param`
+/// is a graph-shaping choice with one span for each choice, each inside the
+/// value's `min` and `max` and holding its default.
+///
+/// [`ModuleDescriptor::spec_at`]: crate::ModuleDescriptor::spec_at
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundsPerChoice {
+    /// The choice parameter's name.
+    pub param: &'static str,
+    /// The bounds for each choice, by index from 0.
+    pub spans: &'static [(f32, f32)],
 }
 
 /// A condition on one choice parameter of the same module (ADR-0030).
@@ -322,6 +346,8 @@ impl ParamOptions {
         centred: None,
         mix_words: None,
         db_span: None,
+        bounds: None,
+        arc_from_minimum: false,
         whole_one: None,
         note_name: false,
         zero_word: None,
@@ -785,6 +811,21 @@ impl ParamSpec {
     /// span for each choice.
     pub const fn reads_in_db_per(mut self, param: &'static str, spans: &'static [f32]) -> Self {
         self.options.db_span = Some(DbSpan::PerChoice { param, spans });
+        self
+    }
+
+    /// Gives the value the bounds `spans[i]` while parameter `param` holds
+    /// choice `i` (ADR-0095). `min` and `max` stay the outer bounds.
+    pub const fn bounds_per(mut self, param: &'static str, spans: &'static [(f32, f32)]) -> Self {
+        self.options.bounds = Some(BoundsPerChoice { param, spans });
+        self
+    }
+
+    /// Marks an absolute value, such as a note or a trigger level, whose
+    /// knob arcs from its minimum even though its span holds 0
+    /// (visual-system.md, Knobs).
+    pub const fn arc_from_minimum(mut self) -> Self {
+        self.options.arc_from_minimum = true;
         self
     }
 

@@ -693,6 +693,7 @@ pub static PITCH_CONSTANT: ModuleDescriptor = ModuleDescriptor {
         unit: "st",
         options: ParamOptions::DEFAULT,
     }
+    .arc_from_minimum()
     .smooth(0.005)],
     role: ModuleRole::Dsp(|config| {
         Box::new(PitchConstant {
