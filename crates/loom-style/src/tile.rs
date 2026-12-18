@@ -23,8 +23,8 @@ pub const TILE_WIDTH: f32 = MIN_COLUMNS as f32 * GRID;
 /// of them wide.
 pub const LABEL_COLUMNS: u8 = 4;
 /// Width of the output column beside a panel, in grid units: one unit more
-/// than a label column, so a label of a number and a word, such as
-/// "1 accent", is whole (panels.md, Beside the ports).
+/// than a label column, so a short label of two words, such as
+/// "Out left", is whole (panels.md, Beside the ports).
 pub const BESIDE_COLUMNS: u8 = 5;
 /// Space between the last port row and the panel.
 pub const PANEL_TOP: f32 = DARK.canvas.tile.panel_top;
@@ -50,15 +50,19 @@ pub fn tile_size(inputs: usize, outputs: usize, panel_width: u8, panel_height: u
 /// wide, and the tile is as tall as the taller of the output column and
 /// the inputs with the panel under them (panels.md, Beside the ports).
 pub fn tile_size_of(inputs: usize, outputs: usize, (width, height): (u8, u8), beside_ports: bool) -> Size {
-    let units = if beside_ports {
-        width.saturating_add(BESIDE_COLUMNS)
-    } else {
-        width
+    let units = match (width, beside_ports) {
+        (0, _) => 0,
+        (width, true) => width.saturating_add(PANEL_MARGIN + BESIDE_COLUMNS),
+        (width, false) => width.saturating_add(PANEL_MARGIN),
     };
     let units = units.max(2 * LABEL_COLUMNS).max(MIN_COLUMNS);
     let height = (content_height(inputs, outputs, height, beside_ports) / GRID).ceil() * GRID;
     Size::new(f32::from(units) * GRID, height)
 }
+
+/// The room a tile keeps beside its panel, half of it on each side, so no
+/// control touches the tile's side (visual-system.md, Shared measures).
+pub const PANEL_MARGIN: u8 = 1;
 
 /// The gap between two columns of placed tiles, for their cables
 /// (`docs/design/auto-placement.md`).

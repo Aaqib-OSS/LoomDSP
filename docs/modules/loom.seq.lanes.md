@@ -24,18 +24,18 @@ Four rows of steps, each with its own length and rate, that drift against each o
 
 | Port | Signal | Polarity | Description |
 |---|---|---|---|
-| **1 gate** (`gate1`) | gate | unipolar | High for Gate length of each step row 1 plays. |
-| **1 value** (`value1`) | modulation | bipolar | Row 1's value, or the note it picks on a Pitch row, held over rests. |
-| **1 accent** (`accent1`) | gate | unipolar | High as gate 1 is, on accented steps only. |
-| **2 gate** (`gate2`) | gate | unipolar | High for Gate length of each step row 2 plays. |
-| **2 value** (`value2`) | modulation | bipolar | Row 2's value, or the note it picks on a Pitch row, held over rests. |
-| **2 accent** (`accent2`) | gate | unipolar | High as gate 2 is, on accented steps only. |
-| **3 gate** (`gate3`) | gate | unipolar | High for Gate length of each step row 3 plays. |
-| **3 value** (`value3`) | modulation | bipolar | Row 3's value, or the note it picks on a Pitch row, held over rests. |
-| **3 accent** (`accent3`) | gate | unipolar | High as gate 3 is, on accented steps only. |
-| **4 gate** (`gate4`) | gate | unipolar | High for Gate length of each step row 4 plays. |
-| **4 value** (`value4`) | modulation | bipolar | Row 4's value, or the note it picks on a Pitch row, held over rests. |
-| **4 accent** (`accent4`) | gate | unipolar | High as gate 4 is, on accented steps only. |
+| **Row 1 gate** (`gate1`) | gate | unipolar | High for Gate length of each step row 1 plays. |
+| **Row 1 value** (`value1`) | modulation | bipolar | Row 1's value, or the note it picks on a Pitch row, held over rests. |
+| **Row 1 accent** (`accent1`) | gate | unipolar | High as gate 1 is, on accented steps only. |
+| **Row 2 gate** (`gate2`) | gate | unipolar | High for Gate length of each step row 2 plays. |
+| **Row 2 value** (`value2`) | modulation | bipolar | Row 2's value, or the note it picks on a Pitch row, held over rests. |
+| **Row 2 accent** (`accent2`) | gate | unipolar | High as gate 2 is, on accented steps only. |
+| **Row 3 gate** (`gate3`) | gate | unipolar | High for Gate length of each step row 3 plays. |
+| **Row 3 value** (`value3`) | modulation | bipolar | Row 3's value, or the note it picks on a Pitch row, held over rests. |
+| **Row 3 accent** (`accent3`) | gate | unipolar | High as gate 3 is, on accented steps only. |
+| **Row 4 gate** (`gate4`) | gate | unipolar | High for Gate length of each step row 4 plays. |
+| **Row 4 value** (`value4`) | modulation | bipolar | Row 4's value, or the note it picks on a Pitch row, held over rests. |
+| **Row 4 accent** (`accent4`) | gate | unipolar | High as gate 4 is, on accented steps only. |
 
 ## Parameters
 
@@ -62,15 +62,11 @@ Four rows of steps, each with its own length and rate, that drift against each o
 
 ## Panel
 
-51 by 17 grid units.
+40 by 17 grid units.
 
 - Select: **Source** (`read`)
 - Number: **Division** (`division`)
 - Attribute picker: what the step grid on **Pattern** (`pattern`) shows (Value, Chance, Repeat, Accent)
-- Ring: **Step 1** (`step1`), out of **Steps 1** (`steps1`): The step the row plays, counted from 1; 0 before its first.
-- Ring: **Step 2** (`step2`), out of **Steps 2** (`steps2`): The step the row plays, counted from 1; 0 before its first.
-- Ring: **Step 3** (`step3`), out of **Steps 3** (`steps3`): The step the row plays, counted from 1; 0 before its first.
-- Ring: **Step 4** (`step4`), out of **Steps 4** (`steps4`): The step the row plays, counted from 1; 0 before its first.
 - Step grid: **Pattern** (`pattern`), lanes Row 1, Row 2, Row 3, Row 4
 - Number: **Steps 1** (`steps1`)
 - Select: **Rate 1** (`rate1`)
@@ -80,7 +76,6 @@ Four rows of steps, each with its own length and rate, that drift against each o
 - Select: **Rate 3** (`rate3`)
 - Number: **Steps 4** (`steps4`)
 - Select: **Rate 4** (`rate4`)
-- Readout: **Line-up cycle length** (`cycle_length`): How long until every row is back at its first step together: bars, or clocks in Clock mode; 0 when it is longer than 999 or in Select mode.
 - Readout: **Line-up cycle** (`cycle`): Where the rows are in the cycle after which they all line up again, from 0 to 1.
 - Knob: **Gate length** (`length`)
 

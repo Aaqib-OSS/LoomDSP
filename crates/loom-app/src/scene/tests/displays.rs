@@ -39,9 +39,9 @@ fn meters_and_lights_show_labels_and_descriptions() {
     let light = panel_view(&env::ENVELOPE)
         .widgets
         .into_iter()
-        .find(|widget| widget.kind == WidgetViewKind::Light && widget.label == "Level")
+        .find(|widget| matches!(widget.kind, WidgetViewKind::Light { .. }) && widget.label == "Level")
         .unwrap();
-    assert_eq!(light.kind, WidgetViewKind::Light);
+    assert!(matches!(light.kind, WidgetViewKind::Light { .. }));
     assert_eq!(light.label, "Level");
     assert_eq!(
         light.hover,
@@ -154,7 +154,7 @@ fn the_level_meter_closes_up_its_history() {
 #[test]
 fn a_new_tile_uses_the_default_panel() {
     assert_eq!(default_panel_size(&display::METER), (3, 6));
-    assert_eq!(default_panel_size(&display::SCOPE), (9, 8));
+    assert_eq!(default_panel_size(&display::SCOPE), (11, 8));
 }
 
 /// Changing `view` changes the scene's layout key, and the tile's width and

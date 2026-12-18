@@ -734,8 +734,13 @@ impl CanvasModel<'_> {
                         drag,
                         last,
                         position,
+                        still,
                     } => {
-                        let along = drag.along(screen);
+                        // A click's small shake must not change a number.
+                        if still.is_some_and(|start| start.distance(screen) > CLICK_SLOP) {
+                            *still = None;
+                        }
+                        let along = if still.is_some() { *last } else { drag.along(screen) };
                         let next = drag.moved(*position, along - *last, state.modifiers.shift);
                         *last = along;
                         if next != *position {
@@ -827,10 +832,7 @@ impl CanvasModel<'_> {
                             self.emit(out, event);
                         }
                     }
-                    Interaction::Holding { .. }
-                    | Interaction::Scrolling { .. }
-                    | Interaction::StepButton(_)
-                    | Interaction::Idle => {}
+                    Interaction::Holding { .. } | Interaction::Scrolling { .. } | Interaction::Idle => {}
                     Interaction::Playing { .. } => {
                         let world = state.camera.to_world(screen);
                         self.drag_key(state, world, out);
@@ -892,7 +894,6 @@ impl CanvasModel<'_> {
                     Interaction::Moving { .. }
                         | Interaction::Resizing { .. }
                         | Interaction::Turning { .. }
-                        | Interaction::StepButton(_)
                         | Interaction::Pad { .. }
                         | Interaction::Handle { .. }
                         | Interaction::Range { .. }
@@ -1007,6 +1008,14 @@ impl CanvasModel<'_> {
                             self.emit(out, CanvasEvent::OpenLarger { module, widget });
                         }
                     },
+                    // A number is its own field: a click that did not move
+                    // opens it for typing (panel-widgets.md, Number).
+                    Interaction::Turning {
+                        module,
+                        widget,
+                        still: Some(_),
+                        ..
+                    } if *button == PointerButton::Left => self.open_shown_value(state, module, widget),
                     Interaction::Holding { module, widget } => {
                         if !Self::key_holds_button(state, module, widget) {
                             self.emit(out, CanvasEvent::ButtonReleased { module, widget });
@@ -1039,7 +1048,6 @@ impl CanvasModel<'_> {
                     | Interaction::Scrolling { .. }
                     | Interaction::Moving { .. }
                     | Interaction::Turning { .. }
-                    | Interaction::StepButton(_)
                     | Interaction::Pad { .. }
                     | Interaction::Handle { .. }
                     | Interaction::Range { .. }
@@ -1257,13 +1265,6 @@ impl CanvasModel<'_> {
             Hit::Widget { module, widget } => {
                 self.select_for_edit(module, out);
                 state.focus.set(module, widget, false);
-                // A step button steps, and its second press is another
-                // step, never a reset (panel-widgets.md, Number).
-                if let Some(button) = self.step_button_under(module, widget, world) {
-                    state.last_click = None;
-                    self.press_step_button(state, (module, widget, button), now, out);
-                    return;
-                }
                 // Where a double-click resets, and so what it must land on
                 // twice: `low` then `high` is not a double-click.
                 let reset = self.reset_part(module, widget, world);
@@ -1359,12 +1360,14 @@ impl CanvasModel<'_> {
                                 drag,
                                 last: drag.along(screen),
                                 position,
+                                still: matches!(self.widget_kind(module, widget), Some(WidgetViewKind::Number { .. }))
+                                    .then_some(screen),
                             },
                             out,
                         );
                         return;
                     }
-                    Some(WidgetViewKind::Toggle) => {
+                    Some(WidgetViewKind::Toggle { .. }) => {
                         Some(ChoiceClick::Set(module, widget, if position > 0.5 { 0.0 } else { 1.0 }))
                     }
                     Some(WidgetViewKind::Radio { options }) => self
@@ -1571,7 +1574,7 @@ impl CanvasModel<'_> {
         match self.opening {
             Some(Opening::At { zoom, centre }) => {
                 let zoom = zoom
-                    .unwrap_or(DARK.detail_zooms().full)
+                    .unwrap_or(crate::DEFAULT_ZOOM)
                     .clamp(crate::MIN_ZOOM, crate::MAX_ZOOM);
                 let centre = centre.unwrap_or(world.center());
                 state.camera = Camera {

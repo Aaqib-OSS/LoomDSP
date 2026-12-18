@@ -194,7 +194,9 @@ fn check_values(
                 .load_range(None, value)
                 .map_or(*spec, |(range, _)| spec.in_range(range));
             let text = crate::param::format(&ranged, value);
-            if item.fit_value(tile, style, &text) != text {
+            // A unit that does not fit is left out; a digit never is.
+            let text = item.fit_value(tile, style, &text);
+            if text.ends_with('…') {
                 cut.insert((d.id, spec.name));
                 continue;
             }
@@ -298,15 +300,17 @@ fn bounds_before_637(tile: &ModuleView, index: usize) -> Option<loom_ui_core::Re
     } else {
         Size::ZERO
     };
+    // A control right of the display moves with its edge, beside it or not.
+    let moved = !widget.kind.draws_a_trace()
+        && (0..widgets.len())
+            .filter(|&i| !widgets[i].hidden && widgets[i].kind.draws_a_trace())
+            .any(|i| widget.x >= widgets[i].x + widgets[i].size().0);
     let pushed = lowest.is_some_and(|d| widget.y >= widgets[d].y + widgets[d].size().1);
     let origin = tile.panel_origin();
     Some(Rect::new(
         Point::new(
-            origin.x + f32::from(widget.x) * GRID,
-            origin.y + f32::from(widget.y) * GRID + if pushed { extra.height } else { 0.0 }
-                // A box level with a grid's cells stands half a unit higher
-                // (panels.md, Level with a grid's rows), as before #637.
-                - if widget.level { GRID * 0.5 } else { 0.0 },
+            origin.x + f32::from(widget.x) * GRID + if moved { extra.width } else { 0.0 },
+            origin.y + f32::from(widget.y) * GRID + if pushed { extra.height } else { 0.0 },
         ),
         Size::new(f32::from(w) * GRID + grow.width, f32::from(h) * GRID + grow.height),
     ))
@@ -390,4 +394,26 @@ fn targets_of(scene: &loom_canvas::Scene, m: &loom_canvas::ModuleView) -> Vec<Ta
         }
     }
     out
+}
+
+/// A row is a row of knobs only while a knob in it shows: Drum's Instrument
+/// list names itself below, level with Snares and Tension, on a snare drum,
+/// and above, as in a row of boxes, on a tom, which hides them (panels.md,
+/// rule 3).
+#[test]
+fn a_row_without_its_knobs_names_its_boxes_above() {
+    let d = &loom_modules::acoustic::DRUM;
+    let side = |instrument: f32| {
+        let mut values: Vec<f32> = d.params.iter().map(|p| p.default).collect();
+        values[d.param_index("instrument").expect("instrument")] = instrument;
+        let panel = panel_for(d, &values);
+        let list = panel
+            .widgets
+            .iter()
+            .find(|w| w.label == "Instrument")
+            .expect("the list");
+        list.kind.name_side()
+    };
+    assert_eq!(side(3.0), loom_canvas::NameSide::Below, "a snare drum shows its knobs");
+    assert_eq!(side(1.0), loom_canvas::NameSide::Above, "a tom hides them");
 }

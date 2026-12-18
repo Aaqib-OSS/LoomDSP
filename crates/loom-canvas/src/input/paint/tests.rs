@@ -202,7 +202,7 @@ fn text_too_small_to_read_is_not_painted() {
             .collect::<Vec<_>>()
     };
     assert!(at(0.2).is_empty());
-    assert_eq!(at(0.6), ["Osc"]);
+    assert_eq!(at(0.5), ["Osc"]);
     assert!(at(0.7).len() > 1, "{:?}", at(0.7));
 }
 
@@ -283,6 +283,7 @@ fn a_focused_inert_knob_keeps_its_caption() {
 fn an_open_choice_list_paints_in_its_own_layer_over_the_tile_text() {
     let scene = scene(vec![widget(
         WidgetViewKind::Select {
+            name: crate::NameSide::Above,
             app: None,
             options: vec!["ADSR".into(), "AD".into()],
         },
@@ -574,6 +575,7 @@ fn the_typed_field_scrolls_to_the_caret() {
 fn an_open_list_hides_hover_text() {
     let scene = scene(vec![widget(
         WidgetViewKind::Select {
+            name: crate::NameSide::Above,
             app: None,
             options: vec!["ADSR".into(), "AD".into()],
         },
@@ -1377,4 +1379,40 @@ fn leaving_the_canvas_over_a_jacks_hidden_part_hides_its_text() {
     assert!(anchor.contains(outside), "the jack reaches past the view: {anchor:?}");
     send(&model, &mut input, moved(), world(outside));
     assert_eq!(input.hover_text_shown(), None);
+}
+
+/// A two-state button's letter is light while it stands up and dark while it
+/// is on, pressed in and filled with the value colour, so it keeps its
+/// contrast (WCAG 2.2, SC 1.4.3; panel-widgets.md, Toggle).
+#[test]
+fn a_lit_buttons_letter_is_dark() {
+    let kind = WidgetViewKind::Toggle {
+        letter: Some("M"),
+        name: crate::scene::NameSide::Above,
+    };
+    let scene = scene(vec![widget(kind, "Mute 1")]);
+    let selected = BTreeSet::new();
+    for (position, colour) in [
+        (0.0, loom_style::DARK.surfaces.text),
+        (1.0, loom_style::DARK.surfaces.canvas),
+    ] {
+        let mut values = PanelValues::new();
+        values.set(
+            1,
+            0,
+            WidgetValue {
+                position,
+                ..WidgetValue::default()
+            },
+        );
+        let model = CanvasModel::new(&scene, &selected).values(&values);
+        let recorder = painted(&model, &CanvasInput::default());
+        let letter = (recorder.painted.iter())
+            .find_map(|piece| match piece {
+                Painted::Text { text, run } if text == "M" => Some(run),
+                _ => None,
+            })
+            .expect("the letter");
+        assert_eq!(letter.colour, colour, "at {position}");
+    }
 }

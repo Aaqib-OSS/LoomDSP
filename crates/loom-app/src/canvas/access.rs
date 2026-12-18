@@ -591,11 +591,11 @@ fn choice_count(kind: &WidgetViewKind) -> Option<usize> {
 }
 
 /// A slider that a screen reader can step and set, or a spin button for a
-/// number with step buttons. Each value of an XY pad or a range is a
+/// whole number. Each value of an XY pad or a range is a
 /// slider too.
 fn slider(name: impl Into<String>, kind: &WidgetViewKind, spec: Option<&ParamSpec>, position: f32) -> Access {
     let role = match kind {
-        WidgetViewKind::Number { buttons: true, .. } => Role::SpinButton,
+        WidgetViewKind::Number { steps: 1.., .. } => Role::SpinButton,
         _ => Role::Slider,
     };
     Access::new(role, name)
@@ -664,11 +664,15 @@ fn inert(widget: &Widget, detail: Option<&Detail>, reason: &str) -> Access {
 /// that is not a control is an image.
 pub(crate) fn control_role(kind: &WidgetViewKind) -> Role {
     match kind {
-        // A number with step buttons is one spin button: its buttons have
-        // no nodes of their own (panel-widgets.md, Number).
-        WidgetViewKind::Number { buttons: true, .. } => Role::SpinButton,
+        // A whole number is a spin button, a continuous one a slider
+        // (panel-widgets.md, Number).
+        WidgetViewKind::Number { steps: 1.., .. } => Role::SpinButton,
         WidgetViewKind::Knob { .. } | WidgetViewKind::Fader { .. } | WidgetViewKind::Number { .. } => Role::Slider,
-        WidgetViewKind::Toggle => Role::Switch,
+        // A lettered toggle, such as a mixer's "M", is a two-state button:
+        // a button with a pressed state, as the APG toggle button pattern
+        // has it (ADR-0093). A setting such as Loop stays a switch.
+        WidgetViewKind::Toggle { letter: Some(_), .. } => Role::Button,
+        WidgetViewKind::Toggle { .. } => Role::Switch,
         WidgetViewKind::Button => Role::Button,
         WidgetViewKind::Radio { .. } | WidgetViewKind::Segmented { .. } => Role::RadioGroup,
         WidgetViewKind::Select { .. } => Role::ComboBox,
@@ -755,7 +759,7 @@ fn widget_access(widget: &Widget, detail: Option<&Detail>) -> Access {
         WidgetViewKind::Knob { .. } | WidgetViewKind::Fader { .. } | WidgetViewKind::Number { .. } => {
             slider(detail.name.clone(), &detail.kind, detail.main.as_ref(), widget.position)
         }
-        WidgetViewKind::Toggle => Access::new(role, detail.name.clone())
+        WidgetViewKind::Toggle { .. } => Access::new(role, detail.name.clone())
             .value(Value::On(widget.position >= 0.5))
             .action(Action::Click),
         WidgetViewKind::Button => Access::new(role, detail.name.clone()).action(Action::Click),

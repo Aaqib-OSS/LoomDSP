@@ -561,11 +561,11 @@ fn app_with_every_widget() -> App {
     })
 }
 
-/// A number with step buttons is one spin button: named by its caption,
-/// with its value and range, stepped by Increment and Decrement, and with
-/// no nodes for its buttons (panel-widgets.md, Number, Step buttons).
+/// A number of whole steps is one spin button: named in full, though its
+/// row draws no name, with its value and range, stepped by Increment and
+/// Decrement, and with no nodes for its arrows (panel-widgets.md, Number).
 #[test]
-fn a_number_with_step_buttons_is_one_spin_button() {
+fn a_number_of_whole_steps_is_one_spin_button() {
     let patch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../patch-library/patches/polymeter.ron");
     let mut ui = crate::ui_test::Ui::with_app(App::new(crate::Args {
         patch: Some(patch),
@@ -591,7 +591,7 @@ fn a_number_with_step_buttons_is_one_spin_button() {
     for action in [Action::Increment, Action::Decrement, Action::SetValue] {
         assert!(found.supports_action(action));
     }
-    assert!(found.children().is_empty(), "the buttons have no nodes");
+    assert!(found.children().is_empty(), "the arrows have no nodes");
 }
 
 /// The first visible widget drawn as `kind` that has a node: its tile and
@@ -641,7 +641,7 @@ fn every_widget_kind_has_its_role_a_name_and_a_value() {
     let roles = [
         ("knob", Role::Slider),
         ("fader", Role::Slider),
-        ("number", Role::Slider),
+        ("number", Role::SpinButton),
         ("toggle", Role::Switch),
         ("button", Role::Button),
         ("radio", Role::RadioGroup),
@@ -984,6 +984,13 @@ fn a_short_caption_is_not_a_controls_whole_name() {
     let mutes: Vec<_> = names.iter().filter(|name| name.starts_with("Mute ")).collect();
     assert_eq!(mutes, ["Mute 1", "Mute 2", "Mute 3", "Mute 4"]);
     assert!(!names.iter().any(|name| name.starts_with("mute")), "{names:?}");
+    assert!(!names.iter().any(|name| name == "M"), "never its letter: {names:?}");
+    // A mute is a toggle button, a button with a pressed state, never a
+    // switch (APG, Button pattern, toggle button; ADR-0093).
+    let tree = ui.a11y_tree();
+    let mute = tree.node("Mute 1");
+    assert_eq!(mute.role(), accesskit::Role::Button);
+    assert_eq!(mute.toggled(), Some(accesskit::Toggled::False));
 }
 
 /// The Stereo Mixer's pan knobs, captioned "Pan", and its mutes, with no
@@ -5066,10 +5073,17 @@ fn an_inert_control_keeps_the_role_of_its_kind() {
     use loom_ui::access::Role;
     let role = crate::canvas::access::control_role;
     assert_eq!(role(&WidgetViewKind::Knob { steps: 0 }), Role::Slider);
-    assert_eq!(role(&WidgetViewKind::Toggle), Role::Switch);
+    assert_eq!(
+        role(&WidgetViewKind::Toggle {
+            letter: None,
+            name: loom_canvas::NameSide::Above
+        }),
+        Role::Switch
+    );
     assert_eq!(role(&WidgetViewKind::Button), Role::Button);
     assert_eq!(
         role(&WidgetViewKind::Select {
+            name: loom_canvas::NameSide::Above,
             options: Vec::new(),
             app: None
         }),

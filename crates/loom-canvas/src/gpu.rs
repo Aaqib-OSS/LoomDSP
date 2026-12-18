@@ -367,17 +367,20 @@ impl Geometry {
                 shadow.colour,
                 shadow.blur,
             ));
-            shapes.push(Shape::new(
-                bounds,
-                tile.radius,
-                style.surfaces.tile,
-                if module.unknown {
-                    Color::TRANSPARENT
-                } else {
-                    style.surfaces.tile_edge
-                },
-                tile.edge,
-            ));
+            // The light along the top edge, with the shadow, lifts the tile
+            // off the canvas (visual-system.md, Surfaces).
+            let light = if module.unknown { 0.0 } else { tile.light };
+            // The outline comes back only when the system asks for more
+            // contrast (`loom_style::more_contrast`; ADR-0093). An unknown
+            // tile's dashed edge is its outline, so a solid one never hides
+            // it.
+            let (outline, outline_width) = if tile.outline > 0.0 && !module.unknown {
+                (style.surfaces.tile_edge, tile.edge)
+            } else {
+                (Color::TRANSPARENT, 0.0)
+            };
+            shapes
+                .push(Shape::new(bounds, tile.radius, style.surfaces.tile, outline, outline_width).raised(0.0, light));
             if module.unknown {
                 let dash: f32 = 6.0;
                 let mut x = 0.0;
@@ -434,6 +437,8 @@ impl Geometry {
                 );
                 shapes.push(Shape::new(lower, 0.0, fill, Color::TRANSPARENT, 0.0));
             }
+
+            shapes.extend(crate::bands::shapes(module, style));
 
             let module_ports = module
                 .inputs

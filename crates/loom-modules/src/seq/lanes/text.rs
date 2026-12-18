@@ -96,24 +96,22 @@ pub(super) fn count_text(count: f64) -> String {
     }
 }
 
-/// The readout's sentence: "All rows line up again after 24 bars", "More
-/// than 999 bars", or "Rows follow Select".
+/// What the line-up readout says under its name, "Rows line up again
+/// after": "24 bars", "More than 999 bars", or "No cycle: Select leads".
 pub(super) fn line_up_text(read: &PanelRead<'_>) -> String {
     match line_up(read) {
-        None => "Rows follow Select".to_string(),
+        None => "No cycle: Select leads".to_string(),
         Some((unit, length)) if length > MOST_CYCLE => format!("More than 999 {}", unit.name(length)),
         Some((unit, length)) => {
-            format!(
-                "All rows line up again after {} {}",
-                count_text(length),
-                unit.name(length)
-            )
+            format!("{} {}", count_text(length), unit.name(length))
         }
     }
 }
 
-/// Where the cycle is now, "Bar 3 of 24", from the `cycle` display; empty
-/// where the sentence shows no bar.
+/// Where the cycle is now, "Bar 3 of 24", from the `cycle` display, for
+/// the tile's spoken description; empty where the readout shows no strip.
+/// The screen shows the place as the strip alone, with no bar number
+/// (Brylie, 2026-12-17), so a screen reader keeps it in words.
 pub(super) fn place_text(read: &PanelRead<'_>) -> String {
     match line_up(read) {
         Some((unit, length)) if length <= MOST_CYCLE => {

@@ -12,7 +12,7 @@ const TILE: u32 = 7;
 pub(crate) const VIEW: Rect = Rect {
     x: 40.0,
     y: 20.0,
-    width: 120.0,
+    width: 160.0,
     height: 60.0,
 };
 
@@ -61,7 +61,7 @@ fn tile() -> ModuleView {
             height: 9,
             widgets: vec![
                 widget(WidgetViewKind::Knob { steps: 0 }, 0),
-                widget(WidgetViewKind::Toggle, 6),
+                widget(WidgetViewKind::TOGGLE, 6),
                 widget(WidgetViewKind::Button, 12),
                 widget(WidgetViewKind::Meter { zero: 0.0, clips: true }, 18),
             ],

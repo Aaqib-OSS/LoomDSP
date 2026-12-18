@@ -247,16 +247,20 @@ fn holds(sheet: &Sheet, cells: &[Held<'_>]) {
 #[test]
 fn each_cell_holds_what_its_label_says() {
     use Vision::{Deuteranopia, Normal, Protanopia, Tritanopia};
-    let (wide, reduced, header) = (9.0 / 11.0, 7.5 / 11.0, 5.625 / 11.0);
+    let (wide, reduced, header) = (
+        loom_canvas::DEFAULT_ZOOM,
+        loom_canvas::READABLE_ZOOM,
+        0.75 * loom_canvas::READABLE_ZOOM,
+    );
     let plain: &[f32] = &[1_000.0, 0.2];
     holds(
         &sheet(filter::SVF.id, SHORT),
         &[
-            ("Close, 200%", 2.0, Normal, plain),
+            ("Close, 180%", 1.8, Normal, plain),
             ("100%", 1.0, Normal, plain),
             ("Default zoom, 82%", wide, Normal, plain),
-            ("Reduced, 68%", reduced, Normal, plain),
-            ("Header and jacks, 51%", header, Normal, plain),
+            ("Reduced, 54%", reduced, Normal, plain),
+            ("Header and jacks, 40%", header, Normal, plain),
             ("Cutoff hover text", 1.0, Normal, plain),
             // The first of the longest texts, where every letter is as wide.
             ("Cutoff focused, widest text 10.2 kHz", 1.0, Normal, &[10_187.4, 0.2]),
@@ -271,6 +275,7 @@ fn each_cell_holds_what_its_label_says() {
             ("Every control modulated", 1.0, Normal, plain),
             ("Driven", 1.0, Normal, plain),
             ("Driven, with reduced motion", 1.0, Normal, plain),
+            ("Driven, with increased contrast", 1.0, Normal, plain),
             ("Driven, seen with protanopia", 1.0, Protanopia, plain),
             ("Driven, seen with deuteranopia", 1.0, Deuteranopia, plain),
             ("Driven, seen with tritanopia", 1.0, Tritanopia, plain),
@@ -281,11 +286,11 @@ fn each_cell_holds_what_its_label_says() {
     holds(
         &sheet(gate::EUCLID.id, SHORT),
         &[
-            ("Close, 200%", 2.0, Normal, plain),
+            ("Close, 133%", 4.0 / 3.0, Normal, plain),
             ("100%", 1.0, Normal, plain),
             ("Default zoom, 82%", wide, Normal, plain),
-            ("Reduced, 68%", reduced, Normal, plain),
-            ("Header and jacks, 51%", header, Normal, plain),
+            ("Reduced, 54%", reduced, Normal, plain),
+            ("Header and jacks, 40%", header, Normal, plain),
             ("Source hover text", 1.0, Normal, plain),
             // The first value that reads 100%, where every letter is as wide.
             (
@@ -304,6 +309,7 @@ fn each_cell_holds_what_its_label_says() {
             ("Every control modulated", 1.0, Normal, plain),
             ("Driven", 1.0, Normal, plain),
             ("Driven, with reduced motion", 1.0, Normal, plain),
+            ("Driven, with increased contrast", 1.0, Normal, plain),
             ("Driven, seen with protanopia", 1.0, Protanopia, plain),
             ("Driven, seen with deuteranopia", 1.0, Deuteranopia, plain),
             ("Driven, seen with tritanopia", 1.0, Tritanopia, plain),
@@ -561,7 +567,7 @@ fn the_number_of_cells_follows_the_modes() {
         let keys = usize::from((module.panel.widgets.iter()).any(|w| matches!(w.kind, WidgetKind::Keys { .. })));
         assert_eq!(
             sheet.cells.len(),
-            19 + 2 * handles + chosen + cases + small + 4 * pickers + curve + markers + shown + keys - left_out,
+            20 + 2 * handles + chosen + cases + small + 4 * pickers + curve + markers + shown + keys - left_out,
             "{}",
             module.id
         );
@@ -886,7 +892,12 @@ fn a_sheet_draws() {
         for (x, y) in [(0.5, 0.05), (0.5, 0.3), (0.5, 0.95)] {
             assert!(far(at(x, y)), "{}: the tile is the background at {x}, {y}", cell.label);
         }
-        assert!(!far(pixel(1, picture.height / 2)), "{}: the edge is not", cell.label);
+        // One of the grid's dots may stand at the edge, so a run of it is read.
+        let edge = (0..10)
+            .map(|y| pixel(1, picture.height / 2 + y))
+            .filter(|&at| far(at))
+            .count();
+        assert!(edge < 5, "{}: the edge is not", cell.label);
     }
     let folder = loom_test::TempDir::new("module-sheet");
     let path = folder.path().join("svf.png");

@@ -5,8 +5,9 @@
 
 use crate::clip::ClipHolds;
 use loom_canvas::{
-    CableView, CableWidth, HoverText, ModulationView, ModuleView, PanelValues, PanelView, PartText, PartValue,
-    PortShape, PortView, Reading, Scene, TransportSignal, WidgetValue, WidgetView, WidgetViewKind,
+    BandsView, CableView, CableWidth, HoverText, ModulationView, ModuleView, NameSide, PanelValues, PanelView,
+    PartText, PartValue, PortShape, PortSymbol, PortView, Reading, Scene, TransportSignal, WidgetValue, WidgetView,
+    WidgetViewKind,
 };
 use loom_core::ModuleNames;
 use loom_core::{
@@ -348,8 +349,20 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                     crate::surface::view_kind(kind, spec.as_ref())
                 }
                 // Light, and any kind this app does not draw yet.
-                _ => WidgetViewKind::Light,
+                _ => WidgetViewKind::Light { name: NameSide::Above },
             };
+            let kind = match (kind, w.letter) {
+                (WidgetViewKind::Toggle { name, .. }, Some(letter)) => WidgetViewKind::Toggle {
+                    letter: Some(letter),
+                    name,
+                },
+                (kind, _) => kind,
+            };
+            let kind = kind.named(if d.names_below(w, values) {
+                NameSide::Below
+            } else {
+                NameSide::Above
+            });
             let (label, hover) = if w.is_control() {
                 let param = d.params.iter().find(|p| p.name == w.bind());
                 param.map_or((w.bind(), HoverText::default()), |p| {
@@ -438,6 +451,13 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                     (v.label, HoverText::new(v.label, v.description, v.name))
                 })
             };
+            // The letter and the symbol say it in place of a name, so the
+            // name leads the hover text.
+            let marked = matches!(w.kind, WidgetKind::Number { symbol: Some(_) }) || w.letter.is_some();
+            // A short caption, such as "1" under a mixer strip, keeps the
+            // full name as the hover text's title.
+            let short = w.caption.is_some_and(|caption| caption != label);
+            let hover = if marked || short { hover.titled(label) } else { hover };
             WidgetView {
                 kind,
                 x: w.x,
@@ -448,6 +468,7 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                 // A ring's caption names its node, not drawn.
                 label: if (w.kind == WidgetKind::Meter && d.meter_display(w).is_none())
                     || matches!(w.kind, WidgetKind::Ring { .. })
+                    || marked
                 {
                     String::new()
                 } else {
@@ -458,7 +479,8 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
                 exposed: false,
                 inert: false,
                 unused: None,
-                given_size: (w.width.is_some() || w.beside_knobs).then(|| d.widget_size(w)),
+                given_size: (w.width.is_some() || w.height.is_some() || w.letter.is_some() || w.level)
+                    .then(|| d.widget_size(w)),
                 takes_modulation: d.widget_takes_modulation(w),
                 level: w.level,
             }
@@ -496,6 +518,19 @@ fn panel_view(d: &ModuleDescriptor, values: &[f32]) -> PanelView {
         widgets,
         labels,
         beside_ports: d.panel.beside_ports,
+        bands: d.panel.bands.map(|bands| BandsView {
+            symbols: bands
+                .symbols
+                .iter()
+                .map(|symbol| match symbol {
+                    loom_core::PortSymbol::Gate => PortSymbol::Gate,
+                    loom_core::PortSymbol::Value => PortSymbol::Value,
+                    loom_core::PortSymbol::Accent => PortSymbol::Accent,
+                })
+                .collect(),
+            rows: bands.rows.to_vec(),
+            from: bands.from,
+        }),
         ..PanelView::default()
     }
 }
@@ -609,9 +644,10 @@ pub fn default_panel_size(d: &ModuleDescriptor) -> (u8, u8) {
 }
 
 /// Hides the marked widgets and closes the panel up around them, keeping
-/// its width (ADR-0030). A row that loses a widget closes its gap, keeps
-/// the smallest spacing it had between its widgets, and is centred again in
-/// the space the row had. A number one grid row below knobs is in their row
+/// its width (ADR-0030). A row that loses a widget closes its gap, each
+/// widget keeps the gap it had to the next one, up to one unit more than
+/// the row's smallest (the smallest alone when that would not fit), and the
+/// row is centred again in the space it had. A number one grid row below knobs is in their row
 /// (panels.md, Panel layout, principle 7), so it closes up with them. Grid
 /// rows that only hidden widgets used are removed, so the panel gets
 /// shorter.
@@ -652,14 +688,35 @@ pub fn close_up(panel: &mut PanelView, hidden: &[bool]) {
             })
             .min()
             .unwrap_or(0);
-        let shown: Vec<usize> = placed.into_iter().filter(|&i| !panel.widgets[i].hidden).collect();
+        // Each widget that stays keeps the gap it had to the next widget
+        // standing apart from it, up to one unit more than the row's
+        // smallest gap: a unit the layout left for a long caption
+        // ("Hardness" beside "Position") stays, and a wider space closes,
+        // so the row still closes up and centres. A row that would not fit
+        // so takes the smallest gap between every pair.
+        let own_gap = |a: usize| {
+            let a = &panel.widgets[a];
+            placed
+                .iter()
+                .map(|&b| &panel.widgets[b])
+                .filter(|b| b.x >= a.x + a.size().0)
+                .map(|b| b.x - (a.x + a.size().0))
+                .min()
+                .unwrap_or(0)
+                .min(gap + 1)
+        };
+        let shown: Vec<usize> = placed.iter().copied().filter(|&i| !panel.widgets[i].hidden).collect();
         let widths: u8 = shown.iter().map(|&i| panel.widgets[i].size().0).sum();
-        let gaps = gap.saturating_mul(u8::try_from(shown.len().saturating_sub(1)).unwrap_or(u8::MAX));
-        let used = widths.saturating_add(gaps);
+        let mut gaps: Vec<u8> = shown.iter().map(|&i| own_gap(i)).collect();
+        gaps.pop();
+        if widths.saturating_add(gaps.iter().sum()) > end - start {
+            gaps.iter_mut().for_each(|g| *g = gap);
+        }
+        let used = widths.saturating_add(gaps.iter().sum());
         let mut x = start + (end - start - used.min(end - start)) / 2;
-        for i in shown {
+        for (n, &i) in shown.iter().enumerate() {
             panel.widgets[i].x = x;
-            x += panel.widgets[i].size().0 + gap;
+            x += panel.widgets[i].size().0 + gaps.get(n).copied().unwrap_or(0);
         }
     }
     // Remove grid rows that no shown widget covers but a hidden one did.
@@ -1612,7 +1669,7 @@ pub fn update_panel_values_dragging(
                         // Only a control with a range shows the live value,
                         // and only while an assignment is on (modulation.md,
                         // Live value).
-                        let live = (w.kind.has_range() && all.iter().any(|r| r.enabled))
+                        let live = (w.kind.shows_reach() && all.iter().any(|r| r.enabled))
                             .then(|| source.position(controller, id, p))
                             .flatten();
                         // The second value of an XY pad or a range, worked out

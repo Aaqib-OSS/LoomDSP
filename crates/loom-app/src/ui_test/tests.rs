@@ -1332,7 +1332,7 @@ fn tab_visits_subtractive_by_visual_row_in_both_directions() {
     let centre = ui.canvas().bounds.center();
     ui.move_to(centre);
     let key = Key::Tab;
-    let expected = [1, 3, 4, 11, 5, 6, 10, 7, 8, 9];
+    let expected = [1, 3, 4, 11, 10, 5, 6, 8, 9, 7];
     for &id in &expected {
         ui.tap(key, Modifiers::NONE);
         assert_eq!(ui.app().session.selection.iter().copied().collect::<Vec<_>>(), [id]);
@@ -1385,7 +1385,7 @@ fn a_picked_mode_hides_the_controls_it_does_not_use() {
         .widgets
         .iter()
         .filter(|w| w.hidden)
-        .map(|w| w.label.clone())
+        .map(|w| w.hover_title().to_owned())
         .collect();
     assert_eq!(hidden, ["Sustain", "Release"]);
 }
@@ -2303,8 +2303,8 @@ fn widget_of(ui: &Ui, module: ModuleId, param: &str) -> usize {
 }
 
 /// A number shows the base value as text and steps a whole number by one
-/// per drag step, even over 1000 values. While modulated, its mark is a dot
-/// and its text stays the base value (panel-widgets.md, Number).
+/// per drag step, even over 1000 values. While modulated, its mark is the
+/// reach bar, and its text stays the base value (panel-widgets.md, Number).
 #[test]
 fn a_number_steps_by_one_and_shows_the_base_value() {
     let mut ui = Ui::open("sine.ron");
@@ -2329,7 +2329,7 @@ fn a_number_steps_by_one_and_shows_the_base_value() {
         )
         .unwrap();
     let (kind, spec) = (target.kind, target.spec);
-    assert_eq!(kind, loom_core::WidgetKind::Number { buttons: false });
+    assert_eq!(kind, loom_core::WidgetKind::Number { symbol: None });
     let value = ui.app().session.values.get(id.0, widget).unwrap();
     assert_eq!(value.text, crate::param::format(&spec, 120.0), "the base value");
     let reach = crate::modulation::Reach {
@@ -2337,9 +2337,12 @@ fn a_number_steps_by_one_and_shows_the_base_value() {
         enabled: true,
         polarity: loom_core::Polarity::Unipolar,
     };
-    assert_eq!(
-        crate::modulation::mark(kind, &spec, 120.0, &[reach]),
-        loom_canvas::ModulationMark::Dot
+    assert!(
+        matches!(
+            crate::modulation::mark(kind, &spec, 120.0, &[reach]),
+            loom_canvas::ModulationMark::Range { low, high } if low < high
+        ),
+        "a reach bar, not a dot"
     );
 }
 

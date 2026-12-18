@@ -27,11 +27,11 @@ fn a_mode_hides_the_controls_it_does_not_use() {
     let adsr = panel_for(d, &values);
     assert!(adsr.widgets.iter().all(|w| !w.hidden));
     // The row the knobs are declared on.
-    let row = adsr.widgets.iter().find(|w| w.label == "Attack").unwrap().y;
+    let row = adsr.widgets.iter().find(|w| w.hover_title() == "Attack").unwrap().y;
     let knob_row = |panel: &PanelView| -> (Vec<String>, Vec<u8>) {
         let shown: Vec<_> = panel.widgets.iter().filter(|w| w.y == row && !w.hidden).collect();
         (
-            shown.iter().map(|w| w.label.clone()).collect(),
+            shown.iter().map(|w| w.hover_title().to_owned()).collect(),
             shown.iter().map(|w| w.x).collect(),
         )
     };
@@ -40,7 +40,7 @@ fn a_mode_hides_the_controls_it_does_not_use() {
             .widgets
             .iter()
             .filter(|w| w.hidden)
-            .map(|w| w.label.clone())
+            .map(|w| w.hover_title().to_owned())
             .collect()
     };
 
@@ -65,11 +65,10 @@ fn a_mode_hides_the_controls_it_does_not_use() {
         ["Delay", "Attack", "Release", "Curve"].map(String::from).to_vec()
     );
     assert_eq!(hidden(&ar), ["Loop", "Hold", "Decay", "Sustain"]);
-    // With Loop hidden, Mode is centred alone in its row: six units in the
-    // twenty-one. Its caption stays clear of Shape's, which the text test
-    // checks.
-    let mode = ar.widgets.iter().find(|w| w.label == "Mode").unwrap();
-    assert_eq!(mode.x, 7);
+    // With Loop hidden, Mode and the Level light are centred in their row,
+    // a unit apart.
+    let mode = ar.widgets.iter().find(|w| w.hover_title() == "Mode").unwrap();
+    assert_eq!(mode.x, 5);
 }
 
 /// Rows that only hidden widgets used are removed, so the panel gets
@@ -165,7 +164,8 @@ fn a_number_beside_knobs_closes_up_with_them() {
         WidgetViewKind::Number {
             steps: 15,
             key_step: 0.0,
-            buttons: false,
+            symbol: None,
+            name: loom_canvas::NameSide::Above,
         },
         13,
         3,
@@ -264,21 +264,21 @@ fn the_shaper_closes_up_without_harmonic() {
     for c in 0..6 {
         values[curve] = c as f32;
         let panel = panel_for(d, &values);
-        assert_eq!((panel.width, panel.height), (14, 14));
+        assert_eq!((panel.width, panel.height), (15, 12));
         assert!(place(&panel, "harmonic").0, "curve {c}");
         assert_eq!(place(&panel, "curve"), (false, 2, 6), "curve {c}");
-        assert_eq!(place(&panel, "match"), (false, 8, 6), "curve {c}");
-        assert_eq!(place(&panel, "mix"), (false, 3, 11), "curve {c}");
-        assert_eq!(place(&panel, "output"), (false, 7, 11), "curve {c}");
+        assert_eq!(place(&panel, "match"), (false, 9, 6), "curve {c}");
+        assert_eq!(place(&panel, "mix"), (false, 9, 9), "curve {c}");
+        assert_eq!(place(&panel, "output"), (false, 12, 9), "curve {c}");
     }
     values[curve] = 6.0;
     let panel = panel_for(d, &values);
-    assert_eq!((panel.width, panel.height), (14, 14));
+    assert_eq!((panel.width, panel.height), (15, 12));
     assert_eq!(place(&panel, "curve"), (false, 0, 6));
-    assert_eq!(place(&panel, "harmonic"), (false, 6, 6));
-    assert_eq!(place(&panel, "match"), (false, 11, 6));
-    assert_eq!(place(&panel, "mix"), (false, 3, 11));
-    assert_eq!(place(&panel, "output"), (false, 7, 11));
+    assert_eq!(place(&panel, "harmonic"), (false, 7, 6));
+    assert_eq!(place(&panel, "match"), (false, 12, 6));
+    assert_eq!(place(&panel, "mix"), (false, 9, 9));
+    assert_eq!(place(&panel, "output"), (false, 12, 9));
 }
 
 /// A display drawn in a frame has no caption, even with no `captioned("")`,
@@ -469,4 +469,24 @@ fn the_descriptor_gives_the_size_of_the_closed_up_panel() {
         }
     }
     assert!(smaller > 0, "some panel closes up");
+}
+
+/// A row that closes up keeps the room its layout left before a long
+/// caption: on Bars and Bells, a Marimba hides Beats, and Position still
+/// stands a unit clear of Hardness, so their names do not run together
+/// (panels.md, A shared place).
+#[test]
+fn a_closed_row_keeps_room_for_a_long_caption() {
+    let d = &loom_modules::acoustic::BARS_AND_BELLS;
+    let values: Vec<f32> = d.params.iter().map(|p| p.default).collect();
+    let panel = panel_for(d, &values);
+    let at = |name: &str| {
+        panel
+            .widgets
+            .iter()
+            .find(|w| w.hover_title() == name && !w.hidden)
+            .unwrap()
+    };
+    let (hardness, position) = (at("Hardness"), at("Position"));
+    assert_eq!(position.x, hardness.x + 4, "a unit of room between the knobs");
 }

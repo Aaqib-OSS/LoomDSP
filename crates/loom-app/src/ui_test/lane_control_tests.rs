@@ -1,9 +1,7 @@
 //! The Multi-Lane Sequencer's lane controls through the whole app: its
-//! Steps numbers' step buttons (panel-widgets.md, Number, Step buttons) and
-//! its Rate lists, which show in every mode (p2-modules.md, Rate).
+//! Steps numbers' keys (panel-widgets.md, Number, Keys) and its Rate lists, which show in every mode (p2-modules.md, Rate).
 
 use super::*;
-use loom_canvas::StepButton;
 use loom_core::param;
 use loom_modules::seq;
 
@@ -29,43 +27,13 @@ fn steps1(ui: &Ui, id: ModuleId) -> f32 {
     node.params[param!(seq::LANES, "steps1").index()]
 }
 
-/// A click on a button steps the length by one, and each click is one undo
-/// step; the − at the lowest length takes no press.
-#[test]
-fn a_step_button_click_steps_by_one_as_one_undo_step() {
-    let mut ui = Ui::open("sine.ron");
-    let id = sequencer(&mut ui);
-    assert_eq!(steps1(&ui, id), 16.0);
-    let plus = ui.step_button(id.0, "steps1", StepButton::Up);
-    for _ in 0..2 {
-        ui.move_to(plus);
-        ui.press();
-        ui.release();
-    }
-    assert_eq!(steps1(&ui, id), 18.0, "two clicks, two steps, no reset");
-    ui.tap(Key::Character('z'), Modifiers::platform_shortcut());
-    assert_eq!(steps1(&ui, id), 17.0, "one click is one undo step");
-
-    let minus = ui.step_button(id.0, "steps1", StepButton::Down);
-    let text = ui.control(id.0, "steps1");
-    ui.move_to(text);
-    ui.press();
-    ui.release();
-    ui.tap(Key::Home, Modifiers::NONE);
-    assert_eq!(steps1(&ui, id), 1.0);
-    ui.move_to(minus);
-    ui.press();
-    ui.release();
-    assert_eq!(steps1(&ui, id), 1.0, "the − at the lowest length takes no press");
-}
-
 /// With the number focused, Page Up adds 4, End goes to the most, and the
 /// shortcut key with Left goes to the least.
 #[test]
 fn the_spin_button_keys_reach_the_app() {
     let mut ui = Ui::open("sine.ron");
     let id = sequencer(&mut ui);
-    // A click on the text, between the buttons, focuses it.
+    // A click on the text focuses it and opens it, and Page Up steps it.
     let text = ui.control(id.0, "steps1");
     ui.move_to(text);
     ui.press();
@@ -116,4 +84,35 @@ fn the_rate_lists_show_in_select_mode() {
     let _ = ui.redraw();
     let node = ui.app().session.controller.graph().node(id).unwrap();
     assert_eq!(node.params[rates[0]], 4.0);
+}
+
+/// A click on a number opens its text. While nothing is typed in it, a
+/// stepping key closes it and steps the value; once something is, the key
+/// does nothing, so a typed value is never lost (panel-widgets.md, Typing a
+/// value).
+#[test]
+fn a_stepping_key_steps_the_value_from_an_untouched_field() {
+    let mut ui = Ui::open("sine.ron");
+    ui.app_mut().pointer = crate::pointer::Pointer::new(true);
+    let id = sequencer(&mut ui);
+    let text = ui.control(id.0, "steps1");
+    let click = |ui: &mut Ui| {
+        let _ = ui.wake_after(std::time::Duration::from_secs(1));
+        ui.move_to(text);
+        ui.press();
+        ui.release();
+        let _ = ui.redraw();
+    };
+    let typed = |ui: &Ui| ui.app().ui_snapshot().typed_field.map(|field| field.text);
+    click(&mut ui);
+    assert_eq!(typed(&ui).as_deref(), Some("16"));
+    ui.tap(Key::Up, Modifiers::NONE);
+    let _ = ui.redraw();
+    assert_eq!((steps1(&ui, id), typed(&ui)), (17.0, None));
+    click(&mut ui);
+    ui.typewrite("9");
+    ui.tap(Key::Up, Modifiers::NONE);
+    let _ = ui.redraw();
+    assert_eq!(steps1(&ui, id), 17.0);
+    assert_eq!(typed(&ui).as_deref(), Some("9"));
 }

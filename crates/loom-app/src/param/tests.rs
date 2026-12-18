@@ -56,7 +56,8 @@ fn formats_with_units() {
         "1000 Hz",
         "a value field keeps its precision"
     );
-    assert_eq!(format(&GAIN, 0.25), "0.250");
+    assert_eq!(format(&GAIN, 0.25), "0.25", "a span of 20 needs no third decimal");
+    assert_eq!(format_exact(&GAIN, 0.25), "0.250", "the typed field keeps its digits");
 }
 
 /// The UI's text for the Mixer's levels is what the spec shows, because this
@@ -184,19 +185,28 @@ fn every_one_percent_step_changes_the_text() {
     }
 }
 
-/// Every span of 0.1 or more keeps today's text: 0 to 1 shows "1.00", and
-/// -0.1 to 0.1 shows 3 decimals.
+/// A value shows the decimals of its parameter's larger bound, and at
+/// least enough for a 1% step of the span, so every value of one parameter
+/// reads alike: 0 to 1 and -1 to 1 show 2 decimals, -0.1 to 0.1 shows 3.
 #[test]
-fn other_ranges_keep_todays_text() {
+fn a_parameters_values_read_alike() {
     let unit = GAIN.in_range(loom_core::ParamRange::new(0.0, 1.0));
     assert_eq!(format(&unit, 1.0), "1.00");
-    assert_eq!(format(&unit, 0.25), "0.250");
+    assert_eq!(format(&unit, 0.25), "0.25");
+    let both = GAIN.in_range(loom_core::ParamRange::new(-1.0, 1.0));
+    assert_eq!(format(&both, 0.0), "0.00", "as on Remap, beside 1.00");
+    assert_eq!(format(&both, -0.5), "-0.50");
     let tenth = GAIN.in_range(loom_core::ParamRange::new(-0.1, 0.1));
     assert_eq!(format(&tenth, 0.05), "0.050");
     assert_eq!(format(&tenth, 0.0004), "0.000");
     let wide = GAIN.in_range(loom_core::ParamRange::new(-10.0, 10.0));
     assert_eq!(format(&wide, 5.0), "5.00");
-    assert_eq!(format(&GAIN, 0.0004), "0.000", "the full range too");
+    assert_eq!(format(&wide, 0.0), "0.00");
+    assert_eq!(format(&GAIN, 0.0004), "0.00", "the full range too");
+    let hertz = param("rate", 0.0, 1000.0, 1.0, "");
+    assert_eq!(format(&hertz, 440.0), "440");
+    assert_eq!(format(&hertz, 5.0), "5");
+    assert_eq!(format_exact(&hertz, 5.0), "5.00", "the typed field keeps its digits");
 }
 
 /// A whole number shows no decimals on any range, fine or not.
@@ -430,4 +440,14 @@ fn a_value_just_below_zero_reads_as_zero() {
     assert_eq!(format(&octave, -0.4), "0");
     assert_eq!(format(&octave, -1.0), "-1");
     assert!(!format(&GAIN, -0.0001).starts_with('-'));
+}
+
+/// A coefficient typed from a book shows its 4 decimals on the tile as in
+/// the field, so the tile confirms what was typed: Biquad's "-1.8227".
+#[test]
+fn a_typed_coefficient_shows_its_digits() {
+    let spec = param("back1", -2.0, 2.0, 0.0, "").typed(4);
+    assert_eq!(format(&spec, -1.8227), "-1.8227");
+    assert_eq!(format(&spec, 1.0), "1.0000");
+    assert_eq!(format_exact(&spec, -1.8227), "-1.8227");
 }
