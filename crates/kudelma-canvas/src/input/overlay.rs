@@ -232,6 +232,9 @@ impl CanvasModel<'_> {
                     shapes.extend(crate::face::taps::marks(layout, picture, live, self.style));
                 }
             }
+            (crate::face::FacePicture::Circle(_) | crate::face::FacePicture::Field(_), Some(values)) => {
+                shapes.extend(self.measured_marks(state, (module, widget), (layout, value), values, full));
+            }
             (crate::face::FacePicture::Transfer(_), Some(values)) => {
                 shapes.extend(self.transfer_marks(state, (module, widget), (layout, value), values, full));
             }
@@ -268,7 +271,9 @@ impl CanvasModel<'_> {
                 | crate::face::FacePicture::Wave(_)
                 | crate::face::FacePicture::Slice
                 | crate::face::FacePicture::Stems(_)
-                | crate::face::FacePicture::Sweep(_),
+                | crate::face::FacePicture::Sweep(_)
+                | crate::face::FacePicture::Circle(_)
+                | crate::face::FacePicture::Field(_),
                 None,
             ) => {}
         }
@@ -323,6 +328,29 @@ impl CanvasModel<'_> {
         }
         if let Some(live) = state.faces.stems(face).or_else(|| values.stems_live(face.0, face.1)) {
             shapes.extend(crate::face::stems::marks(layout, live, self.style));
+        }
+        shapes
+    }
+
+    /// What a face that measures the module's outputs shows: a circle face's
+    /// circle and dot, or a stereo field face's meters, mark, and band
+    /// (module-faces.md, The circle face, The stereo field face).
+    fn measured_marks(
+        &self,
+        state: &CanvasInput,
+        face: (u32, usize),
+        (layout, value): (&crate::face::FaceLayout, &crate::face::FaceValue),
+        values: &PanelValues,
+        full: bool,
+    ) -> Vec<Shape> {
+        let mut shapes = Vec::new();
+        if let Some(live) = state.faces.circle(face).or_else(|| values.circle_live(face.0, face.1)) {
+            shapes.extend(crate::face::circle::marks(layout, live, self.style));
+        }
+        if let crate::face::FacePicture::Field(picture) = &value.picture
+            && let Some(live) = state.faces.field(face).or_else(|| values.field_live(face.0, face.1))
+        {
+            shapes.extend(crate::face::field::marks(layout, picture, live, full, self.style));
         }
         shapes
     }
