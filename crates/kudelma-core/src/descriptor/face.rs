@@ -15,6 +15,7 @@ mod lamps;
 mod level_curve;
 mod notes;
 mod parts;
+mod phrase;
 mod pitch_line;
 mod response;
 mod rows;
@@ -28,6 +29,7 @@ mod struck_bar;
 mod sweep;
 mod taps;
 mod trace;
+mod transfer;
 mod voices;
 pub use blend::BlendDraw;
 pub use circle::CircleDraw;
@@ -39,6 +41,7 @@ pub use lamps::{LampCells, LampLit, LampWords, LampsDraw};
 pub use level_curve::LevelCurveDraw;
 pub use notes::{NOTE_SPANS, NoteBar, NotePicture, NotePlace, NoteRun, NoteSteps, NoteWords, NotesDraw, NotesInput};
 pub use parts::{MAX_PARTS, PartCells, PartsDraw};
+pub use phrase::{PhraseDraw, PhraseState};
 pub use pitch_line::{PitchJoin, PitchLine, PitchLineDraw, PitchLineInput};
 pub use response::{
     HandleStand, Magnitude, ResponseAxis, ResponseContext, ResponseLevels, ResponsePeaks, ResponseRing, ResponseTurns,
@@ -64,6 +67,7 @@ pub use trace::{
     MAX_TRACE_LINES, MarkLook, StepDraw, TRACE_SECONDS, TraceDraw, TraceFrom, TraceLine, TraceLook, TraceMark,
     TraceMarks, TraceRange, no_marks,
 };
+pub use transfer::{TransferDraw, TransferForm};
 pub use voices::{Followed, VoiceCell, VoiceCells, VoicesDraw};
 
 /// Which of the face archetypes a face is. The others join as they are
@@ -860,6 +864,9 @@ pub enum FaceDraw {
     /// The notes that go in and the notes that come out, for an example
     /// (module-faces.md, The note picture).
     Notes(NotesDraw),
+    /// A note picture in its phrase form: a stored clip over its whole length,
+    /// and where it plays (module-faces.md, The phrase picture).
+    Phrase(PhraseDraw),
     /// The still shape a system moves on, the last stretch of its path, and
     /// where it is now (module-faces.md, The shape form). The path comes
     /// from a paired probe on two of its outputs.
@@ -867,63 +874,6 @@ pub enum FaceDraw {
     /// The values a system settles on, at every setting of one control
     /// (module-faces.md, The split picture).
     Splits(SplitsDraw),
-}
-
-/// What a transfer face needs from its module: a level's curve in dB, or a
-/// signal's in its own units (module-faces.md, The level form, The signal
-/// form).
-#[derive(Debug, Clone, Copy)]
-pub struct TransferDraw {
-    /// What leaves for what comes in, by the module's parameters: its
-    /// static curve. A level's is in dB, make-up included. NaN for none.
-    pub curve: fn(&[f32], f32) -> f32,
-    /// Where each handle stands, `[in, out]` in the axes' units, by the
-    /// module's parameters and the handle's index in [`FaceSpec::handles`].
-    pub places: fn(&[f32], usize) -> [f32; 2],
-    /// Both axes' ends, low then high, in dB for a level and in the
-    /// signal's units for a signal: what the picture means, so part of the
-    /// face, not a token.
-    pub range: [f32; 2],
-    /// The face's title band, in grid units from its top; 0 for none.
-    pub band: u8,
-    /// What the axes measure, and what the face shows live.
-    pub form: TransferForm,
-}
-
-/// What a transfer face's axes measure.
-#[derive(Debug, Clone, Copy)]
-pub enum TransferForm {
-    /// Levels in dB, with a dot where the input lands, as the Dynamics'.
-    Level(LevelForm),
-    /// The signal itself, with the part of the curve the sound uses now
-    /// drawn over it, as the Drive's and the Wave Shaper's.
-    Signal(SignalForm),
-}
-
-impl TransferForm {
-    /// The display values it draws live, which the face must read.
-    pub const fn reads(&self) -> [&'static str; 2] {
-        match self {
-            Self::Level(form) => [form.level, form.reduction],
-            Self::Signal(form) => [form.reach, form.reach],
-        }
-    }
-
-    /// The level form, if it is one.
-    pub const fn level(&self) -> Option<LevelForm> {
-        match self {
-            Self::Level(form) => Some(*form),
-            Self::Signal(_) => None,
-        }
-    }
-
-    /// The signal form's needs, if it is one.
-    pub const fn signal(&self) -> Option<SignalForm> {
-        match self {
-            Self::Signal(form) => Some(*form),
-            Self::Level(_) => None,
-        }
-    }
 }
 
 /// The point of a transfer curve a signal rests on, `[in, out]`, from a
@@ -1374,6 +1324,7 @@ impl FaceDraw {
             | Self::Circle(_)
             | Self::Field(_)
             | Self::Notes(_)
+            | Self::Phrase(_)
             | Self::StateSpace(_)
             | Self::Splits(_) => 0,
         }
@@ -1413,6 +1364,7 @@ impl FaceSpec {
             | FaceDraw::Circle(_)
             | FaceDraw::Field(_)
             | FaceDraw::Notes(_)
+            | FaceDraw::Phrase(_)
             | FaceDraw::StateSpace(_)
             | FaceDraw::Splits(_) => None,
         }
@@ -1475,6 +1427,7 @@ impl FaceSpec {
             | FaceDraw::Blend(_)
             | FaceDraw::Circle(_)
             | FaceDraw::Field(_)
+            | FaceDraw::Phrase(_)
             | FaceDraw::Notes(_) => &[],
         }
     }
