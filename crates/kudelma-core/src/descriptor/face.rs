@@ -4,6 +4,7 @@
 //! [`ParamSpec`](super::ParamSpec). Spec: `docs/design/module-faces.md`, A
 //! face as a panel widget.
 
+mod blend;
 mod circle;
 mod contour;
 mod draw_eq;
@@ -28,6 +29,7 @@ mod sweep;
 mod taps;
 mod trace;
 mod voices;
+pub use blend::BlendDraw;
 pub use circle::CircleDraw;
 pub use contour::{Contour, ContourAxis, ContourPart, ContourStage};
 pub use fan::{FanDraw, VoiceFan};
@@ -39,8 +41,10 @@ pub use notes::{NOTE_SPANS, NoteBar, NotePicture, NotePlace, NoteRun, NoteSteps,
 pub use parts::{MAX_PARTS, PartCells, PartsDraw};
 pub use pitch_line::{PitchJoin, PitchLine, PitchLineDraw, PitchLineInput};
 pub use response::{
-    HandleStand, Magnitude, ResponseAxis, ResponseContext, ResponseLevels, ResponsePeaks, ResponseTurns, StandAt,
+    HandleStand, Magnitude, ResponseAxis, ResponseContext, ResponseLevels, ResponsePeaks, ResponseRing, ResponseTurns,
+    StandAt,
 };
+pub use response::{MotionForm, ResponseMotion};
 pub use rows::{FACE_ROWS, ROW_STEPS, RowsDraw, RowsState};
 pub use slice::{
     SLICE_AFTER, SLICE_BEFORE, SLICE_COLUMNS, SLICE_SCALES, SliceDraw, SliceMode, SliceState, slice_scale,
@@ -57,8 +61,8 @@ pub use struck_bar::{StruckBar, UnderBar};
 pub use sweep::SweepDraw;
 pub use taps::{ChoicePlace, Stem, StemKind, Tail, TapsPicture, TapsStems, TapsSweep};
 pub use trace::{
-    MAX_TRACE_LINES, MarkLook, TRACE_SECONDS, TraceDraw, TraceFrom, TraceLine, TraceLook, TraceMark, TraceMarks,
-    TraceRange, no_marks,
+    MAX_TRACE_LINES, MarkLook, StepDraw, TRACE_SECONDS, TraceDraw, TraceFrom, TraceLine, TraceLook, TraceMark,
+    TraceMarks, TraceRange, no_marks,
 };
 pub use voices::{Followed, VoiceCell, VoiceCells, VoicesDraw};
 
@@ -140,6 +144,9 @@ pub enum FaceKind {
     /// A frequency that moves from a start to an end, time across
     /// (module-faces.md, The sweep face).
     Sweep,
+    /// How loud each of two inputs is at every place of the control that
+    /// blends them (module-faces.md, The blend face).
+    Blend,
     /// Two outputs a quarter cycle apart, as a dot on a circle
     /// (module-faces.md, The circle face).
     Circle,
@@ -191,6 +198,7 @@ impl FaceKind {
             Self::Split => "sum and difference",
             Self::Slopes => "spectrum slope",
             Self::Sweep => "frequency path",
+            Self::Blend => "blend",
             Self::Circle => "circle",
             Self::Field => "stereo field",
             Self::Notes => "note picture",
@@ -645,6 +653,12 @@ pub enum FaceDraw {
         /// The one handle whose parameter is no frequency, and where it
         /// stands; `None` for a face whose handles all run along a frequency.
         stand: Option<HandleStand>,
+        /// How it moves by itself, as the Phaser's sweeps; `None` for a
+        /// curve only its settings and its inputs move.
+        motion: Option<ResponseMotion>,
+        /// Where it starts to ring by itself, as the Ladder does near full
+        /// Resonance; `None` for a filter that never does.
+        ring: Option<ResponseRing>,
         /// Its own words after its name, through the panel's spoken path,
         /// as Formant lists its peaks; `None` speaks the handle settings
         /// (module-faces.md, A face on a tile).
@@ -834,6 +848,9 @@ pub enum FaceDraw {
     /// A frequency that moves from a start to an end, time across
     /// (module-faces.md, The sweep face).
     Sweep(SweepDraw),
+    /// How loud each of two inputs is at every place of the control that
+    /// blends them (module-faces.md, The blend face).
+    Blend(BlendDraw),
     /// Two outputs a quarter cycle apart, as a dot on a circle
     /// (module-faces.md, The circle face).
     Circle(CircleDraw),
@@ -1353,6 +1370,7 @@ impl FaceDraw {
             | Self::Split(_)
             | Self::Slopes(_)
             | Self::Sweep(_)
+            | Self::Blend(_)
             | Self::Circle(_)
             | Self::Field(_)
             | Self::Notes(_)
@@ -1391,6 +1409,7 @@ impl FaceSpec {
             | FaceDraw::Split(_)
             | FaceDraw::Slopes(_)
             | FaceDraw::Sweep(_)
+            | FaceDraw::Blend(_)
             | FaceDraw::Circle(_)
             | FaceDraw::Field(_)
             | FaceDraw::Notes(_)
@@ -1453,6 +1472,7 @@ impl FaceSpec {
             | FaceDraw::Split(_)
             | FaceDraw::Slopes(_)
             | FaceDraw::Sweep(_)
+            | FaceDraw::Blend(_)
             | FaceDraw::Circle(_)
             | FaceDraw::Field(_)
             | FaceDraw::Notes(_) => &[],
@@ -1468,26 +1488,6 @@ impl FaceSpec {
             FaceDraw::Notes(draw) => draw.choice_place,
             _ => None,
         }
-    }
-
-    /// The handle of a response curve whose parameter is no frequency, and
-    /// where it stands.
-    pub fn stand(&self) -> Option<HandleStand> {
-        match self.draws {
-            FaceDraw::ResponseCurve { stand, .. } => stand,
-            _ => None,
-        }
-    }
-
-    /// The handles whose place is their own `along` parameter: all of them
-    /// but the one of [`FaceSpec::stand`]. Only these have a band, a live
-    /// mark, or a line through them.
-    pub fn placed_handles(&self) -> impl Iterator<Item = &'static Handle> + use<> {
-        let handles: &'static [Handle] = self.handles;
-        let stand = self.stand();
-        handles
-            .iter()
-            .filter(move |handle| stand.is_none_or(|stand| stand.param != handle.along))
     }
 
     /// Every parameter a handle edits, in handle order.

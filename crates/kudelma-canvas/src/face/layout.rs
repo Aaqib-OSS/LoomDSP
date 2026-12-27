@@ -54,6 +54,11 @@ impl FaceLayout {
         if let Archetype::NumberLine { named: true } = face.archetype {
             layout.plot = number_line::band_plot(layout.plot, layout.well());
         }
+        // A swept response keeps the strip of its phase over its plot.
+        if matches!(face.archetype, Archetype::SweptResponse) {
+            layout.plot.y += super::moving::BAND;
+            layout.plot.height = (layout.plot.height - super::moving::BAND).max(0.0);
+        }
         // A split face keeps a row over its plot too, for the tone's name.
         if matches!(face.archetype, Archetype::Split) {
             layout.plot.y += split::TOP_BAND;
@@ -151,7 +156,7 @@ impl FaceLayout {
     pub fn reduced(rect: Rect, face: &FaceView) -> Self {
         match face.archetype {
             Archetype::ResponseCurve if face.measured => Self::new(rect, face),
-            Archetype::ResponseCurve => Self::curve(rect, 0),
+            Archetype::ResponseCurve | Archetype::SweptResponse => Self::curve(rect, 0),
             Archetype::NumberLine { .. }
             | Archetype::Bar
             | Archetype::Lamps { .. }
@@ -177,6 +182,7 @@ impl FaceLayout {
             | Archetype::Split
             | Archetype::Slopes
             | Archetype::Sweep
+            | Archetype::Blend
             | Archetype::Circle
             | Archetype::Field
             | Archetype::Notes => Self::new(rect, face),
@@ -277,6 +283,7 @@ impl FaceLayout {
             Archetype::Sweep => sweep::handle_centre(self, place),
             Archetype::Notes => notes::handle_point(self, place),
             Archetype::ResponseCurve
+            | Archetype::SweptResponse
             | Archetype::Bar
             | Archetype::Lamps { .. }
             | Archetype::Parts { .. }
@@ -297,6 +304,7 @@ impl FaceLayout {
             | Archetype::Contour { .. }
             | Archetype::Split
             | Archetype::Slopes
+            | Archetype::Blend
             | Archetype::Circle
             | Archetype::Field
             | Archetype::Transfer { .. } => self.at(place.x, place.y),
