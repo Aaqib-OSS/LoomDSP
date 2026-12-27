@@ -1269,7 +1269,7 @@ fn grid_picture(view: &GridView, data: &GridData, place: GridPlace, style: &Styl
     let root = root.filter(|root| view.in_view(place, data, 0).contains(root));
     if view.layout == GridLayout::Ring {
         let mut arcs = ring::cells(view, data, place, style);
-        arcs.extend(root.map(|root| ring::root_bar(view, place.origin, root, style)));
+        arcs.extend(root.map(|root| ring::root_bar(view, place.origin, root, style.surfaces.text_dim, style)));
         return GridPicture {
             shapes: ring::first_step(view, place.origin, style),
             arcs,
@@ -1305,7 +1305,7 @@ fn grid_picture(view: &GridView, data: &GridData, place: GridPlace, style: &Styl
     }
     shapes.extend(bar_shapes(view, data, place, style));
     shapes.extend(add_step::shapes(view, data, place.origin, style));
-    shapes.extend(root.map(|root| keys::root_bar(view, place, root, style)));
+    shapes.extend(root.map(|root| keys::root_bar(view, place, root, style.surfaces.text_dim, style)));
     GridPicture {
         shapes,
         arcs: Vec::new(),
