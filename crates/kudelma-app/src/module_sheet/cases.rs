@@ -239,6 +239,7 @@ impl Case {
 }
 
 mod clocks;
+mod levels;
 mod read_outs;
 mod stereo;
 mod struck;
@@ -251,6 +252,7 @@ use kudelma_modules::{
     acoustic, chaos, clock, display, distort, dynamics, env, eq, filter, fx, gate, io, level, lfo, logic, math, mix,
     note, osc, phase, pitch, rand, route, seq, time, transport, voice,
 };
+use levels::AMPLIFIER;
 use read_outs::{RESONANT_BODY, STUTTER};
 use struck::{BARS, DRUM};
 
@@ -826,6 +828,7 @@ const REMAP: &[Case] = &[
 /// The modules with cases of their own, and their cases. A slice, so there is
 /// no count that two merged changes can leave wrong.
 const OWN: &[(&ModuleDescriptor, &[Case])] = &[
+    (&level::AMP, AMPLIFIER),
     (&chaos::ITERATED_MAP, CHAOS_STEPS),
     (&io::AUDIO_OUT, AUDIO_OUT),
     (&pitch::CHORD, CHORD),

@@ -667,7 +667,8 @@ impl CanvasModel<'_> {
                 | crate::face::FacePicture::Rows(_)
                 | crate::face::FacePicture::StateSpace(_)
                 | crate::face::FacePicture::Splits(_)
-                | crate::face::FacePicture::Fork(_) => {}
+                | crate::face::FacePicture::Fork(_)
+                | crate::face::FacePicture::LevelCurve(_) => {}
             }
             // The legend's names, each after its line sample, in its output's
             // own place (module-faces.md, SVF's responses, H3).
@@ -1622,12 +1623,7 @@ impl CanvasModel<'_> {
         );
 
         let anchor = super::hover_text::anchor_on_screen(state, world, bounds);
-        let at = match self.crossing_hover_place(state, target, bounds) {
-            Some((anchor, true)) => crate::hover::place_below(size, anchor, bounds, self.style),
-            Some((grid, false)) => crate::hover::place(size, grid, bounds, self.style),
-            None if self.shows_wave_above(target) => crate::hover::place_below(size, anchor, bounds, self.style),
-            None => crate::hover::place(size, anchor, bounds, self.style),
-        };
+        let at = self.hover_text_place(state, target, size, anchor, bounds);
         // The pointer keeps the text by where it is drawn.
         state.hover_text.painted(crate::hover::Painted {
             target,
@@ -1660,6 +1656,24 @@ impl CanvasModel<'_> {
             y += room.height + line_gap;
         }
         painter.end_layer();
+    }
+
+    /// Where the hover text of `target` stands: over what it names, at
+    /// `anchor`, or under it where a picture above must stay in sight.
+    fn hover_text_place(
+        &self,
+        state: &CanvasInput,
+        target: HoverTarget,
+        size: Size,
+        anchor: Rect,
+        bounds: Rect,
+    ) -> Point {
+        match self.crossing_hover_place(state, target, bounds) {
+            Some((anchor, true)) => crate::hover::place_below(size, anchor, bounds, self.style),
+            Some((grid, false)) => crate::hover::place(size, grid, bounds, self.style),
+            None if self.shows_wave_above(target) => crate::hover::place_below(size, anchor, bounds, self.style),
+            None => crate::hover::place(size, anchor, bounds, self.style),
+        }
     }
 }
 
