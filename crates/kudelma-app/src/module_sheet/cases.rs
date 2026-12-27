@@ -238,10 +238,12 @@ impl Case {
     }
 }
 
+mod clocks;
 mod read_outs;
 mod stereo;
 
 use Set::{Choice, Number};
+use clocks::{FROM_CLOCK, SPAN};
 use kudelma_canvas::READABLE_ZOOM;
 use kudelma_core::ModuleDescriptor;
 use kudelma_modules::{
@@ -880,6 +882,8 @@ const OWN: [(&ModuleDescriptor, &[Case]); 73] = [
     (&seq::LANES, LANES),
     (&osc::MODAL, RESONANT_BODY),
     (&fx::buffer_repeat::BUFFER_REPEAT, STUTTER),
+    (&phase::SPAN, SPAN),
+    (&phase::FROM_CLOCK, FROM_CLOCK),
     (&mix::MIXER, MIXER),
     (&mix::STEREO_MIXER, MIXER),
     (&transport::TRANSPORT, TRANSPORT),
