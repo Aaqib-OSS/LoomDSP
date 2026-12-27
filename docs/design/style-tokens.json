@@ -4590,6 +4590,87 @@
           }
         }
       },
+      "width": {
+        "$type": "dimension",
+        "$value": { "value": 200, "unit": "px" },
+        "$description": "The map's largest width.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "height": {
+        "$type": "dimension",
+        "$value": { "value": 150, "unit": "px" },
+        "$description": "The map's largest height.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "wide_width": {
+        "$type": "dimension",
+        "$value": { "value": 300, "unit": "px" },
+        "$description": "Its largest width on a level whose icons would be hard to tell apart.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "wide_height": {
+        "$type": "dimension",
+        "$value": { "value": 225, "unit": "px" },
+        "$description": "Its largest height there.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "icon_clear": {
+        "$type": "dimension",
+        "$value": { "value": 12, "unit": "px" },
+        "$description": "The least side at which icons are easy to tell apart: where they would be smaller, the map takes its wide size.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "icon": {
+        "$type": "dimension",
+        "$value": { "value": 16, "unit": "px" },
+        "$description": "The largest side of a module's icon on the map.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "icon_least": {
+        "$type": "dimension",
+        "$value": { "value": 8, "unit": "px" },
+        "$description": "The least side at which the icons can be told apart: where they would be smaller, the map draws none.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "size"
+          }
+        }
+      },
+      "icon_stroke": {
+        "$type": "dimension",
+        "$value": { "value": 1.5, "unit": "px" },
+        "$description": "The width of an icon's stroke, at every size.",
+        "$extensions": {
+          "org.kudelma": {
+            "kind": "stroke",
+            "floor": { "name": "mark width", "at_least": 1.5 }
+          }
+        }
+      },
       "loop_mark": {
         "$type": "dimension",
         "$value": { "value": 4, "unit": "px" },
@@ -4648,16 +4729,6 @@
         "$extensions": {
           "org.kudelma": {
             "kind": "size"
-          }
-        }
-      },
-      "line_height": {
-        "$type": "number",
-        "$value": 1.1,
-        "$description": "The line height of a miniature tile's name, as a multiple of its size.",
-        "$extensions": {
-          "org.kudelma": {
-            "kind": "ratio"
           }
         }
       }
