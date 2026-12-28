@@ -6,7 +6,7 @@
 
 use crate::gpu::Arc as ArcShape;
 use crate::input::ControlPart;
-use crate::scene::{GRID, NameSide, SHAPE_ROWS, Scene, SymbolLines, WidgetView, WidgetViewKind};
+use crate::scene::{GRID, NameSide, Scene, SymbolLines, WidgetView, WidgetViewKind};
 use crate::trace::Segment;
 use crate::{cases, crossings};
 use kudelma_style::Style;
@@ -22,6 +22,7 @@ mod live_curves;
 mod meter;
 pub(crate) mod parts_meter;
 mod port_meter;
+mod preview;
 mod range_cell;
 mod readout;
 mod sounding;
@@ -30,6 +31,9 @@ mod xy;
 
 pub use beyond::Beyond;
 pub(crate) use meter::{meter_fill, meter_hold_centre};
+pub(crate) use preview::live_dashes;
+pub use preview::preview_distance;
+use preview::{live_line, preview_line, preview_plot};
 pub(crate) use range_cell::{range_cell, range_part};
 pub(crate) use readout::readout_box;
 use readout::readout_shapes;
@@ -411,6 +415,9 @@ pub struct PanelValues {
     bar_live: HashMap<(u32, usize), crate::BarLive>,
     /// The gap each trace that follows a clock says.
     gap_live: HashMap<(u32, usize), crate::time_trace::Gap>,
+    /// The words under each live picture with time across, each with its
+    /// place from 0 to 1 (module-faces.md, Time across).
+    time_marks: HashMap<(u32, usize), Vec<(String, f32)>>,
     /// How lit each lamp column's cells are now (module-faces.md, The lamp
     /// column).
     lamps_live: HashMap<(u32, usize), crate::LampsLive>,
@@ -500,6 +507,7 @@ impl PanelValues {
             field_live: HashMap::new(),
             bar_live: HashMap::new(),
             gap_live: HashMap::new(),
+            time_marks: HashMap::new(),
             lamps_live: HashMap::new(),
             levels_live: HashMap::new(),
             voices_live: HashMap::new(),
@@ -1487,74 +1495,6 @@ impl ControlGeometry {
             images,
         }
     }
-}
-
-/// A result preview's curve: one joined line through the samples, from 0
-/// at the bottom of `plot` to 1 at the top, inside a 2-unit margin. Each
-/// piece is an anti-aliased capsule, drawn like a scope trace, so the line
-/// stays smooth at every zoom (#455).
-fn preview_line<'a>(
-    plot: Rect,
-    samples: &'a [f32],
-    colour: Color,
-    style: &Style,
-) -> impl Iterator<Item = Segment> + use<'a> {
-    let at = preview_points(plot, samples.len(), style);
-    let (width, min_px) = (style.canvas.controls.preview_line, style.canvas.trace.min_px);
-    samples
-        .windows(2)
-        .enumerate()
-        .map(move |(i, pair)| Segment::with_width(at(i, pair[0]), at(i + 1, pair[1]), colour, plot, width, min_px))
-}
-
-/// A preview's shape at the live modulated values: a thin dashed line in
-/// the assignment colour, on the same places as [`preview_line`]
-/// (panel-widgets.md, Read-only shape preview).
-fn live_line(plot: Rect, samples: &[f32], style: &Style) -> impl Iterator<Item = Segment> + use<> {
-    let at = preview_points(plot, samples.len(), style);
-    let points: Vec<Point> = samples.iter().enumerate().map(|(i, &y)| at(i, y)).collect();
-    let colour = style.roles.assignment;
-    let (width, min_px) = (style.canvas.controls.live_shape_line, style.canvas.trace.min_px);
-    dashes::dashes(&points, style.canvas.controls.live_shape_dash)
-        .into_iter()
-        .map(move |(from, to)| Segment::with_width(from, to, colour, plot, width, min_px))
-}
-
-/// A live shape's dashes along `points`, as a preview's live shape draws
-/// them, for a face that draws one too (module-faces.md, The contour form).
-pub(crate) fn live_dashes(points: &[Point], style: &Style) -> Vec<(Point, Point)> {
-    dashes::dashes(points, style.canvas.controls.live_shape_dash)
-}
-
-/// The box a preview draws in, in its widget's cell `rect`.
-fn preview_plot(rect: Rect, style: &Style) -> Rect {
-    let controls = &style.canvas.controls;
-    let side = controls.box_inset[0];
-    Rect::new(
-        Point::new(rect.x + side, rect.y),
-        Size::new(rect.width - 2.0 * side, rect.height - 2.0 * controls.box_below),
-    )
-}
-
-/// Where sample `i` of `count` at height `y` lies in a preview's `plot`.
-fn preview_points(plot: Rect, count: usize, style: &Style) -> impl Fn(usize, f32) -> Point + use<> {
-    let last = count.saturating_sub(1).max(1) as f32;
-    let inset = style.canvas.controls.preview_inset;
-    move |i, y| {
-        Point::new(
-            plot.x + inset + (plot.width - 2.0 * inset) * i as f32 / last,
-            plot.y + inset + (plot.height - 2.0 * inset) * (1.0 - y.clamp(0.0, 1.0)),
-        )
-    }
-}
-
-/// How far apart, in world units, the farthest two samples of two shapes are
-/// drawn in a preview: what a player could see of the difference.
-pub fn preview_distance(a: &[f32], b: &[f32], style: &Style) -> f32 {
-    let cell = Rect::new(Point::new(0.0, 0.0), Size::new(GRID, f32::from(SHAPE_ROWS) * GRID));
-    let travel = preview_plot(cell, style).height - 2.0 * style.canvas.controls.preview_inset;
-    let farthest = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-    farthest * travel
 }
 
 /// The live value dot: on the range arc, at the knob angle of `position`.
