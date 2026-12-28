@@ -15,6 +15,7 @@ use kudelma_ui_core::{Color, Point, Rect, Size};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod beyond;
 pub(crate) mod dashes;
 mod face_live;
 mod live_curves;
@@ -27,6 +28,7 @@ mod sounding;
 mod value_drag;
 mod xy;
 
+pub use beyond::Beyond;
 pub(crate) use meter::{meter_fill, meter_hold_centre};
 pub(crate) use range_cell::{range_cell, range_part};
 pub(crate) use readout::readout_box;
@@ -151,6 +153,9 @@ pub struct WidgetValue {
     /// A crossing grid: each crossing's level and mute. `None` for every
     /// other widget.
     pub crossings: Option<crate::CrossingsValue>,
+    /// A Scene list: its lines, its letters, and its words. `None` for every
+    /// other widget.
+    pub scenes: Option<crate::SceneListValue>,
     /// True for a control of a mixer strip with no cable in: drawn under
     /// the veil, still editable, and with no word of why in its hover text
     /// (module-faces.md, The Levels face).
@@ -280,34 +285,6 @@ impl KeysValue {
     }
 }
 
-/// The end of a control's travel its value is past.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Beyond {
-    /// Below the lowest value the control can set.
-    Below,
-    /// Above the highest.
-    Above,
-}
-
-impl Beyond {
-    /// What a screen reader says of it.
-    pub fn words(self) -> &'static str {
-        match self {
-            Beyond::Below => "below the range",
-            Beyond::Above => "above the range",
-        }
-    }
-
-    /// What the hover text of a control that shows `value` says of it.
-    pub fn sentence(self, value: &str) -> String {
-        let side = match self {
-            Beyond::Below => "below",
-            Beyond::Above => "above",
-        };
-        format!("{value} is {side} this control's range.")
-    }
-}
-
 impl WidgetValue {
     /// True when `other` differs at most in what moves while audio plays:
     /// the live dots and the live shape.
@@ -322,6 +299,10 @@ impl WidgetValue {
             for (theirs, ours) in theirs.cells.iter_mut().zip(&ours.cells) {
                 theirs.live = ours.live;
             }
+        }
+        if let (Some(theirs), Some(ours)) = (&mut other.scenes, &self.scenes) {
+            theirs.live.clone_from(&ours.live);
+            theirs.when.clone_from(&ours.when);
         }
         *self == other
     }
@@ -1440,6 +1421,10 @@ impl ControlGeometry {
                     // A curve's picture is in that buffer too.
                     WidgetViewKind::Note { .. } | WidgetViewKind::Grid(_) | WidgetViewKind::Curve(_) => {}
                     WidgetViewKind::Crossings(view) => shapes.extend(crossings::shapes(rect, view, value, style)),
+                    WidgetViewKind::Scenes => {
+                        let list = value.and_then(|value| value.scenes.as_ref());
+                        shapes.extend(crate::scene_list::shapes(rect, list, style));
+                    }
                     WidgetViewKind::Cases => shapes.extend(cases::shapes(rect, position, steps.of(module.id), style)),
                     WidgetViewKind::Keys => {
                         let keys = values.get(module.id, index).and_then(|v| v.keys.as_ref());
@@ -2183,6 +2168,8 @@ pub fn focus_ring(kind: &WidgetViewKind, rect: Rect, style: &Style) -> (Rect, f3
         // A step grid and a crossing grid are focus stops, but the overlay
         // places a ring in screen pixels, wholly outside it (`overlay.rs`).
         WidgetViewKind::Grid(_) | WidgetViewKind::Crossings(_) => (rect.expand(plain.gap), plain.radius),
+        // The overlay draws the ring of the part inside that has the keys.
+        WidgetViewKind::Scenes => (rect.expand(plain.gap), plain.radius),
         // Inside its own area, so it never covers a port row or a control
         // (module-faces.md, A face as a focus stop). The overlay keeps the
         // inset in screen pixels.

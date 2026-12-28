@@ -16,7 +16,7 @@ use kudelma_ui_core::{Event, Key, KeyEvent};
 /// A light to watch before its source is known: its key, the module and
 /// the display value it reads, its range, its readout range, and whether it
 /// is a response curve's band.
-type Wanted = (
+pub(crate) type Wanted = (
     lights::Light,
     (ModuleId, usize),
     Option<kudelma_core::DisplayRange>,
@@ -309,6 +309,11 @@ impl App {
                     if let Some(turns) = w.crossing_spec().and_then(|spec| spec.turns) {
                         return turn_reads((id, index), module, turns, d);
                     }
+                    // A Scene list reads which scene is there, which one
+                    // comes, and how far it is (panel-widgets.md, Scene list).
+                    if matches!(w.kind, kudelma_core::WidgetKind::Scenes) {
+                        return crate::scene_lists::live_reads((id, index), d);
+                    }
                     // A step grid reads each lane's playing step, under
                     // its own widget and the lane's index, compared by
                     // whole steps (panel-widgets.md, Step grid, Playing
@@ -492,6 +497,17 @@ impl App {
         crate::surface::tile_display(graph, &self.session.hierarchy, id, widget)
             .and_then(|display| display.value())
             .is_some_and(|(_, spec)| spec.kind.latches())
+    }
+
+    /// Takes new light readings, and shows what goes with them.
+    pub(crate) fn lights_arrived(&mut self, readings: lights::Sent) {
+        self.take_lights(readings);
+        // The letter and the values that go with a scene's arrival.
+        if self.session.controller.graph().scene_lists().next().is_some() {
+            self.sync_midi_values();
+        }
+        self.sync_audio_input();
+        self.refresh_values();
     }
 
     /// Takes the light readings the watcher thread sent. A reading for a
