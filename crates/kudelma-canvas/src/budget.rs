@@ -270,6 +270,8 @@ pub(crate) enum Newest<'a> {
     Levels(&'a crate::LevelsLive),
     /// What each voice does, drawn in the overlay.
     Voices(&'a crate::VoicesLive),
+    /// A store's bars, drawn in the overlay.
+    ValueBars(&'a crate::ValueBarsLive),
     /// Each copy's pitch and level, drawn in the overlay.
     Copies(&'a crate::CopiesLive),
     /// What each part holds, drawn in the overlay.
@@ -280,6 +282,8 @@ pub(crate) enum Newest<'a> {
     Decay(&'a crate::DecayLive),
     /// Where a transfer face's input lands, drawn in the overlay.
     Transfer(&'a crate::TransferLive),
+    /// A function's curve and its input, drawn in the overlay.
+    Function(&'a crate::FunctionLive),
     /// What a circle face shows, drawn in the overlay.
     Circle(&'a crate::CircleLive),
     /// What a stereo field face shows, drawn in the overlay.
@@ -316,6 +320,8 @@ pub(crate) enum Picture {
     Levels(crate::LevelsLive),
     /// What each voice does.
     Voices(crate::VoicesLive),
+    /// A store's bars.
+    ValueBars(crate::ValueBarsLive),
     /// Each copy's pitch and level.
     Copies(crate::CopiesLive),
     /// What each part holds.
@@ -326,6 +332,8 @@ pub(crate) enum Picture {
     Decay(crate::DecayLive),
     /// Where a transfer face's input lands.
     Transfer(crate::TransferLive),
+    /// A function's curve and its input.
+    Function(crate::FunctionLive),
     /// What a circle face shows.
     Circle(crate::CircleLive),
     /// What a stereo field face shows.
@@ -364,11 +372,13 @@ impl Newest<'_> {
             Self::Lamps(lamps) => Picture::Lamps(*lamps),
             Self::Levels(levels) => Picture::Levels(*levels),
             Self::Voices(voices) => Picture::Voices(voices.clone()),
+            Self::ValueBars(bars) => Picture::ValueBars(bars.clone()),
             Self::Copies(copies) => Picture::Copies(*copies),
             Self::Parts(parts) => Picture::Parts(parts.clone()),
             Self::Taps(taps) => Picture::Taps(*taps),
             Self::Decay(decay) => Picture::Decay(*decay),
             Self::Transfer(transfer) => Picture::Transfer(*transfer),
+            Self::Function(function) => Picture::Function(function.clone()),
             Self::Circle(circle) => Picture::Circle(*circle),
             Self::Field(field) => Picture::Field(*field),
             Self::Slice(slice) => Picture::Slice(slice.clone()),
@@ -390,11 +400,13 @@ impl Newest<'_> {
             (Self::Lamps(a), Picture::Lamps(b)) => a == b,
             (Self::Levels(a), Picture::Levels(b)) => a == b,
             (Self::Voices(a), Picture::Voices(b)) => a == b,
+            (Self::ValueBars(a), Picture::ValueBars(b)) => a == b,
             (Self::Copies(a), Picture::Copies(b)) => a == b,
             (Self::Parts(a), Picture::Parts(b)) => a == b,
             (Self::Taps(a), Picture::Taps(b)) => a == b,
             (Self::Decay(a), Picture::Decay(b)) => a == b,
             (Self::Transfer(a), Picture::Transfer(b)) => a == b,
+            (Self::Function(a), Picture::Function(b)) => a == b,
             (Self::Circle(a), Picture::Circle(b)) => a == b,
             (Self::Field(a), Picture::Field(b)) => a == b,
             (Self::Slice(a), Picture::Slice(b)) => a == b,
@@ -415,6 +427,8 @@ impl Newest<'_> {
             Self::Body(_) => BODY_UNITS,
             // One dot, or one light.
             Self::Contour(_) | Self::Taps(_) | Self::Decay(_) | Self::Transfer(_) => 1,
+            Self::Function(function) => function.units(),
+            Self::ValueBars(bars) => bars.units(),
             // The circle, its dot, and the dashes to the axes.
             Self::Circle(_) => 18,
             // Two meters and the mark now.
@@ -587,10 +601,26 @@ impl MovingFaces {
         }
     }
 
+    /// What `face`'s function curve draws, when the budget holds it.
+    pub fn function(&self, face: (u32, usize)) -> Option<&crate::FunctionLive> {
+        match self.drawn.get(&face) {
+            Some((Picture::Function(function), _)) => Some(function),
+            _ => None,
+        }
+    }
+
     /// What `face`'s circle face shows, when the budget holds it.
     pub fn circle(&self, face: (u32, usize)) -> Option<&crate::CircleLive> {
         match self.drawn.get(&face) {
             Some((Picture::Circle(circle), _)) => Some(circle),
+            _ => None,
+        }
+    }
+
+    /// What `face`'s value bars draw, when the budget holds it.
+    pub fn value_bars(&self, face: (u32, usize)) -> Option<&crate::ValueBarsLive> {
+        match self.drawn.get(&face) {
+            Some((Picture::ValueBars(bars), _)) => Some(bars),
             _ => None,
         }
     }

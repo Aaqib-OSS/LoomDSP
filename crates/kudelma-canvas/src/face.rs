@@ -26,6 +26,7 @@ pub mod decay;
 pub mod fan;
 pub(crate) mod field;
 pub mod fork;
+pub mod function;
 pub(crate) mod handle;
 pub mod image;
 pub mod lamps;
@@ -56,6 +57,7 @@ mod teeth;
 mod ticks;
 pub mod time_trace;
 pub mod transfer;
+pub mod value_bars;
 pub mod voices;
 pub mod wave;
 pub use handle::stand_apart;
@@ -143,6 +145,9 @@ pub enum Archetype {
     /// A cell for each voice a module sees (module-faces.md, The voice
     /// cells).
     Voices,
+    /// A bar for each stored value, with the size's handle over them
+    /// (module-faces.md, The value bars).
+    ValueBars,
     /// A dot for each voice at its offset (module-faces.md, The voice fan).
     Fan,
     /// The copies strip: a mark for each copy of a wave, at its pitch
@@ -202,6 +207,9 @@ pub enum Archetype {
         /// there. The signal form has none: its words say its settings.
         ends: bool,
     },
+    /// An output as a function of one input, with a dot where the input is
+    /// now (module-faces.md, The function curve).
+    Function,
     /// One cycle of a wave at its settings (module-faces.md, The Waveform
     /// face).
     Waveform,
@@ -293,7 +301,7 @@ impl Archetype {
             Self::Rows { .. } => DARK.faces.min.rows,
             Self::Contour { .. } | Self::Transfer { .. } => DARK.faces.min.contour,
             Self::Bar => DARK.faces.min.bar,
-            Self::Voices => DARK.faces.min.voices,
+            Self::Voices | Self::ValueBars => DARK.faces.min.voices,
             Self::Fan => DARK.faces.min.fan,
             Self::Copies => DARK.faces.min.copies,
             Self::Lamps { keys: false, .. } => [DARK.faces.lamp.cell; 2],
@@ -301,7 +309,7 @@ impl Archetype {
             Self::Fork { .. } => [DARK.faces.lamp.cell; 2],
             Self::LevelCurve { .. } => DARK.faces.level_curve.least,
             Self::Parts { .. } => [DARK.faces.parts.width, DARK.faces.parts.height],
-            Self::Waveform | Self::Sweep | Self::Blend => DARK.faces.min.waveform,
+            Self::Waveform | Self::Sweep | Self::Blend | Self::Function => DARK.faces.min.waveform,
             Self::Circle => DARK.faces.min.circle,
             Self::Field => DARK.faces.min.field,
             Self::Decay => DARK.faces.min.decay,
@@ -335,9 +343,11 @@ impl Archetype {
             | Self::LevelCurve { .. }
             | Self::Parts { .. }
             | Self::Voices
+            | Self::ValueBars
             | Self::Fan
             | Self::Copies
             | Self::Waveform
+            | Self::Function
             | Self::TimeTrace { .. }
             | Self::Slice
             | Self::Stems
@@ -603,6 +613,8 @@ pub enum FacePicture {
     LevelCurve(level_curve::LevelCurvePicture),
     /// The voice cells: how many voices there are.
     Voices(voices::VoicesPicture),
+    /// A store's size; its values are live.
+    ValueBars(value_bars::ValueBarsPicture),
     /// The part cells' empty slots; what each part holds is live.
     Parts(parts::PartsPicture),
     /// A voice fan's axis, dots, and words.
@@ -612,6 +624,8 @@ pub enum FacePicture {
     /// A transfer face's modulated curve; its curve is the face's one
     /// curve.
     Transfer(transfer::TransferPicture),
+    /// A function's axes; its curve and its dot are live.
+    Function(function::FunctionPicture),
     /// A waveform face's 0 line, guide, handle marks, and notes; its cycle
     /// is the face's one curve.
     Wave(wave::WavePicture),
@@ -1026,7 +1040,7 @@ fn build_moved(
     style: &Style,
     picture: &mut Picture<'_>,
 ) {
-    let Picture { shapes, lines, over } = picture;
+    let Picture { shapes, lines, .. } = picture;
     shapes.extend(well(layout, face, style));
     if let Some(mark) = face.notes_mark(layout.area, style) {
         lines.extend(crate::curve_view::expand_mark(mark, style));
@@ -1059,106 +1073,67 @@ fn build_moved(
         FacePicture::Fork(picture) => {
             fork::build(layout, picture, style, shapes);
         }
-        FacePicture::LevelCurve(picture) => {
-            level_curve::build(layout, value, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::LevelCurve(drawn) => {
+            level_curve::build(layout, value, drawn, style, picture);
         }
         FacePicture::Voices(picture) => voices::build(layout, picture, style, shapes),
+        FacePicture::ValueBars(drawn) => {
+            value_bars::build(layout, drawn, full, style, picture);
+        }
         FacePicture::Parts(_) => parts::build(layout, style, shapes),
         FacePicture::Copies => copies::build(layout, style, shapes),
-        FacePicture::Fan(picture) => {
-            fan::build(layout, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Fan(drawn) => {
+            fan::build(layout, drawn, style, picture);
         }
         FacePicture::TimeTrace(picture) => time_trace::build(layout, picture, style, lines),
         FacePicture::Slice | FacePicture::Lane(_) => {}
         FacePicture::Stems(_) => stems::build(layout, full, style, shapes),
         FacePicture::Phrase(picture) => phrase::build(layout, picture, style, shapes),
-        FacePicture::Blend(picture) => {
-            blend::build(
-                layout,
-                value,
-                picture,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::Blend(drawn) => {
+            blend::build(layout, value, drawn, full, style, picture);
         }
-        FacePicture::Sweep(picture) => {
-            sweep::build(layout, value, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Sweep(drawn) => {
+            sweep::build(layout, value, drawn, style, picture);
         }
         FacePicture::Circle(_) => {
-            circle::build(layout, style, &mut Picture { shapes, lines, over });
+            circle::build(layout, style, picture);
         }
-        FacePicture::Field(picture) => {
-            field::build(layout, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Field(drawn) => {
+            field::build(layout, drawn, style, picture);
         }
-        FacePicture::Decay(picture) => {
-            decay::build(layout, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Decay(drawn) => {
+            decay::build(layout, drawn, style, picture);
         }
-        FacePicture::Slopes(picture) => {
-            slopes::build(layout, value, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Slopes(drawn) => {
+            slopes::build(layout, value, drawn, style, picture);
         }
-        FacePicture::Split(picture) => {
-            split::build(layout, picture, full, style, &mut Picture { shapes, lines, over });
+        FacePicture::Split(drawn) => {
+            split::build(layout, drawn, full, style, picture);
         }
-        FacePicture::StateSpace(picture) => {
-            state_space::build(
-                layout,
-                value,
-                picture,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::StateSpace(drawn) => {
+            state_space::build(layout, value, drawn, full, style, picture);
         }
-        FacePicture::Splits(picture) => {
-            let out = &mut Picture { shapes, lines, over };
-            splits::build(layout, value, picture, full, style, out);
+        FacePicture::Splits(drawn) => {
+            splits::build(layout, value, drawn, full, style, picture);
         }
         FacePicture::Body(picture) => {
             body::build(layout, picture, full, style, shapes);
         }
-        FacePicture::Wave(picture) => {
-            wave::build(
-                layout,
-                value,
-                picture,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::Wave(drawn) => {
+            wave::build(layout, value, drawn, full, style, picture);
         }
-        FacePicture::Notes(picture) => {
-            notes::build(layout, picture, style, &mut Picture { shapes, lines, over });
+        FacePicture::Notes(drawn) => {
+            notes::build(layout, drawn, style, picture);
         }
-        FacePicture::Contour(picture) => {
-            contour::build(
-                layout,
-                value,
-                picture,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::Contour(drawn) => {
+            contour::build(layout, value, drawn, full, style, picture);
         }
-        FacePicture::Transfer(picture) => {
-            transfer::build(
-                layout,
-                value,
-                picture,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::Function(picture) => function::build(layout, picture, full, style, shapes),
+        FacePicture::Transfer(drawn) => {
+            transfer::build(layout, value, drawn, full, style, picture);
         }
-        FacePicture::Taps(picture) => {
-            taps::build(
-                layout,
-                picture,
-                bands,
-                full,
-                style,
-                &mut Picture { shapes, lines, over },
-            );
+        FacePicture::Taps(drawn) => {
+            taps::build(layout, drawn, bands, full, style, picture);
         }
         FacePicture::Response | FacePicture::Phase | FacePicture::Moving(_) => {
             response::build(layout, face, value, (bands, moved), full, style, picture)
@@ -1285,6 +1260,7 @@ pub(crate) fn axis_labels<'a>(layout: &FaceLayout, value: &'a FaceValue) -> Vec<
         FacePicture::Response => sings::label(layout, value).into_iter().collect(),
         FacePicture::Taps(picture) => taps::labels(layout, picture),
         FacePicture::Transfer(picture) => transfer::labels(layout, picture),
+        FacePicture::Function(picture) => function::labels(layout, picture),
         FacePicture::Split(picture) => split::labels(layout, picture),
         FacePicture::Slopes(picture) => slopes::labels(layout, picture),
         FacePicture::Sweep(picture) => sweep::labels(layout, picture),

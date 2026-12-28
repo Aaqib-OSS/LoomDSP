@@ -15,6 +15,7 @@ mod draw_eq;
 mod fan;
 mod field;
 mod fork;
+mod function;
 mod lamps;
 mod lane;
 mod level_curve;
@@ -35,6 +36,7 @@ mod sweep;
 mod taps;
 mod trace;
 mod transfer;
+mod value_bars;
 mod voices;
 pub use blend::BlendDraw;
 pub use body::{BodyShape, BodyTone, BodyTones, BodyWords};
@@ -46,6 +48,7 @@ pub use decay::{DecayDraw, DecayPicture};
 pub use fan::{FanDraw, VoiceFan};
 pub use field::FieldDraw;
 pub use fork::ForkDraw;
+pub use function::{FunctionDraw, FunctionShape};
 pub use lamps::{LampCells, LampLit, LampWords, LampsDraw};
 pub use lane::{LaneAsk, LaneBox, LaneDraw, LaneGate, LaneLine, LaneRows, LaneScene, LaneState, lane_window};
 pub use level_curve::LevelCurveDraw;
@@ -78,6 +81,7 @@ pub use trace::{
     TraceMarks, TraceRange, TraceScale, no_marks,
 };
 pub use transfer::{LevelForm, SignalForm, TransferDraw, TransferForm};
+pub use value_bars::{MAX_STORED, StoredValues, ValueBarsDraw};
 pub use voices::{Followed, VoiceCell, VoiceCells, VoicesDraw};
 
 /// Which of the face archetypes a face is. The others join as they are
@@ -132,6 +136,9 @@ pub enum FaceKind {
     /// The Event lanes archetype in its voice form: a cell for each voice a
     /// module sees (module-faces.md, The voice cells).
     Voices,
+    /// A bar for each value a module stores (module-faces.md, The value
+    /// bars).
+    ValueBars,
     /// The Voice lanes archetype in its part form: a cell for each part of
     /// a chord, from the bass up, with the note it holds
     /// (module-faces.md, The part cells).
@@ -146,6 +153,10 @@ pub enum FaceKind {
     /// across, the output level up, and a dot where the input lands
     /// (module-faces.md, The level form).
     Transfer,
+    /// The Transfer curve archetype for a function of one input: the curve
+    /// at the second input now, and a dot for the first (module-faces.md, The
+    /// function curve).
+    Function,
     /// One cycle of the shape at the current settings, and a dot where
     /// the cycle is now (module-faces.md, The Waveform face).
     Waveform,
@@ -212,10 +223,12 @@ impl FaceKind {
             Self::Fork => "fork",
             Self::LevelCurve => "level curve",
             Self::Voices => "voice cells",
+            Self::ValueBars => "value bars",
             Self::Parts => "part cells",
             Self::Fan => "voice fan",
             Self::Copies => "copies",
             Self::Transfer => "transfer curve",
+            Self::Function => "curve",
             Self::Waveform => "waveform",
             Self::TimeTrace => "time trace",
             Self::Split => "sum and difference",
@@ -432,6 +445,20 @@ pub enum LineForm {
         /// constant.
         axis: [f32; 2],
     },
+    /// A value that arrives from outside the patch and the output that
+    /// follows it: a track filled to the output, with an upright mark at the
+    /// value that arrives (MIDI Controller; module-faces.md, The followed
+    /// value).
+    Follow {
+        /// The display value of the value that arrives.
+        arriving: &'static str,
+        /// The display value that is 1 once a value has arrived.
+        heard: &'static str,
+        /// The output.
+        output: &'static str,
+        /// The axis's two ends, by the parameters.
+        range: fn(&[f32]) -> [f32; 2],
+    },
     /// A pitch on an axis of pitch, two octaves wide, ticked at the notes of
     /// the scale the module follows (Pitch Quantiser, Pitch Math;
     /// module-faces.md, The pitch line).
@@ -448,7 +475,7 @@ impl LineForm {
             | Self::Convert { input, .. }
             | Self::Wrap { input, .. } => vec![input],
             Self::Pitch(draw) => vec![draw.input],
-            Self::Constant { .. } => Vec::new(),
+            Self::Constant { .. } | Self::Follow { .. } => Vec::new(),
         }
     }
 
@@ -461,6 +488,7 @@ impl LineForm {
             | Self::Scale { output, .. }
             | Self::Remap { output, .. }
             | Self::Convert { output, .. }
+            | Self::Follow { output, .. }
             | Self::Wrap { output, .. } => output,
             Self::Pitch(draw) => draw.output,
         }
@@ -804,6 +832,8 @@ pub enum FaceDraw {
     /// A cell for each voice the module sees: which are held, and which go
     /// to its output (module-faces.md, The voice cells).
     Voices(VoicesDraw),
+    /// The values a module stores (module-faces.md, The value bars).
+    ValueBars(ValueBarsDraw),
     /// A cell for each part of a chord, beside its two outputs, with the
     /// note it holds (module-faces.md, The part cells).
     Parts(PartsDraw),
@@ -817,6 +847,9 @@ pub enum FaceDraw {
     /// The input level across and the output level up, with a dot where
     /// the input lands (module-faces.md, The level form).
     Transfer(TransferDraw),
+    /// An output as a function of one input (module-faces.md, The function
+    /// curve).
+    Function(FunctionDraw),
     /// The last seconds of the module's signals, scrolling to the left
     /// (module-faces.md, The time trace). Its lines come from scope probes.
     TimeTrace(TraceDraw),
@@ -1158,8 +1191,10 @@ impl FaceDraw {
             | Self::Fork(_)
             | Self::LevelCurve(_)
             | Self::Voices(_)
+            | Self::ValueBars(_)
             | Self::Parts(_)
             | Self::Fan(_)
+            | Self::Function(_)
             | Self::Copies
             | Self::Waveform(_)
             | Self::TimeTrace(_)
@@ -1200,10 +1235,12 @@ impl FaceSpec {
             | FaceDraw::Fork(_)
             | FaceDraw::LevelCurve(_)
             | FaceDraw::Voices(_)
+            | FaceDraw::ValueBars(_)
             | FaceDraw::Parts(_)
             | FaceDraw::Fan(_)
             | FaceDraw::Copies
             | FaceDraw::Transfer(_)
+            | FaceDraw::Function(_)
             | FaceDraw::Waveform(_)
             | FaceDraw::TimeTrace(_)
             | FaceDraw::Slice(_)
@@ -1265,10 +1302,12 @@ impl FaceSpec {
             | FaceDraw::Fork(_)
             | FaceDraw::LevelCurve(_)
             | FaceDraw::Voices(_)
+            | FaceDraw::ValueBars(_)
             | FaceDraw::Parts(_)
             | FaceDraw::Fan(_)
             | FaceDraw::Copies
             | FaceDraw::Transfer(_)
+            | FaceDraw::Function(_)
             | FaceDraw::Waveform(_)
             | FaceDraw::TimeTrace(_)
             | FaceDraw::Slice(_)

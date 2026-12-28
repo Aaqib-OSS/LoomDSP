@@ -409,12 +409,8 @@ pub struct PanelValues {
     /// Where each transfer face's input lands now (module-faces.md, The
     /// level form).
     transfer_live: HashMap<(u32, usize), crate::TransferLive>,
-    /// What each circle face shows now (module-faces.md, The stereo
-    /// circle face).
-    circle_live: HashMap<(u32, usize), crate::CircleLive>,
-    /// What each stereo field face shows now (module-faces.md, The stereo
-    /// field face).
-    field_live: HashMap<(u32, usize), crate::FieldLive>,
+    /// What each face that draws what its module reads out or measures shows.
+    measured_live: face_live::MeasuredLive,
     bar_live: HashMap<(u32, usize), crate::BarLive>,
     /// The gap each trace that follows a clock says.
     gap_live: HashMap<(u32, usize), crate::time_trace::Gap>,
@@ -507,8 +503,7 @@ impl PanelValues {
             taps_live: HashMap::new(),
             decay_live: HashMap::new(),
             transfer_live: HashMap::new(),
-            circle_live: HashMap::new(),
-            field_live: HashMap::new(),
+            measured_live: face_live::MeasuredLive::default(),
             bar_live: HashMap::new(),
             gap_live: HashMap::new(),
             time_marks: HashMap::new(),

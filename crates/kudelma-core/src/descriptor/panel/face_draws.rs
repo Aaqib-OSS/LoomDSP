@@ -12,6 +12,8 @@ impl ModuleDescriptor {
     pub(super) fn check_face_draws(&self, face: &FaceSpec) -> Result<(), String> {
         match face.draws {
             FaceDraw::Transfer(_) => self.check_transfer_draw(face)?,
+            FaceDraw::Function(draw) => draw.check(self, face)?,
+            FaceDraw::ValueBars(draw) => draw.check(self, face)?,
             FaceDraw::Bar(_) => self.check_bar_draw(face)?,
             FaceDraw::Lamps(_) => self.check_lamps_draw(face)?,
             FaceDraw::Fork(_) => self.check_fork_draw(face)?,
@@ -108,6 +110,13 @@ impl ModuleDescriptor {
                 }
                 if !self.outputs.iter().any(|p| p.name == form.output()) {
                     return Err(format!("draws output `{}`: no such output", form.output()));
+                }
+                if let crate::LineForm::Follow { arriving, heard, .. } = form
+                    && let Some(read) = [arriving, heard].into_iter().find(|r| !face.reads.contains(r))
+                {
+                    return Err(format!(
+                        "draws the display value `{read}`, which its face does not read"
+                    ));
                 }
                 if let crate::LineForm::Pitch(draw) = form
                     && let Some(slot) = draw

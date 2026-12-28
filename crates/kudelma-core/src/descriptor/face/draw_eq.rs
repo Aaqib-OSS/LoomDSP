@@ -74,13 +74,15 @@ impl PartialEq for FaceDraw {
             (Self::Lamps(a), Self::Lamps(b)) => a == b,
             (Self::Fork(a), Self::Fork(b)) => a == b,
             (Self::LevelCurve(a), Self::LevelCurve(b)) => a.form() == b.form(),
-            (Self::Voices(a), Self::Voices(b)) => a.words == b.words,
+            (Self::Voices(a), Self::Voices(b)) => a.words == b.words && a.notes == b.notes,
             (Self::Parts(a), Self::Parts(b)) => a.words == b.words && a.first == b.first,
             (Self::Fan(a), Self::Fan(b)) => a.amount == b.amount,
             (Self::Copies, Self::Copies) => true,
             (Self::Transfer(a), Self::Transfer(b)) => {
                 a.range == b.range && a.form.reads() == b.form.reads() && a.band == b.band
             }
+            (Self::Function(a), Self::Function(b)) => a == b,
+            (Self::ValueBars(a), Self::ValueBars(b)) => a == b,
             (Self::Waveform(a), Self::Waveform(b)) => {
                 a.range == b.range
                     && a.phase == b.phase
@@ -123,10 +125,12 @@ impl PartialEq for FaceDraw {
                 | Self::Fork(_)
                 | Self::LevelCurve(_)
                 | Self::Voices(_)
+                | Self::ValueBars(_)
                 | Self::Parts(_)
                 | Self::Fan(_)
                 | Self::Copies
                 | Self::Transfer(_)
+                | Self::Function(_)
                 | Self::Waveform(_)
                 | Self::Slice(_)
                 | Self::Stems(_)

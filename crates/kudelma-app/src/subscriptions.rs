@@ -167,10 +167,12 @@ fn face_lights(
         | kudelma_core::FaceDraw::Fork(_)
         | kudelma_core::FaceDraw::LevelCurve(_)
         | kudelma_core::FaceDraw::Voices(_)
+        | kudelma_core::FaceDraw::ValueBars(_)
         | kudelma_core::FaceDraw::Parts(_)
         | kudelma_core::FaceDraw::Fan(_)
         | kudelma_core::FaceDraw::Copies
         | kudelma_core::FaceDraw::Transfer(_)
+        | kudelma_core::FaceDraw::Function(_)
         | kudelma_core::FaceDraw::Waveform(_)
         | kudelma_core::FaceDraw::Split(_)
         | kudelma_core::FaceDraw::Slopes(_)
@@ -554,6 +556,7 @@ impl App {
         }
         self.take_voices(&readings.readouts);
         self.take_parts(&readings.readouts);
+        self.take_stored(&readings.readouts);
         self.take_copies(&readings.readouts);
         let mut watched = None;
         for (light, value) in readings.values {

@@ -163,10 +163,12 @@ pub(crate) fn band_terms(
         | FaceDraw::Fork(_)
         | FaceDraw::LevelCurve(_)
         | FaceDraw::Voices(_)
+        | FaceDraw::ValueBars(_)
         | FaceDraw::Parts(_)
         | FaceDraw::Fan(_)
         | FaceDraw::Copies
         | FaceDraw::Transfer(_)
+        | FaceDraw::Function(_)
         | FaceDraw::Waveform(_)
         | FaceDraw::Split(_)
         | FaceDraw::Slopes(_)
