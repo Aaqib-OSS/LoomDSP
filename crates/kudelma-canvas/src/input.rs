@@ -1361,8 +1361,7 @@ impl<'a> CanvasModel<'a> {
     /// list, an arrow on it closed, or a double-click's reset) is reported
     /// as [`CanvasEvent::AppListPicked`]: this is the one place it is made,
     /// so every select list path reaches the app list too (panel-widgets.md,
-    /// App list). A change of an inert app list, and a reset of one that
-    /// names no reset, are dropped.
+    /// App list). A reset of one that names no reset is dropped.
     fn emit(&self, out: &mut Reaction, event: CanvasEvent) {
         if let Some(event) = self.app_list_event(event) {
             out.emit(event);
@@ -1387,7 +1386,6 @@ impl<'a> CanvasModel<'a> {
                 part: ControlPart::Main,
                 position,
             } => match self.app_list(module, widget) {
-                Some(list) if list.inert.is_some() => None,
                 Some(list) => Some(CanvasEvent::AppListPicked {
                     module,
                     widget,
@@ -1397,7 +1395,6 @@ impl<'a> CanvasModel<'a> {
                 None => Some(event),
             },
             CanvasEvent::ResetControl { module, widget, .. } => match self.app_list(module, widget) {
-                Some(list) if list.inert.is_some() => None,
                 Some(list) => list.reset.map(|choice| CanvasEvent::AppListPicked {
                     module,
                     widget,
