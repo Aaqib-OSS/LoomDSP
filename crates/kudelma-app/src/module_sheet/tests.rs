@@ -1135,6 +1135,7 @@ fn each_case_holds_what_it_names() {
         in_major: false,
         level_db: None,
         chord: None,
+        more_contrast: false,
         scenes: None,
         data: None,
     };
@@ -1241,6 +1242,7 @@ fn a_held_input_carries_its_value_past_the_constants_range() {
             in_major: false,
             level_db: None,
             chord: None,
+            more_contrast: false,
             scenes: None,
             data: None,
         };

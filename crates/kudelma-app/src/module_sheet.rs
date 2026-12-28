@@ -1064,6 +1064,7 @@ impl Sheet {
                 handle: focus.and_then(|(widget, handle)| inside(widget).then_some(handle)),
                 hover_handle: hover,
                 open: case.open,
+                more_contrast: case.more_contrast,
                 ..Pose::default()
             });
             // A case played in a scale is drawn close, as a player meets it.

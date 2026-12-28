@@ -36,7 +36,7 @@ fn every_built_in_face_is_at_least_its_minimum_size() {
     const { assert!(kudelma_style::DARK.faces.keys.width >= kudelma_style::DARK.faces.lamp.cell) };
     // A part cell fits its part's two rows, as a pair of rows stands.
     const { assert!(kudelma_style::DARK.faces.parts.height <= 2.0 * kudelma_canvas::ROW) };
-    let mut faces = [0; 30];
+    let mut faces = [0; 31];
     for d in kudelma_modules::registry().iter() {
         let Some((index, face)) = d.face() else { continue };
         let widget = &d.panel.widgets[index];
@@ -95,6 +95,7 @@ fn every_built_in_face_is_at_least_its_minimum_size() {
             kudelma_core::FaceKind::Blend => (kudelma_style::DARK.faces.min.waveform, 28),
             kudelma_core::FaceKind::Circle => (kudelma_style::DARK.faces.min.circle, 25),
             kudelma_core::FaceKind::Field => (kudelma_style::DARK.faces.min.field, 26),
+            kudelma_core::FaceKind::Decay => (kudelma_style::DARK.faces.min.decay, 30),
             other => panic!("{}: no minimum for {other:?}", d.id),
         };
         let notes = if kind == 1 { notes } else { 0.0 };
@@ -114,8 +115,8 @@ fn every_built_in_face_is_at_least_its_minimum_size() {
         "the number lines of module-faces.md's table, with Phase Wrap and Fold, Pitch Math, and Pitch Quantiser; Clamp has its range"
     );
     assert_eq!(
-        faces[3], 5,
-        "the Delay, the Simple Delay, the Diffuser, the Modulated Delay, and the Reverb"
+        faces[3], 4,
+        "the Delay, the Simple Delay, the Diffuser, and the Modulated Delay"
     );
     assert_eq!(faces[4], 1, "Melody Chain");
     assert_eq!(
@@ -136,6 +137,7 @@ fn every_built_in_face_is_at_least_its_minimum_size() {
     assert_eq!(faces[18], 1, "the Ring Modulator");
     assert_eq!(faces[19], 1, "Noise");
     assert_eq!(faces[20], 1, "the Swept Sine");
+    assert_eq!(faces[30], 1, "the Reverb");
     assert_eq!(faces[28], 1, "Crossfade");
     assert_eq!(
         faces[11], 9,

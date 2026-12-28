@@ -22,6 +22,7 @@ pub mod chord_keys;
 pub(crate) mod circle;
 pub mod contour;
 pub mod copies;
+pub mod decay;
 pub mod fan;
 pub(crate) mod field;
 pub mod fork;
@@ -32,6 +33,7 @@ pub mod lane;
 mod layout;
 pub mod level_curve;
 pub(crate) mod mallet;
+pub(crate) mod mesh;
 pub(crate) mod moving;
 pub mod notes;
 pub mod number_line;
@@ -109,9 +111,6 @@ pub enum Archetype {
         /// True to put its axis at the plot's middle, for stems that hang
         /// below it.
         signed: bool,
-        /// The title band over the plot, in grid units, where the mode
-        /// stands: 0 for none.
-        band: u8,
     },
     /// Learned notes on a line and the moves between them (module-faces.md,
     /// The chain form).
@@ -237,6 +236,9 @@ pub enum Archetype {
     /// Where a sound sits between left and right, or how wide it is
     /// (module-faces.md, The stereo field face).
     Field,
+    /// How a sound fades in time, at each pitch (module-faces.md, The decay
+    /// face).
+    Decay,
     /// The notes that go in and the notes that come out (module-faces.md,
     /// The note picture).
     Notes,
@@ -302,6 +304,7 @@ impl Archetype {
             Self::Waveform | Self::Sweep | Self::Blend => DARK.faces.min.waveform,
             Self::Circle => DARK.faces.min.circle,
             Self::Field => DARK.faces.min.field,
+            Self::Decay => DARK.faces.min.decay,
             Self::Notes | Self::Phrase => DARK.faces.min.notes,
             Self::TimeTrace { lanes: 0, .. } => DARK.faces.min.time_trace,
             Self::TimeTrace { .. } => DARK.faces.min.time_trace_lane,
@@ -317,10 +320,8 @@ impl Archetype {
     /// (module-faces.md, The title band).
     pub const fn band(self) -> u8 {
         match self {
-            Self::Contour { band, .. }
-            | Self::Taps { band, .. }
-            | Self::Transfer { band, .. }
-            | Self::Rows { band } => band,
+            Self::Contour { band, .. } | Self::Transfer { band, .. } | Self::Rows { band } => band,
+            Self::Taps { .. } => 0,
             Self::ResponseCurve
             | Self::SweptResponse
             | Self::NumberLine { .. }
@@ -348,6 +349,7 @@ impl Archetype {
             | Self::Blend
             | Self::Circle
             | Self::Field
+            | Self::Decay
             | Self::Notes
             | Self::StateSpace { .. }
             | Self::Splits => 0,
@@ -632,6 +634,8 @@ pub enum FacePicture {
     Circle([&'static str; 3]),
     /// A stereo field face's track, or its band.
     Field(field::FieldPicture),
+    /// A decay face: its glow is a mesh, and its light is live.
+    Decay(decay::DecayPicture),
     /// A state space face's still shape; its path and its dot are in its
     /// trace.
     StateSpace(state_space::StatePicture),
@@ -1087,6 +1091,9 @@ fn build_moved(
         FacePicture::Field(picture) => {
             field::build(layout, picture, style, &mut Picture { shapes, lines, over });
         }
+        FacePicture::Decay(picture) => {
+            decay::build(layout, picture, style, &mut Picture { shapes, lines, over });
+        }
         FacePicture::Slopes(picture) => {
             slopes::build(layout, value, picture, style, &mut Picture { shapes, lines, over });
         }
@@ -1285,6 +1292,7 @@ pub(crate) fn axis_labels<'a>(layout: &FaceLayout, value: &'a FaceValue) -> Vec<
         FacePicture::Blend(picture) => blend::labels(layout, picture),
         FacePicture::Circle(names) => circle::labels(layout, *names),
         FacePicture::Field(picture) => field::labels(layout, picture),
+        FacePicture::Decay(picture) => decay::labels(layout, picture),
         _ => Vec::new(),
     }
 }

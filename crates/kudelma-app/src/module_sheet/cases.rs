@@ -88,6 +88,8 @@ pub(super) struct Case {
     /// A Chord of this shape, its gate held high, cabled into the module's
     /// pitch and gate.
     pub(super) chord: Option<&'static str>,
+    /// Drawn as with the system's increased-contrast setting on.
+    pub(super) more_contrast: bool,
     /// What a Scene stores, and what was done with it.
     pub(super) scenes: Option<scene::Stored>,
     /// What a data slot holds: its name, and the data as a patch file writes it.
@@ -119,9 +121,16 @@ impl Case {
             in_major: false,
             level_db: None,
             chord: None,
+            more_contrast: false,
             scenes: None,
             data: None,
         }
+    }
+
+    /// The case with the system's increased-contrast setting on.
+    const fn more_contrast(mut self) -> Self {
+        self.more_contrast = true;
+        self
     }
 
     /// The case with these scenes and their controls in its patch.
@@ -265,6 +274,7 @@ impl Case {
 mod blend;
 mod circle;
 mod clocks;
+mod decays;
 mod delays;
 mod field;
 mod filters;
@@ -834,6 +844,7 @@ const OWN: &[(&ModuleDescriptor, &[Case])] = &[
     (&logic::DIVIDE, DIVIDE),
     (&eq::EQ, EQ),
     (&fx::delay::DELAY, DELAY),
+    (&fx::reverb::REVERB, decays::REVERB),
     (&fx::ring::RING, RING_MODULATOR),
     (&osc::NOISE, NOISE),
     (&mix::CROSSFADE, blend::CROSSFADE),
