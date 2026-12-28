@@ -1023,6 +1023,9 @@ fn build_moved(
 ) {
     let Picture { shapes, lines, over } = picture;
     shapes.extend(well(layout, face, style));
+    if let Some(mark) = face.notes_mark(layout.area, style) {
+        lines.extend(crate::curve_view::expand_mark(mark, style));
+    }
     let Some(value) = value.filter(|_| layout.fits) else {
         return;
     };
