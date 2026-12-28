@@ -1,6 +1,6 @@
 //! The note editor's keys (note-editor.md, With the keyboard).
 
-use super::edits::Hundredths;
+use super::edits::{Below, Hundredths};
 use super::{Message, Nudge, Phrase, View, edits, send};
 use crate::App;
 use kudelma_canvas::{ZoomKey, zoom_key};
@@ -59,7 +59,7 @@ fn message(
         Key::Escape if plain && view.held => return Some(Message::Hold(false)),
         // A held Space or Enter does its one thing once.
         Key::Space if plain && !repeat => return Some(Message::Play),
-        Key::Up | Key::Down if view.below => return louder(key, modifiers).map(Message::Nudge),
+        Key::Up | Key::Down if view.below => return raised(view.shows, key, modifiers).map(Message::Nudge),
         Key::Enter if plain && !repeat && !view.below && view.at.is_some() => return Some(Message::Hold(!view.held)),
         Key::Delete | Key::Backspace if plain && !repeat => return Some(Message::Remove),
         _ if adds && !repeat && !view.below => return Some(Message::Add),
@@ -69,6 +69,12 @@ fn message(
         && let Some(nudge) = nudge(key, modifiers)
     {
         return Some(Message::Nudge(nudge));
+    }
+    if let Key::Character(letter) = key
+        && modifiers == Modifiers::platform_shortcut()
+        && let Some(message) = on_the_selection(phrase, view, *letter)
+    {
+        return (!repeat).then_some(message);
     }
     let to = target(phrase.notes(), view.at, key, modifiers)?;
     // Shift adds to what is chosen.
@@ -82,6 +88,23 @@ fn message(
         notes,
         at: Some(to),
         hear,
+    })
+}
+
+/// What a letter does with the shortcut key: selects all, copies, cuts, pastes,
+/// and repeats.
+fn on_the_selection(phrase: &Phrase, view: &View, letter: char) -> Option<Message> {
+    Some(match letter.to_ascii_lowercase() {
+        'a' => Message::Select {
+            notes: (0..phrase.notes().len()).collect(),
+            at: view.at.or_else(|| edits::in_time(phrase.notes()).first().copied()),
+            hear: false,
+        },
+        'c' => Message::Copy(false),
+        'x' => Message::Copy(true),
+        'v' => Message::Paste,
+        'd' => Message::Repeat,
+        _ => return None,
     })
 }
 
@@ -106,8 +129,8 @@ fn nudge(key: &Key, modifiers: Modifiers) -> Option<Nudge> {
     })
 }
 
-/// What Up and Down do on the velocity bars.
-fn louder(key: &Key, modifiers: Modifiers) -> Option<Nudge> {
+/// What Up and Down do on the bars, which show `of`.
+fn raised(of: Below, key: &Key, modifiers: Modifiers) -> Option<Nudge> {
     let by = if modifiers.none() {
         Hundredths::One
     } else if modifiers == Modifiers::SHIFT {
@@ -117,7 +140,8 @@ fn louder(key: &Key, modifiers: Modifiers) -> Option<Nudge> {
     } else {
         return None;
     };
-    Some(Nudge::Velocity {
+    Some(Nudge::Share {
+        of,
         back: *key == Key::Down,
         by,
     })

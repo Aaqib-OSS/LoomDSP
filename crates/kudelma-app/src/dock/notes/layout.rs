@@ -1,15 +1,17 @@
 //! Where a time and a pitch are in the note editor, and back, and the steps
 //! that Snap goes by.
 
+use super::rows::Rows;
 use super::{Phrase, SEMITONES, View};
 use crate::style;
 use kudelma_core::Note;
 use kudelma_style::DARK;
 use kudelma_ui_core::{Point, Rect, Size};
+use std::rc::Rc;
 
-/// The lowest row, in semitones from middle C: MIDI note 0.
+/// The lowest pitch of a row, in semitones from middle C: MIDI note 0.
 pub(super) const LOWEST: f32 = -60.0;
-/// The highest row: MIDI note 127.
+/// The highest one: MIDI note 127.
 pub(super) const HIGHEST: f32 = 67.0;
 
 /// How far past the last bar the view goes, in bars.
@@ -87,10 +89,20 @@ pub(super) fn row_height(view: &View, height: f32) -> f32 {
 }
 
 /// How high the notes are in an editor with `height` under its ruler: less the
-/// velocity bars, where there is room for both.
+/// bars, where there is room for both.
 pub(super) fn notes_height(height: f32) -> f32 {
     let below = style::DOCK.below;
     if height >= below * 3.0 { height - below } else { height }
+}
+
+/// How much of an editor `height` high the strip of the whole loop takes, with
+/// the room under it. It shows only where the number fields do too, so in a low
+/// dock the strip is the first of the two to go.
+pub(super) fn strip_height(height: f32) -> f32 {
+    let dock = style::DOCK;
+    // The highest an editor is with no fields under it.
+    let alone = dock.min_height + dock.fields - dock.edge - dock.title;
+    if height >= alone { dock.strip } else { 0.0 }
 }
 
 /// The latest time the left edge can be at.
@@ -100,37 +112,50 @@ pub(super) fn latest(phrase: &Phrase) -> f32 {
 }
 
 /// Where everything is in the editor's bounds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Layout {
+    /// The strip of the whole loop: no height where there is no room.
+    pub(super) strip: Rect,
     /// The ruler over the notes.
     pub(super) ruler: Rect,
     /// The column of keys.
     pub(super) keys: Rect,
     /// The notes.
     pub(super) notes: Rect,
-    /// The velocity bars under them: no height where there is no room.
+    /// The bars under them: no height where there is no room.
     pub(super) below: Rect,
     from: f32,
     span: f32,
+    /// The place in the middle, in rows from the lowest.
     middle: f32,
+    /// The rows.
+    pub(super) ladder: Rc<Rows>,
     /// How high a row is.
     pub(super) row_height: f32,
 }
 
 impl Layout {
-    /// The layout of `view` in `bounds`.
-    pub(super) fn new(view: &View, bounds: Rect) -> Self {
+    /// The layout of `view` in `bounds`, with the rows of `ladder`.
+    pub(super) fn new(view: &View, ladder: &Rc<Rows>, bounds: Rect) -> Self {
         let dock = style::DOCK;
-        let (left, top) = (bounds.x + dock.keys, bounds.y + dock.ruler);
-        let under = (bounds.height - dock.ruler).max(0.0);
+        let strip = strip_height(bounds.height);
+        let (left, top) = (bounds.x + dock.keys, bounds.y + strip + dock.ruler);
+        let under = (bounds.height - strip - dock.ruler).max(0.0);
         let size = Size::new((bounds.width - dock.keys).max(0.0), notes_height(under));
         // The rows stop at the first and the last one, so nothing past them is
         // drawn while there is enough to fill the height.
         let row = row_height(view, size.height);
         let half = size.height / row * 0.5;
-        let (low, high) = (LOWEST - 0.5 + half, HIGHEST + 0.5 - half);
+        let (low, high) = (half - 0.5, ladder.last() as f32 + 0.5 - half);
         Self {
-            ruler: Rect::new(Point::new(left, bounds.y), Size::new(size.width, dock.ruler)),
+            strip: Rect::new(
+                Point::new(left, bounds.y),
+                Size::new(
+                    (size.width - style::SPACE_SMALL).max(0.0),
+                    (strip - style::SPACE_SMALL).max(0.0),
+                ),
+            ),
+            ruler: Rect::new(Point::new(left, bounds.y + strip), Size::new(size.width, dock.ruler)),
             keys: Rect::new(Point::new(bounds.x, top), Size::new(dock.keys, size.height)),
             notes: Rect::new(Point::new(left, top), size),
             below: Rect::new(
@@ -139,10 +164,11 @@ impl Layout {
             ),
             from: view.from,
             span: view.span,
+            ladder: Rc::clone(ladder),
             row_height: row,
             middle: {
                 let middle = if low < high {
-                    view.middle.clamp(low, high)
+                    ladder.place(view.middle).clamp(low, high)
                 } else {
                     (low + high) * 0.5
                 };
@@ -167,17 +193,27 @@ impl Layout {
         self.from + (x - self.notes.x - style::DOCK.lead) / self.per_quarter()
     }
 
-    /// The middle of the row of `semitone`, from middle C.
+    /// Where a pitch is, in semitones from middle C.
     pub(super) fn y(&self, semitone: f32) -> f32 {
-        self.notes.center_y() + (self.middle - semitone) * self.row_height
+        self.row_y(self.ladder.place(semitone))
     }
 
-    /// The semitone at `y`, not rounded to a row.
-    pub(super) fn semitone(&self, y: f32) -> f32 {
+    /// Where the middle of the row at `place` is.
+    fn row_y(&self, place: f32) -> f32 {
+        self.notes.center_y() + (self.middle - place) * self.row_height
+    }
+
+    /// The place at `y`, not rounded to a row.
+    pub(super) fn place(&self, y: f32) -> f32 {
         self.middle - (y - self.notes.center_y()) / self.row_height
     }
 
-    /// Where the velocity bars of `notes` are, across. The bars of notes that
+    /// The pitch of the row at `y`, in semitones from middle C.
+    pub(super) fn semitone(&self, y: f32) -> f32 {
+        self.ladder.row(self.ladder.at(self.place(y))).semitone
+    }
+
+    /// Where the bars of `notes` are, across. The bars of notes that
     /// start together stand side by side, the lowest note first. They stand
     /// closer where the next note starts soon, so none passes its start.
     pub(super) fn bars(&self, notes: &[Note]) -> Vec<f32> {
@@ -196,21 +232,21 @@ impl Layout {
         xs
     }
 
-    /// The room of the velocity bars, less that of a head at each end.
-    fn velocities(&self) -> (f32, f32) {
+    /// The room of the bars, less that of a head at each end.
+    fn bar_room(&self) -> (f32, f32) {
         let head = style::DOCK.head[1];
         (self.below.y + head, (self.below.height - head * 2.0).max(1.0))
     }
 
-    /// How high up the middle of a velocity bar's head is.
-    pub(super) fn velocity_y(&self, velocity: f32) -> f32 {
-        let (top, height) = self.velocities();
-        top + (1.0 - velocity) * height
+    /// Where the middle of the head of a bar is that shows `share`.
+    pub(super) fn share_y(&self, share: f32) -> f32 {
+        let (top, height) = self.bar_room();
+        top + (1.0 - share) * height
     }
 
-    /// The velocity at `y`, from 0 to 1.
-    pub(super) fn velocity(&self, y: f32) -> f32 {
-        let (top, height) = self.velocities();
+    /// The share that a bar with its head at `y` shows, from 0 to 1.
+    pub(super) fn share(&self, y: f32) -> f32 {
+        let (top, height) = self.bar_room();
         (1.0 - (y - top) / height).clamp(0.0, 1.0)
     }
 
@@ -226,16 +262,16 @@ impl Layout {
     }
 
     /// The rows in view, from the lowest.
-    pub(super) fn rows(&self) -> impl Iterator<Item = i32> + use<> {
-        let bottom = self.semitone(self.notes.y + self.notes.height).round().max(LOWEST);
-        let top = self.semitone(self.notes.y).round().min(HIGHEST);
-        bottom as i32..=top as i32
+    pub(super) fn rows(&self) -> impl Iterator<Item = usize> + use<> {
+        let (bottom, top) = (self.notes.y + self.notes.height, self.notes.y);
+        self.ladder.at(self.place(bottom))..=self.ladder.at(self.place(top))
     }
 
-    /// The row of `semitone`, `width` wide from `x`, cut to the notes.
-    pub(super) fn row(&self, semitone: f32, x: f32, width: f32) -> Option<Rect> {
+    /// Row `at`, `width` wide from `x`, cut to the notes.
+    pub(super) fn row(&self, at: usize, x: f32, width: f32) -> Option<Rect> {
         let height = self.row_height;
-        let rect = Rect::new(Point::new(x, self.y(semitone) - height * 0.5), Size::new(width, height));
+        let top = self.row_y(at as f32) - height * 0.5;
+        let rect = Rect::new(Point::new(x, top), Size::new(width, height));
         cut(
             rect,
             Rect::new(

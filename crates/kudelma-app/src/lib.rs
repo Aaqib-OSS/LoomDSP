@@ -166,6 +166,7 @@ mod time_traces;
 mod timers;
 mod toolbar;
 mod tuning_import;
+mod two_way;
 #[cfg(test)]
 mod two_way_tests;
 mod ui_ids;
@@ -2577,15 +2578,12 @@ impl App {
                     let control = self.a11y.focus_in(canvas::View::Canvas);
                     self.session.outline.leave_canvas(control);
                 }
-                // The line says what the command of a menu did, as the menu
-                // gives the keys back.
-                let menu = pane::menu::menu_id();
-                let from_a_menu = self.focus.as_ref().is_some_and(|old| old.is_under(&menu));
+                let line_stays = self.line_stays(focus.as_ref());
                 self.focus_moved(focus);
                 if !self.view_has_focus(pane) {
                     self.end_held_arrow();
                 }
-                if !from_a_menu {
+                if !line_stays {
                     self.hint_at_the_pane();
                 }
             }

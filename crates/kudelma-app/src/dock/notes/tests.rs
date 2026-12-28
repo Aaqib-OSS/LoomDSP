@@ -11,15 +11,18 @@ use kudelma_ui::Layer;
 use kudelma_ui_core::{Key, Modifiers, Point, PointerEvent, ScrollDelta};
 use std::time::Duration;
 
+mod copies;
 mod fields;
 mod follow;
 mod keys;
+mod rows;
+mod strip;
 mod words;
 
 /// The layout of the editor on screen.
 fn layout(ui: &mut Ui) -> Layout {
     let bounds = ui.box_of(&editor_id());
-    Layout::new(&ui.app().session.dock.notes, bounds)
+    Layout::new(&ui.app().session.dock.notes, &ui.app().phrase().unwrap().rows, bounds)
 }
 
 /// Where a time and a pitch are on screen.
@@ -226,6 +229,54 @@ fn shift_and_a_click_select_more() {
     assert!(!can_undo(&ui));
 }
 
+/// Shift and a drag on an empty place add every note the box touches, while it
+/// is drawn. It is no edit, and Escape puts the selection back.
+#[test]
+fn shift_and_a_drag_select_with_a_box() {
+    let notes = vec![
+        note(0.0, 0.0, 1.0),
+        note(4.0, 2.0, 1.0),
+        note(5.0, 4.0, 2.0),
+        note(9.0, 6.0, 1.0),
+    ];
+    let mut ui = opened(notes.clone());
+    let selected = |ui: &Ui| ui.app().session.dock.notes.selected.iter().copied().collect::<Vec<_>>();
+    let (from, to) = (at(&mut ui, 1.5, 3.0), at(&mut ui, 4.5, 6.0));
+    let _ = ui.hold(Modifiers::SHIFT);
+    let _ = ui.move_to(from);
+    let _ = ui.press();
+    let _ = ui.move_to(to);
+    let _ = ui.redraw();
+    assert_eq!(selected(&ui), [0, 1, 2], "the first was selected before");
+    let edge = kudelma_style::DARK.canvas.marquee_edge;
+    let dashes = |ui: &mut Ui| {
+        ui.painted_quads(Layer::Panels)
+            .iter()
+            .filter(|quad| quad.fill == edge)
+            .count()
+    };
+    let drawn = dashes(&mut ui);
+    assert!(drawn > 20, "the box shows");
+    // Back over the last one: it is out again.
+    let less = at(&mut ui, 3.5, 6.0);
+    let _ = ui.move_to(less);
+    let _ = ui.redraw();
+    assert_eq!(selected(&ui), [0, 1]);
+    let _ = ui.release();
+    let _ = ui.redraw();
+    assert_eq!(selected(&ui), [0, 1]);
+    assert!(dashes(&mut ui) < drawn, "the box is gone");
+    let _ = ui.move_to(from);
+    let _ = ui.press();
+    let _ = ui.move_to(to);
+    let _ = ui.tap(Key::Escape, Modifiers::SHIFT);
+    let _ = ui.release();
+    let _ = ui.redraw();
+    assert_eq!(selected(&ui), [0, 1], "Escape puts it back");
+    assert_eq!(notes_of(&ui, 1), notes);
+    assert!(!can_undo(&ui));
+}
+
 /// A double-click removes a note, as one step.
 #[test]
 fn a_double_click_removes_a_note() {
@@ -340,14 +391,16 @@ fn the_now_line_moves_once_a_beat_with_reduced_motion() {
 #[test]
 fn rows_are_whole_pixels() {
     let mut view = super::View::default();
+    let plain = kudelma_core::ScaleTables::DEFAULT;
+    let ladder = std::rc::Rc::new(super::rows::Rows::new(&plain.tuning, *plain.view(0).scale));
     let bounds = kudelma_ui_core::Rect::new(Point::new(0.0, 411.0), kudelma_ui_core::Size::new(900.0, 263.0));
     for (rows, middle) in [(40.0, 0.3), (17.7, 7.21), (13.0, -4.75), (1.0, 2.6)] {
         (view.rows, view.middle) = (rows, middle);
-        let layout = super::layout::Layout::new(&view, bounds);
+        let layout = super::layout::Layout::new(&view, &ladder, bounds);
         assert_eq!(layout.row_height, layout.row_height.floor());
-        for semitone in layout.rows() {
-            let top = layout.y(semitone as f32) - layout.row_height * 0.5;
-            assert!((top - top.round()).abs() < 0.01, "{semitone} with {rows} rows: {top}");
+        for at in layout.rows() {
+            let top = layout.y(ladder.row(at).semitone) - layout.row_height * 0.5;
+            assert!((top - top.round()).abs() < 0.01, "{at} with {rows} rows: {top}");
         }
     }
 }
@@ -358,7 +411,7 @@ fn rows_are_whole_pixels() {
 fn rows_grow_with_the_dock() {
     let mut ui = opened(vec![note(-10.0, 0.0, 1.0), note(10.0, 1.0, 1.0)]);
     let mut heights = Vec::new();
-    for height in [160.0, 428.0, 740.0] {
+    for height in [160.0, 456.0, 768.0] {
         ui.resize(1400.0, 1200.0);
         ui.send(crate::Message::Dock(crate::dock::Message::Height(height)));
         let _ = ui.redraw();
@@ -504,6 +557,24 @@ fn a_press_on_a_note_plays_it() {
     assert_eq!(phrase(&ui), before, "no note moved");
 }
 
+/// A box and Select all choose many notes at once, so they play none.
+#[test]
+fn a_box_and_select_all_play_nothing() {
+    let mut ui = stopped(vec![note(0.0, 0.0, 1.0), note(4.0, 2.0, 1.0)]);
+    let (from, to) = (at(&mut ui, 1.5, 2.0), at(&mut ui, 4.5, 6.0));
+    let _ = ui.hold(Modifiers::SHIFT);
+    let _ = ui.move_to(from);
+    let _ = ui.press();
+    let _ = ui.move_to(to);
+    assert!(!struck(&mut ui), "a box");
+    let _ = ui.release();
+    let _ = ui.hold(Modifiers::NONE);
+    assert!(ui.app().session.dock.notes.selected.contains(&1));
+    let _ = ui.tap(Key::Character('a'), Modifiers::platform_shortcut());
+    assert_eq!(ui.app().session.dock.notes.selected, [0, 1].into());
+    assert!(!struck(&mut ui), "Select all");
+}
+
 /// The arrows play the note they come to, along the phrase and in a chord. At the
 /// end of the phrase they stay on their note, and it is not struck again.
 #[test]
@@ -551,7 +622,7 @@ fn hear_follows_the_keys_and_its_switch() {
 fn head(ui: &mut Ui, at: usize) -> Point {
     let notes = notes_of(ui, 1);
     let layout = layout(ui);
-    Point::new(layout.bars(&notes)[at], layout.velocity_y(notes[at].velocity))
+    Point::new(layout.bars(&notes)[at], layout.share_y(notes[at].velocity))
 }
 
 /// The velocities of the phrase, in hundredths.
@@ -567,7 +638,7 @@ fn a_drag_of_a_velocity_bar_sets_it() {
     let mut ui = opened(vec![note(0.0, 0.0, 1.0), note(4.0, 0.0, 1.0)]);
     let before = phrase(&ui);
     let from = head(&mut ui, 1);
-    let to = layout(&mut ui).velocity_y(0.2);
+    let to = layout(&mut ui).share_y(0.2);
     drag(&mut ui, from, Point::new(from.x, to));
     assert_eq!(velocities(&ui), [70, 20]);
     assert_eq!(phrase(&ui), before);
@@ -584,7 +655,7 @@ fn the_selected_velocities_change_together() {
     let _ = ui.hold(Modifiers::NONE);
     let _ = ui.redraw();
     let from = head(&mut ui, 0);
-    let to = layout(&mut ui).velocity_y(0.5);
+    let to = layout(&mut ui).share_y(0.5);
     drag(&mut ui, from, Point::new(from.x, to));
     assert_eq!(velocities(&ui), [50, 50, 70]);
 }
@@ -593,7 +664,8 @@ fn the_selected_velocities_change_together() {
 /// differences between them stay.
 #[test]
 fn the_selected_notes_stop_together() {
-    use super::edits::{LATEST, louder, resized};
+    use super::Below;
+    use super::edits::{LATEST, raised, resized};
     let all = [0, 1].into();
     let both = [note(0.0, 0.0, 1.0), note(4.0, 0.0, 2.0)];
     let lengths = |by: f32| {
@@ -607,7 +679,7 @@ fn the_selected_notes_stop_together() {
     let mut loud = both;
     (loud[0].velocity, loud[1].velocity) = (0.25, 0.75);
     let velocities = |by: f32| {
-        louder(&loud, &all, by)
+        raised(&loud, &all, Below::Velocity, by)
             .iter()
             .map(|note| note.velocity)
             .collect::<Vec<_>>()
@@ -626,8 +698,8 @@ fn alt_draws_a_ramp_of_velocities() {
     let mut ui = opened((0..5_u8).map(|at| note(0.0, f32::from(at), 1.0)).collect());
     let layout = layout(&mut ui);
     let (from, to) = (
-        Point::new(layout.x(1.0), layout.velocity_y(0.2)),
-        Point::new(layout.x(3.0), layout.velocity_y(1.0)),
+        Point::new(layout.x(1.0), layout.share_y(0.2)),
+        Point::new(layout.x(3.0), layout.share_y(1.0)),
     );
     let _ = ui.hold(Modifiers::ALT);
     drag(&mut ui, from, to);

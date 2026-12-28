@@ -467,6 +467,15 @@ impl App {
         panel.min((window / 2.0).floor()).min(beside).max(style::PANE_MIN)
     }
 
+    /// Whether the status line keeps what it says as the focus goes to `to`: what
+    /// the command of a menu did, as the menu gives the keys back, or what an
+    /// edit of notes did, as the keys go to its note.
+    pub(crate) fn line_stays(&self, to: Option<&UiId>) -> bool {
+        let menu = menu::menu_id();
+        let from_a_menu = self.focus.as_ref().is_some_and(|old| old.is_under(&menu));
+        from_a_menu || self.goes_to_another_note(to)
+    }
+
     /// Says in the status line what the arrow keys do when they reach the
     /// pane itself: they scroll the panel, where there is more of it than
     /// fits, and in Edit they move what is selected. Takes that back when the
@@ -487,6 +496,7 @@ impl App {
             CanvasHint::Selected,
             CanvasHint::Notes,
             CanvasHint::Velocities,
+            CanvasHint::Chances,
             CanvasHint::HeldNote,
         ]
         .map(Some);
@@ -501,7 +511,9 @@ impl App {
             Some(CanvasHint::Panel) => self.arrows_scroll_the_pane(),
             Some(CanvasHint::Selected) => self.arrows_move_the_selection(),
             // The note editor's says whether the keys hold a note.
-            Some(CanvasHint::Notes | CanvasHint::Velocities | CanvasHint::HeldNote) => return self.hint_at_the_pane(),
+            Some(CanvasHint::Notes | CanvasHint::Velocities | CanvasHint::Chances | CanvasHint::HeldNote) => {
+                return self.hint_at_the_pane();
+            }
             Some(CanvasHint::Module | CanvasHint::Control) | None => return,
         };
         if !holds {

@@ -1,6 +1,7 @@
 //! What a screen reader is told of the notes (note-editor.md, What a screen
 //! reader says).
 
+use super::edits::Below;
 use super::layout::{Layout, cut};
 use super::{Phrase, edits};
 use crate::App;
@@ -20,14 +21,14 @@ pub(super) fn path(at: usize) -> Vec<IdKey> {
     vec!["note".into(), (at as u64).into()]
 }
 
-/// The path of note `at`'s velocity bar under the editor.
+/// The path of note `at`'s bar under the editor.
 pub(super) fn bar_path(at: usize) -> Vec<IdKey> {
-    vec!["velocity".into(), (at as u64).into()]
+    vec!["bar".into(), (at as u64).into()]
 }
 
-/// How loud a note is: "Velocity 71%."
-pub(super) fn velocity(note: &Note) -> String {
-    format!("Velocity {}%.", (note.velocity * 1000.0).round() / 10.0)
+/// How loud a note is, or how often it plays: "Velocity 71%."
+pub(super) fn share(of: Below, note: &Note) -> String {
+    format!("{} {}%.", of.name(), (of.of(note) * 1000.0).round() / 10.0)
 }
 
 /// A number of beats with up to two decimals, and a half as a word.
@@ -97,12 +98,12 @@ pub(super) fn note(note: &Note, bar: f32, beat: f32) -> String {
     )
 }
 
-/// What Delete says.
-pub(super) fn removed(count: usize) -> String {
+/// What was done with `count` notes: "Note removed." or "3 notes copied."
+pub(super) fn done(count: usize, what: &str) -> String {
     if count == 1 {
-        "Note removed.".to_string()
+        format!("Note {what}.")
     } else {
-        format!("{count} notes removed.")
+        format!("{count} notes {what}.")
     }
 }
 
@@ -134,7 +135,7 @@ fn count(phrase: &Phrase) -> String {
 pub(super) fn nodes(app: &App, bounds: Rect, nodes: &mut CustomNodes) {
     let Some(phrase) = app.phrase() else { return };
     let view = &app.session.dock.notes;
-    let layout = Layout::new(view, bounds);
+    let layout = Layout::new(view, &phrase.rows, bounds);
     nodes.add(["about"], Access::label(count(&phrase)), layout.ruler);
     let notes = phrase.notes();
     // In this order the notes that start together stand together.
@@ -161,9 +162,9 @@ pub(super) fn nodes(app: &App, bounds: Rect, nodes: &mut CustomNodes) {
     }
     // The bar that the keys are on. The others are a key away.
     if let Some((at, drawn)) = (view.at.filter(|_| view.below)).and_then(|at| Some((at, phrase.notes().get(at)?))) {
-        let name = format!("Velocity of {}", kudelma_core::note_text(drawn.pitch));
+        let name = format!("{} of {}", view.shows.name(), kudelma_core::note_text(drawn.pitch));
         let access = Access::new(Role::Slider, name).value(Value::Number {
-            value: f64::from(drawn.velocity * 100.0),
+            value: f64::from(view.shows.of(drawn) * 100.0),
             min: 0.0,
             max: 100.0,
             step: Some(1.0),
@@ -178,10 +179,11 @@ pub(super) fn version(app: &App) -> u64 {
     if let Some(phrase) = app.phrase() {
         (std::sync::Arc::as_ptr(&phrase.notes), phrase.bars, phrase.module.0).hash(&mut hasher);
         phrase.beat().to_bits().hash(&mut hasher);
+        phrase.rows.hash_into(&mut hasher);
         phrase.bar().to_bits().hash(&mut hasher);
     }
     let view = &app.session.dock.notes;
     [view.from, view.span, view.middle].map(f32::to_bits).hash(&mut hasher);
-    (&view.selected, view.at, view.below).hash(&mut hasher);
+    (&view.selected, view.at, view.below, view.shows, view.only_scale).hash(&mut hasher);
     hasher.finish()
 }

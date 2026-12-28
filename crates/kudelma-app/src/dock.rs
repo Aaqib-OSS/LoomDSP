@@ -19,7 +19,9 @@ use kudelma_ui::{
     Select, TabStep, Used,
 };
 use kudelma_ui_core::{Cursor, IdKey, Key, KeyEvent, Rect, UiId};
+use notes::Below;
 use notes::fields::Field;
+use std::time::Instant;
 
 mod edge;
 mod keys;
@@ -54,6 +56,21 @@ pub(crate) fn snap_id() -> UiId {
 /// The switch of Hear.
 pub(crate) fn hear_id() -> UiId {
     dock_id().with("hear")
+}
+
+/// The switch of Follow.
+pub(crate) fn follow_id() -> UiId {
+    dock_id().with("follow")
+}
+
+/// The two-way box that chooses the rows.
+pub(crate) fn rows_id() -> UiId {
+    dock_id().with("rows")
+}
+
+/// The two-way box that chooses what the bars show.
+pub(crate) fn below_id() -> UiId {
+    dock_id().with("below")
 }
 
 /// Its Close button.
@@ -103,6 +120,9 @@ pub(crate) trait Editor {
         self.focus(app, rest, out)
     }
 
+    /// When it next needs a turn, to send what a frame found.
+    fn next_deadline(&self) -> Option<Instant>;
+
     /// True while what it draws moves.
     fn moves(&self, app: &App) -> bool;
 }
@@ -122,7 +142,7 @@ pub(crate) enum Message {
     Height(f32),
     /// Move the focus along the title bar, backwards when true.
     Along(bool),
-    /// Tab inside the editor: the keys go to the velocity bars, or back to the
+    /// Tab inside the editor: the keys go to the bars, or back to the
     /// notes.
     Bars(bool),
     /// What the note editor asks.
@@ -144,7 +164,13 @@ impl Message {
             Self::Height(_) | Self::HeightSet => true,
             Self::Notes(message) => matches!(
                 message,
-                M::Cancel | M::Release | M::Bars { first: false, .. } | M::BarsDone | M::SlideDone | M::KeyUp
+                M::Cancel
+                    | M::Boxed { .. }
+                    | M::Release
+                    | M::Bars { first: false, .. }
+                    | M::BarsDone
+                    | M::SlideDone
+                    | M::KeyUp
             ),
             _ => false,
         }
@@ -189,7 +215,10 @@ struct Model {
     choices: Vec<String>,
     chosen: Option<usize>,
     snap: usize,
+    only_scale: bool,
+    shows: Below,
     hear: bool,
+    follow: bool,
     length: Option<notes::fields::Model>,
     /// None where there is no room for them.
     fields: Option<Vec<notes::fields::Model>>,
@@ -213,6 +242,12 @@ impl App {
     /// True while the editor in the dock has the focus.
     pub(crate) fn notes_have_focus(&self) -> bool {
         self.focus.as_ref().is_some_and(|focus| focus.is_under(&editor_id()))
+    }
+
+    /// True when the focus is in the editor and `to` is too. The line then keeps
+    /// what an edit said as the keys went to its note.
+    pub(crate) fn goes_to_another_note(&self, to: Option<&UiId>) -> bool {
+        self.notes_have_focus() && to.is_some_and(|to| to.is_under(&editor_id()))
     }
 
     /// The least and the greatest height the dock can have now: what leaves the
@@ -251,7 +286,10 @@ impl App {
             chosen: tiles.iter().position(|(id, _)| Some(*id) == self.session.dock.shown),
             choices: tiles.into_iter().map(|(_, name)| name).collect(),
             snap: self.session.dock.notes.snap.place(),
+            only_scale: self.session.dock.notes.only_scale,
+            shows: self.session.dock.notes.shows,
             hear: self.session.dock.notes.hear,
+            follow: self.session.dock.notes.follow,
             length: self.field_model(Field::Loop),
             fields: self.fields_show().then(|| self.note_fields()),
             selected: self.session.dock.notes.selected.len(),
@@ -264,7 +302,16 @@ impl App {
     /// The stops of its title bar, in order.
     pub(crate) fn dock_title_stops(&self) -> Vec<UiId> {
         if self.dock_open() {
-            vec![list_id(), Field::Loop.id(), snap_id(), hear_id(), close_id()]
+            vec![
+                list_id(),
+                Field::Loop.id(),
+                snap_id(),
+                rows_id(),
+                below_id(),
+                hear_id(),
+                follow_id(),
+                close_id(),
+            ]
         } else {
             Vec::new()
         }
@@ -297,14 +344,14 @@ impl App {
     }
 
     /// Where Tab goes from a part of the dock: the edge, the title bar as one
-    /// stop (the WAI-ARIA toolbar pattern), the notes, their velocity bars, each
+    /// stop (the WAI-ARIA toolbar pattern), the notes, their bars, each
     /// number field, and round again to the next region.
     pub(crate) fn dock_tab(&self, from: &UiId, back: bool) -> Option<TabStep<AppMessage>> {
         if !from.is_under(&dock_id()) {
             return None;
         }
         let inside = from.is_under(&editor_id());
-        // The notes and their velocity bars are two stops of one element.
+        // The notes and their bars are two stops of one element.
         if inside && self.session.dock.notes.below == back && (back || self.bars_show()) {
             return Some(TabStep::Send(AppMessage::Dock(Message::Bars(!back))));
         }
@@ -348,6 +395,16 @@ impl App {
             Message::Close
         } else if *id == hear_id() {
             Message::Notes(notes::Message::Hear)
+        } else if *id == rows_id() {
+            Message::Notes(notes::Message::OnlyScale(!self.session.dock.notes.only_scale))
+        } else if *id == below_id() {
+            let shows = self.session.dock.notes.shows;
+            Message::Notes(notes::Message::Shows(match shows {
+                Below::Velocity => Below::Chance,
+                Below::Chance => Below::Velocity,
+            }))
+        } else if *id == follow_id() {
+            Message::Notes(notes::Message::Follow)
         } else {
             return None;
         };
@@ -368,7 +425,8 @@ impl App {
     }
 
     /// Ctrl+Enter (Cmd+Return on a Mac) closes the dock from any part of it, as
-    /// it opened it. Left and Right move along the title bar.
+    /// it opened it. Left and Right move along the title bar. Up and Down pick
+    /// the first and the second choice of a two-way box.
     pub(crate) fn dock_panel_key(&self, id: &UiId, key: &KeyEvent) -> Option<AppMessage> {
         let KeyEvent::Pressed { key, modifiers, .. } = key else {
             return None;
@@ -381,6 +439,18 @@ impl App {
         let back = match key {
             Key::Left => true,
             Key::Right => false,
+            Key::Up | Key::Down if modifiers.none() && *id == rows_id() => {
+                let only = *key == Key::Down;
+                return Some(AppMessage::Dock(Message::Notes(notes::Message::OnlyScale(only))));
+            }
+            Key::Up | Key::Down if modifiers.none() && *id == below_id() => {
+                let shows = if *key == Key::Up {
+                    Below::Velocity
+                } else {
+                    Below::Chance
+                };
+                return Some(AppMessage::Dock(Message::Notes(notes::Message::Shows(shows))));
+            }
             _ => return None,
         };
         (modifiers.none() && self.dock_title_stops().contains(id)).then_some(AppMessage::Dock(Message::Along(back)))
@@ -567,8 +637,19 @@ fn build(model: &Model) -> Element {
         ),
         Element::text("Snap", style::CONTROL_TEXT).colour(style::TEXT_DIM),
         list("Snap", snaps, Some(model.snap), "snap", dock.snap),
+        Element::text("Rows", style::CONTROL_TEXT).colour(style::TEXT_DIM),
+        crate::two_way::two_way("Rows", ["All", "Scale"], model.only_scale, dock.rows)
+            .key("rows")
+            .takes_first([Key::Left, Key::Right, Key::Up, Key::Down, Key::Enter]),
+        Element::text("Below", style::CONTROL_TEXT).colour(style::TEXT_DIM),
+        crate::two_way::two_way("Below", Below::NAMES, model.shows == Below::Chance, dock.two_way)
+            .key("below")
+            .takes_first([Key::Left, Key::Right, Key::Up, Key::Down, Key::Enter]),
         crate::switch::switch(style::SWITCH_LOOK, "Hear", "Hear", model.hear)
             .key("hear")
+            .takes_first(TITLE_KEYS),
+        crate::switch::switch(style::SWITCH_LOOK, "Follow", "Follow", model.follow)
+            .key("follow")
             .takes_first(TITLE_KEYS),
         Element::space(Length::FILL, Length::Shrink),
         close,
@@ -653,6 +734,10 @@ impl<E: Editor + 'static> Custom<App> for Host<E> {
         out: &mut Out<'_, AppMessage>,
     ) -> bool {
         request.action == Action::Click && self.0.click(app, rest, out)
+    }
+
+    fn next_deadline(&self, _app: &App) -> Option<Instant> {
+        self.0.next_deadline()
     }
 
     fn animating(&self, app: &App) -> bool {

@@ -2,7 +2,7 @@
 //! keeps from the canvas, and where the focus goes (note-editor.md, Where it
 //! opens; ADR-0079).
 
-use super::{close_id, dock_id, edge_id, editor_id, hear_id, list_id, snap_id};
+use super::{below_id, close_id, dock_id, edge_id, editor_id, follow_id, hear_id, list_id, rows_id, snap_id};
 use crate::dock::notes::fields::Field;
 use crate::ui_test::Ui;
 use kudelma_core::{ModuleId, Note, Notes, SlotData};
@@ -40,7 +40,13 @@ pub(super) fn notes_of(ui: &Ui, id: u32) -> Vec<Note> {
 
 /// [`PATCH`] with `notes` in module 1, which is selected by a press.
 pub(super) fn selected(notes: Vec<Note>) -> Ui {
-    let mut app = crate::tests::app_with_text(PATCH);
+    selected_with("", notes)
+}
+
+/// [`selected`], with `more` modules in the patch.
+fn selected_with(more: &str, notes: Vec<Note>) -> Ui {
+    let patch = PATCH.strip_suffix("])").expect("the list of modules is last");
+    let mut app = crate::tests::app_with_text(&format!("{patch}{more}])"));
     let slot = app.note_slot(1).expect("a Note Cycle has notes");
     let data = SlotData::Notes(Arc::new(Notes::new(notes).0));
     app.session
@@ -60,7 +66,12 @@ pub(super) fn selected(notes: Vec<Note>) -> Ui {
 
 /// [`selected`], with the dock opened by Ctrl+Enter (Cmd+Return on a Mac).
 pub(super) fn opened(notes: Vec<Note>) -> Ui {
-    let mut ui = selected(notes);
+    opened_with("", notes)
+}
+
+/// [`opened`], with `more` modules in the patch.
+pub(super) fn opened_with(more: &str, notes: Vec<Note>) -> Ui {
+    let mut ui = selected_with(more, notes);
     let _ = ui.tap(Key::Enter, Modifiers::platform_shortcut());
     // The key that opened it comes up.
     let _ = ui.hold(Modifiers::NONE);
@@ -123,7 +134,17 @@ fn no_key_of_the_dock_reaches_the_canvas() {
     let mut keys: Vec<(Key, Modifiers)> = plain.iter().map(|key| (*key, Modifiers::NONE)).collect();
     keys.extend(['a', 'x', 'c', 'v', 'd', 'g'].map(|letter| (Key::Character(letter), shortcut)));
     keys.extend([Key::Delete, Key::Backspace].map(|key| (key, shortcut)));
-    for part in [editor_id(), edge_id(), close_id(), list_id(), snap_id(), hear_id()] {
+    for part in [
+        editor_id(),
+        edge_id(),
+        close_id(),
+        list_id(),
+        snap_id(),
+        rows_id(),
+        below_id(),
+        hear_id(),
+        follow_id(),
+    ] {
         for (key, modifiers) in &keys {
             // Enter on a button or a list is that control's own.
             if *key == Key::Enter && part != editor_id() && part != edge_id() {
@@ -356,7 +377,9 @@ fn a_click_on_the_mark_opens_the_dock() {
     let _ = ui.hold(Modifiers::NONE);
     let _ = ui.redraw();
     assert!(!ui.app().notes_have_focus(), "the canvas has the keys");
-    // The dock took room from the canvas, so the mark may have moved.
+    // The dock took room from the canvas, so the mark may be under it.
+    ui.centre_on(1);
+    let _ = ui.redraw();
     let at = on_the_mark(&mut ui);
     let _ = ui.move_to(at);
     let _ = ui.press();
@@ -532,10 +555,15 @@ fn the_keys_close_it_from_every_part() {
     );
 }
 
-/// A screen reader's Click presses Close, as the pointer does.
+/// A screen reader's Click presses the controls of the title bar, as the pointer
+/// does.
 #[test]
-fn a_screen_reader_presses_close() {
+fn a_screen_reader_presses_the_title_bar() {
     let mut ui = opened(vec![note(0.0, 0.0, 1.0)]);
+    let hear = ui.app().session.dock.notes.hear;
+    ui.a11y_action(&hear_id(), accesskit::Action::Click);
+    assert_eq!(ui.app().session.dock.notes.hear, !hear);
+    let _ = ui.redraw();
     ui.a11y_action(&close_id(), accesskit::Action::Click);
     assert!(!ui.app().dock_open());
 }

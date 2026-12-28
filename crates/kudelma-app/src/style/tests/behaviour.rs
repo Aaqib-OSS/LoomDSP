@@ -921,6 +921,21 @@ pub(super) const BEHAVIOUR: &[Behaviour] = &[
         "the time after the end that shows at first, as a share: the view, not a size in px",
     ),
     behaviour(
+        "crates/kudelma-app/src/dock/notes/strip.rs",
+        "PAGED_TO",
+        "where the now line goes on a new page, as a share of the view: not a size in px",
+    ),
+    behaviour(
+        "crates/kudelma-app/src/dock/notes/rows.rs",
+        "MOST",
+        "the most rows, so a tuning with tiny steps cannot stall the app: not a size in px",
+    ),
+    behaviour(
+        "crates/kudelma-app/src/dock/notes/rows.rs",
+        "ON_A_ROW",
+        "how near to a row counts as on it, against rounding: not a size in px",
+    ),
+    behaviour(
         "crates/kudelma-app/src/dock/notes/edits.rs",
         "VELOCITY",
         "how loud a drawn note is: the player's data",

@@ -152,7 +152,7 @@ The dock is the bottom placement of the editor host ([panel widgets](panel-widge
   - **Resume 1 lane** (Primary), only while a lane waits.
   - **Snap** (a [select list](panel-widgets.md#select-list)).
   - **Show**, a [two-way box](panel-widgets.md#two-way-box): **All lanes**, or **Selected tile**. It is All lanes at first.
-  - **Follow**, a switch.
+  - **Follow**, a [switch](visual-system.md#switches), as in the [note editor](note-editor.md#what-it-shows).
 
   It is one Tab stop, the APG [Toolbar](https://www.w3.org/WAI/ARIA/apg/patterns/toolbar/) pattern.
 - **Selecting another tile changes the dock only with Show on Selected tile.** *Why:* otherwise you lose your place.
@@ -181,7 +181,7 @@ The dock is the bottom placement of the editor host ([panel widgets](panel-widge
 ### The playhead and Follow
 
 - **The playhead** is a white line at the song position across every lane ("now", ADR-0052), with a dot where it meets each lane in view.
-- **Follow** is on whenever a patch opens. While on, the view pages to the playhead when it leaves the view: the playhead goes to the left quarter. A scroll or a zoom by the player turns Follow off. The **Follow** toggle in the title bar turns it back on. Follow is a live view mode: it is not saved, and turning it on or off does not mark the patch unsaved. *Why:* where the player is looking now is not part of the piece.
+- **Follow** is on whenever a patch opens. While on, the view pages to the playhead when it leaves the view: the playhead goes to the left quarter. A scroll or a zoom by the player turns Follow off. The **Follow** switch in the title bar turns it back on. Follow is a live view mode: it is not saved, and turning it on or off does not mark the patch unsaved. *Why:* where the player is looking now is not part of the piece.
 - **Reduced motion:** the playhead moves once a beat, and the view pages with no animation ([reduced motion](../learn/reduced-motion.md)).
 
 ### Locate

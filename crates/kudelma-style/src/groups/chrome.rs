@@ -111,10 +111,23 @@ crate::group! {
         list: Size,
         /// The width of the Snap list.
         snap: Size,
+        /// The width of the two-way box Below in the title bar.
+        two_way: Size,
+        /// The width of the one for Rows, whose names are shorter.
+        rows: Size,
+        /// The width of the edge that marks the scale's root on its key.
+        root: Size,
         /// The row of number fields under the notes.
         fields: Size,
         /// How far a drag of a number field goes for one step.
         pull: Size,
+        /// The strip of the whole loop over the ruler, with the room under it.
+        /// It shows only in a dock that has room for the number fields too.
+        strip: Size,
+        /// How high a note on that strip is.
+        strip_note: Size,
+        /// The least width of the window on that strip.
+        window: Size,
         /// The ruler over the notes.
         ruler: Size,
         /// The column of keys, with the names beside them.

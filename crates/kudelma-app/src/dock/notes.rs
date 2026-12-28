@@ -17,20 +17,24 @@ use kudelma_ui::paint::TextPainter;
 use kudelma_ui::{CustomEvent, CustomNodes, Moment, Out, Used};
 use kudelma_ui_core::{Cursor, IdKey, Rect};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+mod copies;
 mod draw;
 mod edits;
 pub(crate) mod fields;
 mod keys;
 mod layout;
 mod pointer;
+mod rows;
+mod strip;
 mod words;
 
-pub(crate) use edits::Nudge;
+pub(crate) use edits::{Below, Nudge};
 pub(crate) use layout::Snap;
-use layout::{HIGHEST, LOWEST};
+use rows::Rows;
 
 /// Semitones in one unit of pitch, 0.1 per octave.
 const SEMITONES: f32 = 120.0;
@@ -61,6 +65,13 @@ pub(crate) struct View {
     pub(super) snap: Snap,
     /// A note sounds as it is drawn or moved.
     pub(super) hear: bool,
+    /// The view goes with the now line.
+    pub(super) follow: bool,
+    /// Only the rows of the scale show.
+    pub(super) only_scale: bool,
+    /// Pitches whose rows stay while a drag or the keys move notes, in
+    /// semitones: a row that went away under the pointer would move the rest.
+    kept: Vec<f32>,
     /// The notes that the places in this view are of. When the phrase has
     /// others, [`View::follow`] finds the places again.
     known: Option<Arc<Notes>>,
@@ -72,8 +83,10 @@ pub(crate) struct View {
     before: (BTreeSet<usize>, Option<usize>),
     /// True while the arrow keys move the selected notes.
     pub(crate) held: bool,
-    /// The keys are on the velocity bars, and not on the notes.
+    /// The keys are on the bars, and not on the notes.
     pub(super) below: bool,
+    /// What the bars show.
+    pub(super) shows: Below,
     /// The number field that is typed in, and the text.
     draft: Option<(Field, TypedDraft)>,
     /// What a number field changes now.
@@ -89,12 +102,16 @@ impl Default for View {
             rows: 1.0,
             snap: Snap::default(),
             hear: true,
+            follow: true,
+            only_scale: false,
+            kept: Vec::new(),
             known: None,
             selected: BTreeSet::new(),
             at: None,
             before: (BTreeSet::new(), None),
             held: false,
             below: false,
+            shows: Below::default(),
             draft: None,
             slide: None,
         }
@@ -107,6 +124,7 @@ impl View {
         self.held = false;
         self.below = false;
         self.draft = None;
+        self.kept.clear();
     }
 
     /// Shows `by` times as much time, and keeps the time `around` at its place.
@@ -115,6 +133,7 @@ impl View {
         let share = (around - self.from) / self.span;
         self.from = (around - share * span).clamp(0.0, layout::latest(phrase));
         self.span = span;
+        self.follow = false;
     }
 
     /// Keeps the selection, and the note the keys are on, on the same notes when
@@ -166,6 +185,12 @@ pub(crate) enum Message {
     Snap(usize),
     /// Turn Hear on or off.
     Hear,
+    /// Turn Follow on or off.
+    Follow,
+    /// The now line is out of view, and Follow is on.
+    Page,
+    /// The drag of the strip's window: the view starts at this time.
+    Look(f32),
     /// The drag of the loop's end makes it this many bars. The first of a drag
     /// opens its undo step.
     Bars {
@@ -176,8 +201,12 @@ pub(crate) enum Message {
     },
     /// That drag is over.
     BarsDone,
-    /// The keys go to the velocity bars, or back to the notes.
+    /// The keys go to the bars, or back to the notes.
     Below(bool),
+    /// The bars show this.
+    Shows(Below),
+    /// Only the scale's rows, or every row.
+    OnlyScale(bool),
     /// A number field goes to this place on its travel.
     Slide(Field, f32),
     /// The drag of a number field, or its group of keys, is over.
@@ -198,6 +227,14 @@ pub(crate) enum Message {
         at: Option<usize>,
         /// Whether Hear plays the note `at`: the player pressed it, or came to it.
         hear: bool,
+    },
+    /// The box that Shift and a drag draws has these notes selected now. The
+    /// view stays where it is under it.
+    Boxed {
+        /// The selected notes.
+        notes: BTreeSet<usize>,
+        /// The phrase that they count in. A cut may have changed it since.
+        of: Vec<Note>,
     },
     /// A drag makes the phrase these notes. The first of a drag opens its undo
     /// step.
@@ -225,6 +262,21 @@ pub(crate) enum Message {
     Add,
     /// Remove the selected notes.
     Remove,
+    /// Copy the selected notes to the clipboard, or cut them when true.
+    Copy(bool),
+    /// Paste the notes of the clipboard.
+    Paste,
+    /// The clipboard's answer to a paste.
+    Pasted {
+        /// The module that was shown when it was asked.
+        module: ModuleId,
+        /// The engine's generation then: another patch may be open now.
+        generation: u64,
+        /// What the clipboard holds.
+        text: kudelma_ui::ClipboardText,
+    },
+    /// Repeat the selected notes after themselves.
+    Repeat,
     /// Start or stop the transport.
     Play,
     /// Move the view by this much time and this many semitones.
@@ -250,6 +302,8 @@ struct Phrase {
     most: u32,
     /// The time signature its bars have.
     signature: TimeSignature,
+    /// The rows it is drawn on.
+    rows: Rc<Rows>,
 }
 
 impl Phrase {
@@ -278,6 +332,9 @@ impl Phrase {
 #[derive(Debug, Default)]
 pub(crate) struct NoteEditor {
     pointer: pointer::Pointer,
+    /// When a frame found the now line out of view. A frame sends nothing, so
+    /// the page turns at this deadline.
+    page: Option<Instant>,
 }
 
 impl Editor for NoteEditor {
@@ -287,8 +344,10 @@ impl Editor for NoteEditor {
         name.map_or_else(String::new, |(_, name)| format!("Notes of {name}"))
     }
 
-    fn extent(&self, _app: &App) -> f32 {
-        crate::style::DOCK.ruler + crate::style::DOCK.below + (HIGHEST - LOWEST + 1.0) * crate::style::DOCK.row
+    fn extent(&self, app: &App) -> f32 {
+        let dock = crate::style::DOCK;
+        let rows = app.phrase().map_or(0, |phrase| phrase.rows.last() + 1);
+        dock.strip + dock.ruler + dock.below + rows as f32 * dock.row
     }
 
     fn event(&mut self, app: &App, event: &CustomEvent, moment: &Moment, out: &mut Out<'_, crate::Message>) -> Used {
@@ -298,8 +357,20 @@ impl Editor for NoteEditor {
                 self.pointer.forget_click();
                 keys::key(app, key, out)
             }
+            // A page that turned in a drag would take the place from under it.
+            CustomEvent::Frame => {
+                let due = !self.pointer.dragging() && app.page_is_due();
+                self.page = due.then_some(moment.now);
+                Used::No
+            }
+            CustomEvent::Deadline => {
+                if self.page.take().is_some() && !self.pointer.dragging() {
+                    send(out, Message::Page);
+                }
+                Used::Yes
+            }
             CustomEvent::Entered { back } => {
-                // From after it, Tab comes to the velocity bars first.
+                // From after it, Tab comes to the bars first.
                 send(out, Message::Below(*back));
                 Used::Yes
             }
@@ -311,7 +382,7 @@ impl Editor for NoteEditor {
     }
 
     fn paint(&self, app: &App, bounds: Rect, painter: &mut dyn TextPainter) {
-        draw::paint(app, bounds, self.pointer.over(), painter);
+        draw::paint(app, bounds, self.pointer.over(), self.pointer.boxed(), painter);
     }
 
     fn cursor(&self, app: &App, moment: &Moment) -> Cursor {
@@ -339,6 +410,10 @@ impl Editor for NoteEditor {
 
     fn click(&mut self, app: &App, rest: &[IdKey], out: &mut Out<'_, crate::Message>) -> bool {
         go_to(app, rest, true, out)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.page
     }
 
     fn moves(&self, app: &App) -> bool {
@@ -413,17 +488,32 @@ impl App {
         let FaceDraw::Phrase(draw) = node.descriptor.face()?.1.draws else {
             return None;
         };
+        let newest = self.session.grid.newest_notes(module, slot);
+        let notes = newest.or_else(|| crate::faces::phrase::clip(&draw, node))?;
         Some(Phrase {
             module,
-            notes: self
-                .session
-                .grid
-                .newest_notes(module, slot)
-                .or_else(|| crate::faces::phrase::clip(&draw, node))?,
+            rows: Rc::new(self.note_rows(notes.notes())),
+            notes,
             bars: crate::faces::phrase::bars(&draw, node)?,
             most: node.descriptor.params[crate::faces::phrase::length_index(&draw, node)?].max as u32,
             signature: crate::scene::played_signature(controller),
         })
+    }
+
+    /// The rows for `notes`: the patch's tuning, or its scale's notes alone.
+    fn note_rows(&self, notes: &[Note]) -> Rows {
+        let view = &self.session.dock.notes;
+        let (tuning, scale) = crate::chord_lists::patch_scale(&self.session.controller);
+        let rows = Rows::new(&tuning, scale);
+        if !view.only_scale {
+            return rows;
+        }
+        if !view.kept.is_empty() {
+            // The rows stay as they are until the move ends, also for a note that
+            // comes near another row, or it would not go back to its pitch.
+            return rows.only(scale, view.kept.iter().copied());
+        }
+        rows.only(scale, notes.iter().map(|note| note.pitch * SEMITONES))
     }
 
     /// Where the phrase shown is, and which of its notes sound.
@@ -451,26 +541,51 @@ impl App {
     }
 
     /// Shows the phrase from its start, with its notes in the middle: all of
-    /// it, or its first bars. Snap and Hear stay as they are.
+    /// it, or its first bars. What the title bar sets stays as it is.
     pub(super) fn fit_notes(&mut self) {
-        let View { snap, hear, .. } = self.session.dock.notes;
-        let mut view = View {
+        let View {
             snap,
             hear,
+            follow,
+            shows,
+            only_scale,
+            ..
+        } = self.session.dock.notes;
+        let view = View {
+            snap,
+            hear,
+            follow,
+            shows,
+            only_scale,
+            known: self.phrase().map(|phrase| phrase.notes),
             ..View::default()
         };
-        if let Some(phrase) = self.phrase() {
-            view.known = Some(phrase.notes.clone());
-            view.span = phrase.end().min(BARS_AT_FIRST * phrase.bar()) * (1.0 + AFTER_THE_END);
-            let pitches = || phrase.notes().iter().map(|note| note.pitch * SEMITONES);
-            if !phrase.notes().is_empty() {
-                let (low, high) = (pitches().fold(f32::MAX, f32::min), pitches().fold(f32::MIN, f32::max));
-                view.middle = (low + high) * 0.5;
-                // A row more at each end, so no note is at the edge.
-                view.rows = high - low + 3.0;
-            }
-        }
         self.session.dock.notes = view;
+        self.fit_rows(true);
+        let Some(phrase) = self.phrase() else { return };
+        self.session.dock.notes.span = phrase.end().min(BARS_AT_FIRST * phrase.bar()) * (1.0 + AFTER_THE_END);
+    }
+
+    /// Makes the rows as high as lets the notes of the phrase fit. Puts those in
+    /// the middle where all of them do, and with `centred` always.
+    fn fit_rows(&mut self, centred: bool) {
+        let Some(phrase) = self.phrase().filter(|phrase| !phrase.notes().is_empty()) else {
+            return;
+        };
+        let places = || {
+            phrase
+                .notes()
+                .iter()
+                .map(|note| phrase.rows.place(note.pitch * SEMITONES))
+        };
+        let (low, high) = (places().fold(f32::MAX, f32::min), places().fold(f32::MIN, f32::max));
+        let height = self.notes_height();
+        let view = &mut self.session.dock.notes;
+        // A row more at each end, so no note is at the edge.
+        view.rows = high - low + 3.0;
+        if centred || view.rows * layout::row_height(view, height) <= height {
+            view.middle = phrase.rows.semitone((low + high) * 0.5);
+        }
     }
 
     /// Puts the keys on the first note, while they are on none.
@@ -482,7 +597,10 @@ impl App {
         {
             view.at = Some(*first);
             view.selected = BTreeSet::from([*first]);
+            let follow = view.follow;
             self.show_note();
+            // The player went nowhere yet.
+            self.session.dock.notes.follow = follow;
         }
     }
 
@@ -497,6 +615,9 @@ impl App {
         let Some(phrase) = self.phrase() else { return };
         let view = &mut self.session.dock.notes;
         let was = view.known.replace(phrase.notes.clone());
+        if was.as_ref().is_some_and(|was| was.notes() != phrase.notes()) {
+            view.kept.clear();
+        }
         let all = was.is_none_or(|was| Arc::ptr_eq(&was, &phrase.notes) || view.follow(was.notes(), phrase.notes()));
         if !all {
             self.leave_note_fields();
@@ -537,7 +658,12 @@ impl App {
             | Message::KeyUp
             | Message::Scroll(..)
             | Message::Zoom(..)
-            | Message::KeyZoom { .. } => {}
+            | Message::KeyZoom { .. }
+            | Message::Follow
+            | Message::Page
+            | Message::Look(_)
+            | Message::OnlyScale(_)
+            | Message::Shows(_) => {}
             // A value that is being typed is for the notes as they are now, so
             // it is set before anything else.
             _ => self.settle_draft(),
@@ -554,18 +680,42 @@ impl App {
                 let hear = &mut self.session.dock.notes.hear;
                 *hear = !*hear;
             }
+            Message::Follow => {
+                let follow = &mut self.session.dock.notes.follow;
+                *follow = !*follow;
+                self.turn_the_page();
+            }
+            Message::Page => self.turn_the_page(),
+            Message::Look(from) => self.look_from(&phrase, from),
             Message::Select { notes, at, hear } => {
                 let view = &mut self.session.dock.notes;
                 view.selected = notes;
+                view.kept.clear();
                 view.held &= view.at == at;
                 view.at = at;
                 self.arrow_event(ArrowEvent::End);
                 self.show_note();
+                self.hint_at_the_pane();
                 let pressed = at.filter(|_| hear).and_then(|at| phrase.notes().get(at));
                 self.hear(&phrase, pressed.copied());
             }
-            Message::Put { notes, first, select } => self.put_notes(&phrase, notes, first, select),
+            Message::Boxed { notes, of } => {
+                let notes = edits::still_there(&of, phrase.notes(), &notes);
+                self.arrow_event(ArrowEvent::End);
+                let view = &mut self.session.dock.notes;
+                view.held = false;
+                let in_time = || edits::in_time(phrase.notes()).into_iter();
+                view.at = (view.at.filter(|at| notes.contains(at))).or_else(|| in_time().find(|at| notes.contains(at)));
+                view.selected = notes;
+            }
+            Message::Put { notes, first, select } => {
+                if first {
+                    self.keep_rows(&phrase);
+                }
+                self.put_notes(&phrase, notes, first, select);
+            }
             Message::Draw(note) => {
+                self.keep_rows(&phrase);
                 let mut notes = phrase.notes().to_vec();
                 notes.push(note);
                 let select = BTreeSet::from([notes.len() - 1]);
@@ -578,34 +728,53 @@ impl App {
                 let view = &mut self.session.dock.notes;
                 view.held &= !below;
                 view.below = below;
+                self.hint_at_the_pane();
             }
+            Message::OnlyScale(only) => {
+                self.session.dock.notes.only_scale = only;
+                self.fit_rows(false);
+                self.show_note();
+            }
+            Message::Shows(shows) => self.session.dock.notes.shows = shows,
             Message::Slide(field, position) => self.slide_field(&phrase, field, position),
             Message::Open(field, start) => self.open_field(field, start),
             Message::Type(field, text) => self.type_field(field, text),
             Message::Enter => self.submit_field(),
-            Message::Release => self.grid_release(true, Duration::ZERO),
+            Message::Release => {
+                self.session.dock.notes.kept.clear();
+                self.grid_release(true, Duration::ZERO);
+            }
             Message::Cancel => {
                 self.grid_cancel();
                 let known = self.phrase().map(|phrase| phrase.notes);
                 let view = &mut self.session.dock.notes;
                 (view.selected, view.at) = std::mem::take(&mut view.before);
                 view.known = known;
+                view.kept.clear();
             }
             Message::Nudge(nudge) => self.nudge_notes(&phrase, nudge),
             Message::KeyUp => self.arrow_event(ArrowEvent::Released(self.clock.now())),
             Message::Hold(held) => {
                 self.arrow_event(ArrowEvent::End);
                 self.session.dock.notes.held = held;
+                self.session.dock.notes.kept.clear();
                 self.say_in_notes(if held { words::HELD } else { words::LET_GO }.to_string());
             }
             Message::Add => self.add_note(&phrase),
-            Message::Remove => self.remove_notes(&phrase),
-            Message::Play => self.toggle_run(),
-            Message::Scroll(time, rows) => {
-                let view = &mut self.session.dock.notes;
-                view.from = (view.from + time).clamp(0.0, layout::latest(&phrase));
-                view.middle = (view.middle + rows).clamp(LOWEST, HIGHEST);
+            Message::Remove => {
+                let chosen = self.session.dock.notes.selected.clone();
+                self.take_notes_out(&phrase, &chosen, "removed");
             }
+            Message::Copy(cut) => self.copy_notes(&phrase, cut),
+            Message::Paste => self.ask_for_notes(&phrase),
+            Message::Pasted {
+                module,
+                generation,
+                text,
+            } => self.paste_notes(&phrase, (module, generation), &text),
+            Message::Repeat => self.repeat_notes(&phrase),
+            Message::Play => self.toggle_run(),
+            Message::Scroll(time, rows) => self.scroll_notes(&phrase, time, rows),
             Message::Zoom(around, by) => self.session.dock.notes.zoom(&phrase, around, by),
             Message::KeyZoom { closer } => {
                 // It is in view then, so the zoom goes around what the player sees.
@@ -696,6 +865,7 @@ impl App {
     /// An edit that is an undo step of its own.
     fn edit_notes(&mut self, phrase: &Phrase, notes: Vec<Note>) {
         let slot = self.note_slot(phrase.module.0).map(|slot| (phrase.module, slot));
+        self.session.dock.notes.kept.clear();
         self.press_slot(Self::note_cell(phrase), false, slot);
         self.send_notes(phrase, notes, false);
         self.grid_release(true, Duration::ZERO);
@@ -705,16 +875,24 @@ impl App {
     fn nudge_notes(&mut self, phrase: &Phrase, nudge: Nudge) {
         let view = &self.session.dock.notes;
         let step = view.snap.step(phrase.bar(), phrase.beat());
-        let next = edits::nudged(phrase.notes(), &view.selected, nudge, step);
+        let next = edits::nudged(phrase.notes(), &view.selected, nudge, step, &phrase.rows);
         if next == phrase.notes() {
             return;
         }
         let heard = view.at.and_then(|at| newly_heard(phrase.notes(), &next, at));
+        if matches!(nudge, Nudge::Rows(_)) && self.session.dock.notes.kept.is_empty() {
+            self.keep_rows(phrase);
+        }
         self.arrow_event(ArrowEvent::Step(self.clock.now()));
         self.send_notes(phrase, next, false);
         self.hear(phrase, heard);
         self.show_note();
         self.say_note(nudge);
+    }
+
+    /// Keeps the rows that the notes of `phrase` are on, until the move ends.
+    fn keep_rows(&mut self, phrase: &Phrase) {
+        self.session.dock.notes.kept = phrase.notes().iter().map(|note| note.pitch * SEMITONES).collect();
     }
 
     /// Says where the note the keys hold is now.
@@ -723,7 +901,7 @@ impl App {
         if let Some(note) = (self.session.dock.notes.at).and_then(|at| phrase.notes().get(at)) {
             let said = match nudge {
                 Nudge::Length { .. } => words::length(note.length, phrase.beat()),
-                Nudge::Velocity { .. } => words::velocity(note),
+                Nudge::Share { of, .. } => words::share(of, note),
                 _ => words::moved(note, phrase.bar(), phrase.beat()),
             };
             self.say_in_notes(said);
@@ -739,7 +917,8 @@ impl App {
         let view = &self.session.dock.notes;
         let length = view.snap.step(phrase.bar(), phrase.beat()).unwrap_or(phrase.beat());
         let after = view.at.and_then(|at| phrase.notes().get(at));
-        let added = edits::after(after, length);
+        let first = phrase.rows.row(phrase.rows.nearest(0.0)).semitone;
+        let added = edits::after(after, first, length);
         let mut notes = phrase.notes().to_vec();
         notes.push(added);
         let at = notes.len() - 1;
@@ -754,14 +933,13 @@ impl App {
         self.hear(phrase, Some(added));
     }
 
-    /// Removes the selected notes, and puts the keys on the one after them.
-    fn remove_notes(&mut self, phrase: &Phrase) {
-        let view = &self.session.dock.notes;
-        if view.selected.is_empty() {
+    /// Takes the notes `gone` out, says that they were `what`, and puts the keys
+    /// on the note after them.
+    fn take_notes_out(&mut self, phrase: &Phrase, gone: &BTreeSet<usize>, what: &str) {
+        if gone.is_empty() {
             return;
         }
-        let (notes, at) = edits::without(phrase.notes(), &view.selected);
-        let gone = view.selected.len();
+        let (notes, at) = edits::without(phrase.notes(), gone);
         self.arrow_event(ArrowEvent::End);
         self.edit_notes(phrase, notes);
         let view = &mut self.session.dock.notes;
@@ -769,7 +947,7 @@ impl App {
         view.at = at;
         view.selected = at.into_iter().collect();
         self.show_note();
-        self.alerts.announce(words::removed(gone));
+        self.alerts.announce(words::done(gone.len(), what));
     }
 
     /// What the status line says while the keys are in the note editor.
@@ -779,7 +957,10 @@ impl App {
         let held = phrase.and_then(|phrase| phrase.notes().get(view.at?).copied());
         let Some(note) = held else {
             return if view.below {
-                CanvasHint::Velocities
+                match view.shows {
+                    Below::Velocity => CanvasHint::Velocities,
+                    Below::Chance => CanvasHint::Chances,
+                }
             } else {
                 CanvasHint::Notes
             };
@@ -790,7 +971,7 @@ impl App {
         CanvasHint::HeldNote
     }
 
-    /// True while there is room for the velocity bars.
+    /// True while there is room for the bars.
     pub(super) fn bars_show(&self) -> bool {
         self.under_the_ruler() > self.notes_height()
     }
@@ -800,15 +981,17 @@ impl App {
         layout::notes_height(self.under_the_ruler())
     }
 
-    /// How high the notes and the velocity bars are.
+    /// How high the notes and the bars are.
     fn under_the_ruler(&self) -> f32 {
         let dock = crate::style::DOCK;
         let height = self.dock_height().unwrap_or(dock.min_height);
         let fields = if self.fields_show() { dock.fields } else { 0.0 };
-        height - dock.edge - dock.title - dock.ruler - fields
+        let editor = height - dock.edge - dock.title - fields;
+        editor - layout::strip_height(editor) - dock.ruler
     }
 
-    /// Scrolls so that the note the keys are on is in view.
+    /// Scrolls so that the note the keys are on is in view. Going through time
+    /// for it turns Follow off, or the next page would take the note away.
     fn show_note(&mut self) {
         let Some(phrase) = self.phrase() else { return };
         let height = self.notes_height();
@@ -817,10 +1000,13 @@ impl App {
         if let Some(note) = view.at.and_then(|at| phrase.notes().get(at)) {
             // A whole row stays in view above it and below it.
             let half = (rows * 0.5 - 1.5).max(0.0);
-            let pitch = note.pitch * SEMITONES;
-            view.middle = view.middle.clamp(pitch - half, pitch + half);
+            let place = phrase.rows.place(note.pitch * SEMITONES);
+            let middle = phrase.rows.place(view.middle).clamp(place - half, place + half);
+            view.middle = phrase.rows.semitone(middle);
             let last = (note.start + note.length.min(view.span) - view.span).max(0.0);
-            view.from = view.from.max(last).min(note.start);
+            let from = view.from.max(last).min(note.start);
+            view.follow &= from == view.from;
+            view.from = from;
         }
     }
 }

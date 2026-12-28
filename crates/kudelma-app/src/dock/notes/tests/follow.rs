@@ -281,3 +281,28 @@ fn a_field_under_a_menu_changes_nothing() {
     let _ = ui.redraw();
     assert_eq!(velocities(&ui), [70]);
 }
+
+/// The page that turns as the phrase plays leaves alone what is being typed, and
+/// so do the switches of the title row.
+#[test]
+fn what_changes_no_note_leaves_the_typed_text() {
+    use crate::dock::notes::Message;
+    let mut ui = opened(vec![note(0.0, 0.0, 1.0)]);
+    typing_velocity(&mut ui);
+    for message in [Message::Page, Message::Follow, Message::OnlyScale(true)] {
+        ui.send(crate::Message::Dock(crate::dock::Message::Notes(message)));
+    }
+    let _ = ui.redraw();
+    assert_eq!(velocities(&ui), [70]);
+    assert!(ui.app().session.dock.notes.draft.is_some(), "still typing");
+}
+
+/// The zoom keys turn Follow off, as every other way to change the view does.
+#[test]
+fn the_zoom_keys_turn_follow_off() {
+    let mut ui = opened(vec![note(0.0, 0.0, 1.0)]);
+    assert!(ui.app().session.dock.notes.follow);
+    let _ = ui.tap(Key::Character('='), Modifiers::platform_shortcut());
+    let _ = ui.redraw();
+    assert!(!ui.app().session.dock.notes.follow);
+}
