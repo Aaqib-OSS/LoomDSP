@@ -527,7 +527,7 @@ impl CanvasModel<'_> {
             return Some(super::crossing_keys::keys_hint(cell.grab, self.learn.is_some()));
         }
         if self.is_scene_list(module, widget) {
-            return Some(super::scene_input::keys_hint(cell));
+            return Some(self.scene_keys_hint((module, widget), cell));
         }
         if self.learn.is_some() {
             return Some(super::SAFE_HINT);
