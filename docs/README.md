@@ -119,6 +119,7 @@ Why decisions are kept apart from specifications: a decision record explains *wh
 | [Per-sample costs, 2026-12-03](benchmarks/2026-12-03-engine-per-sample-costs.md) | The cheaper logarithmic mapping on modulated parameters, holding a finite result, and the typed state keys (#387, #634, #452) |
 | [Local test run, 2026-12-15](benchmarks/2026-12-15-local-test-run.md) | A full test run before and after optimising the UI and third-party crates in test builds, with build times and queue waits |
 | [Layered polysynth, 2026-12-30](benchmarks/2026-12-30-polysynth-large.md) | The second reference patch before and after skipping work that changes no sample: 33.7% of real time, then 19.0% (NFR-PERF-01) |
+| [Long runs, 2026-12-31](benchmarks/2026-12-31-long-runs.md) | An hour of edits and a 31-minute set that plays itself, on a real sound output, with dropouts, load and memory (NFR-REL-03) |
 
 ## How to read requirement IDs
 
