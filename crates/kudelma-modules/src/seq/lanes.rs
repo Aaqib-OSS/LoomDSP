@@ -14,9 +14,9 @@ use crate::steps::{Enter, Frame, Input, LaneEntry, Position, Rate, Source, StepR
 use kudelma_core::scale::{Scale, Tuning};
 use kudelma_core::{
     Channels, DataDefault, DataKind, DataSlotSpec, DisplayFormat, DisplayKind, DisplayRange, DisplaySpec, GridLane,
-    GridSpec, LabelSpec, LaneKind, Module, ModuleDescriptor, ModuleRole, OutputBands, Panel, ParamOptions, ParamSpec,
-    PatternSpec, PortDefault, PortIo, PortRange, PortSpec, PortSymbol, ProcessContext, SignalType, Step, Widget,
-    data_index, display_index, input_index, output_index, param_index,
+    GridSpec, InputChoices, LabelSpec, LaneKind, Module, ModuleDescriptor, ModuleRole, OutputBands, Panel,
+    ParamOptions, ParamSpec, PatternSpec, PortDefault, PortIo, PortRange, PortSpec, PortSymbol, ProcessContext,
+    SignalType, Step, Widget, data_index, display_index, input_index, output_index, param_index,
 };
 use kudelma_dsp::random::Rng;
 
@@ -180,7 +180,7 @@ pub static LANES: ModuleDescriptor = ModuleDescriptor {
         input(
             "clock",
             "Clock",
-            "Each rising edge moves the shared count one step, in Clock mode while the phase input has no cable.",
+            "Each rising edge moves the shared count one step, in Clock mode while the phase input has no cable. With no cable in Clock, the module follows the song.",
             SignalType::Gate,
             PortDefault::Value(0.0),
             PortRange::Signal,
@@ -250,13 +250,14 @@ pub static LANES: ModuleDescriptor = ModuleDescriptor {
         .choices(&["Phase", "Clock", "Select"])
         .unplugged(
             "phase",
-            &["", "steps on each clock", "plays the step the select input picks"],
+            &["", "steps on each clock, or follows the song without one", "plays the step the select input picks"],
             &["clock", "select"],
-        ),
+        )
+        .input_choices(&[InputChoices::new("clock", &[1]).or(0, "follows the song"), InputChoices::new("select", &[2])]),
         whole(
             "division",
             "Division",
-            "Steps of the shared count per phase cycle, used in Phase mode or with a phase cable.",
+            "Steps of the shared count per phase cycle, used in Phase mode, with a phase cable, or in Clock mode with no cable in Clock.",
             1.0,
             64.0,
             16.0,
@@ -347,7 +348,7 @@ pub static LANES: ModuleDescriptor = ModuleDescriptor {
         DisplaySpec {
             name: "cycle_length",
             label: "Line-up cycle length",
-            description: "How long until every row is back at its first step together: bars, or clocks in Clock mode; 0 when it is longer than 999 or in Select mode.",
+            description: "How long until every row is back at its first step together: bars, or clocks in Clock mode with a cable in Clock; 0 when it is longer than 999 or in Select mode.",
             kind: DisplayKind::Level,
             range: DisplayRange {
                 min: 0.0,
@@ -680,6 +681,7 @@ impl Module for Lanes {
         let own_bits = self.own.then(|| own_bits(io, Self::SCALE_DATA));
         // A voice past a narrower phase cable reads its own source.
         let cabled = !io.uses_default(Self::PHASE_IN);
+        let has_clock = !io.uses_default(Self::CLOCK_IN);
         let [read, division, length, root, seed] =
             [Self::READ, Self::DIVISION, Self::LENGTH, Self::ROOT, Self::SEED].map(|index| io.param(index));
         let steps = Self::STEPS.map(|index| io.param(index));
@@ -693,7 +695,7 @@ impl Module for Lanes {
             }
             let select = io.input(Self::SELECT_IN)[i];
             let frame = self.reader.frame(Input {
-                source: read.map_or(i, self.read, Source::from_value),
+                source: read.map_or(i, self.read, Source::from_value).with_clock(has_clock),
                 cabled,
                 phase: io.input(Self::PHASE_IN)[i],
                 bars: transport.position_at(i) / transport.quarters_per_bar(),

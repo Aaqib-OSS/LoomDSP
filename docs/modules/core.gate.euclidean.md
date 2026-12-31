@@ -16,7 +16,7 @@ Spreads a number of hits as evenly as possible over a number of steps, driven by
 | Port | Signal | Unconnected | Description |
 |---|---|---|---|
 | **Phase** (`phase`) | phase | bar phase | One cycle plays the whole pattern. A cable here drives it in either mode. With no cable, Phase mode follows the bar. It waits while the transport is stopped. |
-| **Clock** (`clock`) | gate | 0 | Each rising edge moves one step, in Clock mode while the phase input has no cable. |
+| **Clock** (`clock`) | gate | 0 | Each rising edge moves one step, in Clock mode while the phase input has no cable. With no cable in Clock, the module follows the song. |
 | **Reset** (`reset`) | gate | transport reset | A rising edge makes the next clock play the first step, in Clock mode while the phase input has no cable. With no cable in Reset, the transport's return to bar 1 resets it. |
 
 ## Outputs
@@ -54,9 +54,9 @@ Spreads a number of hits as evenly as possible over a number of steps, driven by
 
 Use it for rhythms that feel musical with very little setting up. Choose how many steps and how many hits, and it spreads the hits as evenly as it can: 3 in 8 is `x..x..x.`. Then turn **Rotation** to move the pattern against the others. Two or three of these at different settings make a full, interlocking groove.
 
-In **Phase** mode the pattern follows a phase, so with no cable it fills one bar. It is silent while the transport is stopped, with a cable too, and after a stop it plays from the next step boundary, so no hit lands out of time. In **Clock** mode each clock moves one step. The module waits for its first clock, and **Reset** returns it to that wait, so the next clock always plays the first step.
+In **Phase** mode the pattern follows a phase, so with no cable it fills one bar. It is silent while the transport is stopped, with a cable too, and after a stop it plays from the next step boundary, so no hit lands out of time. In **Clock** mode each clock moves one step, and with no cable in Clock the pattern follows the song. With a cable, the module waits for its first clock, and **Reset** returns it to that wait, so the next clock always plays the first step.
 
-For swing, set **Source** to Clock and patch the Trigger of a [Clock](core.clock.clock.md) into **Clock**, with Note length at one step and Swing turned up. In Phase mode the steps follow the bar and stay even.
+For swing, patch the Trigger of a [Clock](core.clock.clock.md) into **Clock**, which sets **Source** to Clock, with Note length at one step and Swing turned up. In Phase mode the steps follow the bar and stay even.
 
 **Trigger** fires on each hit, **Gate** rises on each hit and stays high for **Length** of the step (the whole step at the default 100%), and **Accent** fires on the first hit of the pattern. A change of the knobs is heard at the next step.
 
@@ -87,7 +87,7 @@ Patch(
 
 ## Its face
 
-Euclidean Rhythm's face is a ring of steps: a hit is a filled yellow mark, a rest a hollow one, in order clockwise from the top. The step it is on is larger and white, with a yellow centre on a hit and a dark centre on a rest. In Phase mode the hand follows the phase input and the step is the one that phase falls in. In Clock mode with no cable in Phase, the module counts clock pulses, so the step and the hand come from its own count. A cable in Phase drives it in either mode. See [Reading a module face](../learn/reading-a-module-face.md).
+Euclidean Rhythm's face is a ring of steps: a hit is a filled yellow mark, a rest a hollow one, in order clockwise from the top. The step it is on is larger and white, with a yellow centre on a hit and a dark centre on a rest. In Phase mode the hand follows the phase input and the step is the one that phase falls in. In Clock mode with a cable in Clock, the module counts clock pulses, so the step and the hand come from its own count. With no cable there, they follow the song, as in Phase mode. A cable in Phase drives it in either mode. See [Reading a module face](../learn/reading-a-module-face.md).
 
 ## See also
 
