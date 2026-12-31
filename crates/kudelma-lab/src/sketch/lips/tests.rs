@@ -82,3 +82,66 @@ fn a_wavering_lip_crosses_once_in_either_direction() {
         }
     }
 }
+
+/// The first echo travels one round trip. A fractional extension
+/// splits the impulse between two samples before the loss filter.
+#[test]
+fn extending_the_tube_delays_the_return() {
+    let rate = 48_000.0;
+    let cutoff = 2400.0;
+    let retained = (-std::f32::consts::TAU * cutoff / rate).exp();
+    for length in [1.0_f32, 1.25, 1.50125] {
+        let mut bore = Return::new(rate, 120.0, cutoff);
+        let at = 400.0 * length;
+        let first = at as usize;
+        let late = at.fract();
+        let response = (0..first + 2)
+            .map(|i| bore.ring(if i == 0 { 1.0 } else { 0.0 }, length, 0.2))
+            .collect::<Vec<_>>();
+        assert_eq!(response[0], 1.0);
+        assert!(response[1..first].iter().all(|&x| x == 0.0));
+        let out = 0.2 * (1.0 - retained);
+        assert!((response[first] - out * (1.0 - late)).abs() < 1e-6);
+        assert!((response[first + 1] - out * (late + retained * (1.0 - late))).abs() < 1e-6);
+    }
+}
+
+/// A valve must leave a stop before it can hit it again. A piston
+/// that stays on the seat makes one small thud and then falls quiet.
+#[test]
+fn a_valve_contacts_both_stops_once() {
+    let mut stops = Stops::new(48_000.0, 0.01);
+    assert_eq!(stops.contact([0.0, 0.0]), 0.0);
+    assert_eq!(stops.contact([0.0, 75.0]), 0.0);
+    assert_eq!(stops.contact([0.0, 100.0]), 1.0);
+    for _ in 0..14 {
+        stops.contact([0.0, 98.0]);
+    }
+    let down = stops.contact([0.0, 100.0]);
+    assert!((down - (-1.0_f32).exp()).abs() < 1e-5);
+    assert_eq!(stops.contact([0.0, 0.0]), 1.0);
+    assert!(stops.contact([10.0, 0.0]) < 1.0);
+    assert_eq!(stops.contact([0.0, 0.0]), 1.0);
+}
+
+/// A linear pressure pulse p has (p²)' = 2 p p'. The five-point
+/// difference reads the middle of the window, two samples back.
+#[test]
+fn the_outgoing_wave_steepens_in_seconds() {
+    let delay = 42.5e-6;
+    let slope = 480.0;
+    for rate in [44_100.0, 48_000.0, 96_000.0] {
+        for pressure in [0.0, 0.6, 1.0] {
+            let mut wave = Wavefront::new(rate, delay);
+            for i in 0..32 {
+                let at = |step: i32| 0.2 + slope * step as f32 / rate;
+                let output = wave.tick(at(i), pressure);
+                if i >= 4 {
+                    let centre = at(i - 2);
+                    let expected = centre - delay * pressure * 2.0 * centre * slope;
+                    assert!((output - expected).abs() < 1e-6);
+                }
+            }
+        }
+    }
+}

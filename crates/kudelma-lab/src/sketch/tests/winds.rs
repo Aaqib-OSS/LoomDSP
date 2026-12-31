@@ -687,3 +687,79 @@ fn the_flute_leaves_headroom_as_the_lips_turn() {
         assert!(peak > 0.1 && peak < 0.5, "angle {angle} peak {peak}");
     }
 }
+
+/// Firm breath brings out the fifth on the long B pipe. It can
+/// brighten well before it jumps up to the next register.
+#[test]
+fn the_pan_flute_can_brighten_without_overblowing() {
+    let relative_fifth = |pressure| {
+        let scene = Scene::parse(&format!(
+            "instrument = pan-flute\nseconds = 1.6\nbreath = {pressure}\nnote = 0 1.6 491.1 0.68"
+        ))
+        .unwrap();
+        let samples = Player::of_scene(scene, RATE).play(1.6);
+        let levels = tone::harmonics(&samples[19_200..], f64::from(RATE), 491.1, 5);
+        levels[4] - levels[0]
+    };
+    let steady = relative_fifth(54);
+    let firm = relative_fifth(88);
+    assert!(firm > -18.0 && firm > steady + 8.0, "{steady} dB to {firm} dB");
+}
+
+/// A round pulse can miss the main resonance of a straight mute.
+/// On the trombone a swell or a strong attack can delay the body.
+/// Each case first showed up with one of these players.
+#[test]
+fn the_brass_speak_in_time_on_a_light_or_heavy_tongue() {
+    let muted = "trumpet\nmute = Straight";
+    for (instrument, hz, velocity, seed) in [
+        (muted, 261.63, 0.25, 3044),
+        (muted, 440.0, 0.25, 2328),
+        (muted, 783.99, 0.25, 1),
+        ("trombone", 261.63, 1.0, 1254),
+        ("trombone", 523.25, 0.68, 3223),
+    ] {
+        let scene = Scene::parse(&format!(
+            "instrument = {instrument}\nseconds = 1.8\nseed = {seed}\nnote = 0 1.8 {hz} {velocity}"
+        ))
+        .unwrap();
+        let samples = Player::of_scene(scene, RATE).play(1.8);
+        let at = tone::onset_seconds(&samples, f64::from(RATE)).unwrap();
+        assert!(at < 0.1, "{instrument} {hz} Hz, seed {seed} first speaks after {at} s");
+    }
+}
+
+/// Check the lowest return with players whose swells coincide
+/// with it. These cases once reached up to 0.55 on pedal C.
+#[test]
+fn the_pedal_leaves_room_for_the_returning_wave() {
+    for seed in [9488, 14321, 26135] {
+        let scene = Scene::parse(&format!(
+            "instrument = tuba\nseconds = 1.8\nseed = {seed}\nnote = 0 1.8 32.703195 1"
+        ))
+        .unwrap();
+        let samples = Player::of_scene(scene, RATE).play(1.8);
+        let peak = sound::peak(&samples);
+        assert!(peak <= 0.5, "pedal C, seed {seed}, peak {peak:.3}");
+    }
+}
+
+/// A narrower pulse can let less sound through the bell. Check
+/// that the last few increases in strength still add to the level.
+#[test]
+fn the_low_tuba_grows_louder_through_the_last_fifth() {
+    for hz in [32.703_194, 65.406_39] {
+        let mut previous = f64::NEG_INFINITY;
+        for velocity in [0.77, 0.85, 0.9, 0.95, 1.0] {
+            let mut scene = Scene::of_one_note(find("tuba").unwrap(), hz, 1.5, 1.5);
+            scene.notes[0].velocity = velocity;
+            let sound = Player::of_scene(scene, RATE).play(1.5);
+            let level = tone::loudest(&sound, f64::from(RATE));
+            assert!(
+                level > previous,
+                "{hz} Hz, velocity {velocity}, {previous:.2} to {level:.2} dB"
+            );
+            previous = level;
+        }
+    }
+}

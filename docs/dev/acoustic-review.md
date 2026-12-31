@@ -169,6 +169,108 @@ repeat for each window of that band. For a group of multiples, the final
 columns give the note in Hz and the first and last multiple. Keep both
 files with the private run.
 
+### Check what moves on a held key
+
+On a sustained wind note the mean spectrum can be close while the
+sound within the note stands still. Try the ordinary key first, with
+no moving controls. Compare the attack separately. During the hold,
+listen for the balance between strong harmonics as the note swells
+and eases off. A match in overall level can hide a difference here.
+
+Run the [wind checks](../../crates/kudelma-lab/src/sketch/tests/motion.rs)
+on the same keys before and after a change. They need no recordings.
+
+```sh
+cargo test -p kudelma-lab --lib sketch::tests::motion -- --nocapture
+```
+
+- **Balance span** tells how far the top harmonic moves against the
+  bottom one. Turning the whole note up and down leaves it still.
+- **Local movement** tells how much the middle harmonic moves on its
+  own. One brightness control can move the balance yet leave little
+  motion here.
+- **Correlation** tells whether a quick rise in level brightens or
+  darkens the sound. Check which way the recording goes in that
+  register. The sign can change even on one instrument.
+
+For a new voice, choose three strong harmonics from the recording.
+Use the same three in `check_player`. Avoid a weak harmonic that
+mostly measures the air around it. Compare several notes at soft,
+medium and full strength. Repeat with other seeds and listen blind.
+Keep a check for the specific change you heard. The high trombone,
+for example, can pass all three quick checks and still miss a slower
+swell. The [wind study](../research/2026-12-29-moving-wind-harmonics.md)
+shows how to follow both time scales.
+
+### Check whether a gesture reaches the harmonics
+
+A moving spectrum can hide a control that has stopped working. Open
+the [trumpet pressure scene](../../crates/kudelma-lab/scenes/trumpet-pressure.scene).
+Play the same note with the same seed twice. Remove the `lfo` line
+for one run. Compare levels at the same instant, in dB. The air
+and the fingers still move in both runs. The difference isolates
+the response to a known change of pressure.
+
+Read each strong harmonic as well as the whole note. Average the
+difference against the applied sine over whole cycles. A positive
+answer means that harmonic gains as pressure rises. If every answer
+matches the whole note, only gain follows the gesture in step.
+A delayed response can be small in this test. Check the time curves
+too. Try a slow swell, a small ripple near both ends of the control
+and a second swell without a fresh key press.
+
+Try a pair just below and above a resonance as well. A change of
+brightness across the whole spectrum can have the right sign while
+that pair moves the other way. For the trumpet on middle C, follow
+the fourth and sixth harmonics around 1.32 kHz. Compare the quick
+change in their balance in dB with the quick change in level. Change
+the pair with the key to keep the same resonance in view.
+
+The [tests](../../crates/kudelma-lab/src/sketch/tests/motion/trumpet.rs)
+use the direction and size of the response on middle C. The
+[pressure study](../research/2026-12-29-trumpet-pressure.md)
+also compares notes at other pitches. Choose the gesture, bands
+and sign from each player's own behaviour.
+
+Try the [same long swell on nine players](../../crates/kudelma-lab/scenes/wind-swells.scene).
+Start a new comparison with the peaks that carry that particular
+note. On the bass clarinet at E2 the third harmonic carries much of the
+sound. On a low tenor saxophone try the second against the third.
+Follow the weaker peak only while it stands clear of the noise.
+
+Keep three questions apart.
+
+1. **Does a change in the control reach the sound?** Repeat the small
+   wave near the top of the usable range. Read the part in step with
+   the wave and the part a quarter cycle away. Together they give the
+   size and delay of the response at this speed. Near closure a reed
+   can get quieter. Check that it comes back as the pressure falls.
+2. **Does the shape still change at a steady setting?** Compare each
+   harmonic with the whole note in dB. Fit a straight line to their
+   quick changes. Check its slope, then measure how much the harmonic
+   still moves after subtracting the fitted line. Repeat with changes
+   half a second apart. A fixed filter after a gain change would give
+   slopes near one and almost nothing left over.
+3. **Do the remaining changes follow each other?** Take two strong
+   harmonics. Compare the changes left over from each fit. If one
+   follows the other in fixed proportion, even in the opposite
+   direction, a single moving peak can explain both. Check their
+   correlation and how much each moves. Repeat late in a long hold,
+   with other seeds, and at different strengths. A weak peak lost
+   in hiss can give a misleadingly low correlation.
+
+The [tests](../../crates/kudelma-lab/src/sketch/tests/motion/pressure.rs)
+check the direction on a few keys. The [nine players](../research/2026-12-29-breath-and-harmonics.md)
+show how to compare many notes and seeds. A recording alone does
+not tell us the pressure at the player's lips.
+
+On the [six clarinet holds](../../crates/kudelma-lab/scenes/clarinet-holds.scene)
+try the fifth and seventh harmonics of the first two notes. The
+[study](../research/2026-12-30-held-clarinets.md) compares them with
+recordings. The [test](../../crates/kudelma-lab/src/sketch/tests/motion/clarinets.rs)
+also checks a pair that mirrors a single change. Run it with
+`cargo test -p kudelma-lab --lib sketch::tests::motion::clarinets -- --nocapture`.
+
 ### Compare with several real instruments
 
 Put the voice, the recording it aims at and up to four other real
