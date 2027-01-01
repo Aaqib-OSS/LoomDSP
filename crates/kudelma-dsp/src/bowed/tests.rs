@@ -727,3 +727,69 @@ fn a_new_stroke_turns_a_bow_that_has_room() {
     played(&mut bowed, &settings, 220.0, 4_800);
     assert!(!bowed.goes_on(), "the second stroke goes back");
 }
+
+/// Half the usual force gives half the rounding. Follow the weight
+/// while a note sounds and leave a plucked note free of bow colour.
+#[test]
+fn force_rounds_the_corner_without_changing_the_loop() {
+    let mut bowed = Bowed::new(RATE, 1);
+    let mut settings = Settings::usual(Instrument::Violin);
+    settings.weight *= 0.5;
+    let _ = played(&mut bowed, &settings, 440.0, 4800);
+    assert!((bowed.state.round - 0.41).abs() < 0.001);
+    settings.weight *= 2.0;
+    let _ = more(&mut bowed, &settings, held(440.0), 4800);
+    assert!(bowed.state.round < 0.001);
+    settings.weight *= 0.5;
+    settings.technique = Technique::Pizzicato;
+    let _ = played(&mut bowed, &settings, 440.0, 4800);
+    assert_eq!(bowed.state.target_round, 0.0);
+}
+
+/// A pluck bypasses the previous bow's colour from the first sample.
+/// The bridge mute still changes the sound.
+#[test]
+fn a_pluck_after_a_light_bow_keeps_only_the_mute() {
+    let mut bowed = Bowed::new(RATE, 1);
+    let mut settings = Settings::usual(Instrument::Violin);
+    settings.weight *= 0.5;
+    played(&mut bowed, &settings, 440.0, 4800);
+    assert!(bowed.state.round > 0.4);
+    settings.technique = Technique::Pizzicato;
+    let mut plain = bowed.clone();
+    plain.state.round = 0.0;
+    let mut muted = bowed.clone();
+    let attack = played(&mut bowed, &settings, 440.0, 512);
+    for (i, expected) in played(&mut plain, &settings, 440.0, 512).into_iter().enumerate() {
+        assert_eq!(attack[i].to_bits(), expected.to_bits(), "sample {i}");
+    }
+    settings.mute = 0.5;
+    assert_ne!(attack, played(&mut muted, &settings, 440.0, 512));
+}
+
+/// Following the arm between looks gives the same bow as working
+/// out the full stroke. Include lifts, new strokes and a moving arm.
+#[test]
+fn a_steady_stroke_follows_the_arm() {
+    let mut bowed = Bowed::new(RATE, 11);
+    let mut full = bowed.clone();
+    let mut settings = VIOLA_PLAYED;
+    for technique in Technique::ALL {
+        settings.technique = technique;
+        for i in 0..8000 {
+            settings.speed = if i < 3901 { 0.3 } else { -0.2 };
+            let play = Play {
+                gate: !(551..631).contains(&i),
+                strike: matches!(i, 0 | 5037).then_some(0.7),
+                arm: if i < 1513 { 0.0 } else { 0.1 },
+                ..held(330.0)
+            };
+            let actual = bowed.state.draw(&mut bowed.lines[2], &settings, play);
+            let expected = full.state.adjust(&mut full.lines[2], &settings, play);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{technique:?} at {i}");
+            if i % 101 == 0 {
+                assert_eq!(bowed.state, full.state);
+            }
+        }
+    }
+}

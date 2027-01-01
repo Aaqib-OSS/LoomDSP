@@ -2,7 +2,7 @@
 //! their promises. The lab measures their sound.
 
 use super::*;
-use crate::testing::{level_at, subnormals};
+use crate::testing::{harmonics, level_at, rms, subnormals};
 
 const RATE: f32 = 48_000.0;
 
@@ -414,7 +414,7 @@ fn the_bridge_loses_the_first_motion_sooner() {
 /// before playing gives exactly the same response, with no gain drift.
 #[test]
 fn the_board_keeps_its_gain_on_a_pitch_bend() {
-    for instrument in [Instrument::NylonGuitar, Instrument::Harp] {
+    for instrument in Instrument::ALL {
         let s = Settings::usual(instrument, 330.0);
         let start = Arrival::new(&s, s.hz, RATE, 0.86);
         let mut board = start;
@@ -451,7 +451,7 @@ fn a_soft_guitar_pluck_has_less_finger_rub() {
 /// exactly. A finger that stops it takes the high sound at once.
 #[test]
 fn the_touch_is_short_and_repeatable() {
-    for instrument in [Instrument::NylonGuitar, Instrument::Harp] {
+    for instrument in Instrument::ALL {
         let s = Settings::usual(instrument, 330.0);
         let strike = || Arrival::new(&s, s.hz, RATE, 1.0);
         let (mut a, mut b) = (strike(), strike());
@@ -471,7 +471,7 @@ fn the_touch_is_short_and_repeatable() {
     }
 }
 
-/// The extra response belongs to an ordinary pluck on these two boxes.
+/// The extra response belongs to an ordinary pluck on every instrument.
 /// A bare string, a harmonic and a snap all bypass it.
 #[test]
 fn only_a_normal_pluck_uses_the_extra_response() {
@@ -481,9 +481,7 @@ fn only_a_normal_pluck_uses_the_extra_response() {
             s.technique = technique;
             for body in [0.0, USUAL_BODY] {
                 s.body = body;
-                let active = matches!(instrument, Instrument::NylonGuitar | Instrument::Harp)
-                    && technique == Technique::Normal
-                    && body > 0.0;
+                let active = technique == Technique::Normal && body > 0.0;
                 let mut board = Arrival::new(&s, s.hz, RATE, 0.75);
                 assert_eq!(board != Arrival::default(), active);
                 if !active {
@@ -491,5 +489,80 @@ fn only_a_normal_pluck_uses_the_extra_response() {
                 }
             }
         }
+    }
+}
+
+/// The same note twice gives a different contact. A reset replays both
+/// and a state handover preserves the next release as well as this one.
+#[test]
+fn the_contact_changes_and_replays() {
+    for instrument in Instrument::ALL {
+        let settings = Settings::usual(instrument, 220.0);
+        let mut string = Plucked::new(RATE);
+        let note = |string: &mut Plucked| play(string, &settings, Some(0.8), true, 4800);
+        let first = note(&mut string);
+        let mut copy = Plucked::new(RATE);
+        assert!(copy.copy_from(&string));
+        let next = note(&mut string);
+        let start = (LANDS * RATE) as usize;
+        assert_ne!(first[start..], next[start..], "{instrument:?}");
+        assert_eq!(next, note(&mut copy));
+        string.reset();
+        assert_eq!(first, note(&mut string));
+        assert_eq!(next, note(&mut string));
+    }
+}
+
+/// The steel recordings separate soft and hard picks by much more than
+/// gain. Compare the first difference relative to the attack level.
+/// The high string also gives up more energy in the first second.
+#[test]
+fn steel_responds_to_the_pick_and_the_register() {
+    let measure = |hz, strength| {
+        let settings = Settings::usual(Instrument::SteelGuitar, hz);
+        let sound = play(&mut Plucked::new(RATE), &settings, Some(strength), true, 52_800);
+        let start = &sound[..3000];
+        let changes: Vec<_> = start.windows(2).map(|w| w[1] - w[0]).collect();
+        let bright = rms(&changes) / rms(start);
+        let loss = 20.0 * (rms(&sound[960..3840]) / rms(&sound[40_800..])).log10();
+        (bright, loss)
+    };
+    for hz in [110., 220., 440.] {
+        let (light, _) = measure(hz, 0.35);
+        let (medium, _) = measure(hz, 0.65);
+        let (firm, _) = measure(hz, 1.0);
+        assert!(light < medium && medium < firm && firm > 1.4 * light, "{hz} Hz");
+    }
+    assert!(measure(440., 0.65).1 > measure(110., 0.65).1 + 5.0);
+}
+
+/// Only the attack of the C4 koto recording is useful. Measure the
+/// share above 1.8 kHz in 40 ms, then check that the pick dies away.
+#[test]
+fn the_koto_pick_is_bright_and_brief() {
+    let settings = Settings::usual(Instrument::Koto, 261.63);
+    let sound = play(&mut Plucked::new(RATE), &settings, Some(0.75), true, 14_400);
+    let bright = |start: usize| {
+        let mut window = [0.0; 2048];
+        for (i, sample) in window[..1920].iter_mut().enumerate() {
+            *sample = sound[start + i] * (0.5 - 0.5 * (TAU * i as f32 / 1919.).cos());
+        }
+        let bins = harmonics(&window);
+        let power = |from: usize| bins[from..].iter().map(|b| b.re * b.re + b.im * b.im).sum::<f64>();
+        10.0 * (power(77) / power(0)).log10()
+    };
+    assert!(bright(96) > -12.0);
+    assert!(bright(12_000) < -20.0);
+}
+
+/// Average over the beating of the two directions of vibration. The two upper
+/// courses used to lose about 20 dB over this part of the tail.
+#[test]
+fn the_upper_lute_courses_ring_on() {
+    for hz in [352., 414.] {
+        let settings = Settings::usual(Instrument::Lute, hz);
+        let sound = play(&mut Plucked::new(RATE), &settings, Some(0.75), true, 134_400);
+        let loss = 20.0 * (rms(&sound[24_000..62_400]) / rms(&sound[96_000..])).log10();
+        assert!((14.0..19.0).contains(&loss), "{hz} Hz lost {loss} dB");
     }
 }

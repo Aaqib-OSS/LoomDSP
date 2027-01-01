@@ -369,16 +369,17 @@ const STEEL: Kind = Kind {
     rings_on: false,
 };
 
-/// Short, light gut strings on a thin round body. No measured lute was found:
-/// the strings are gut of a usual size and the body's modes are our own.
+/// Short, light gut strings on a thin round body. The last two
+/// courses use the slower decay heard in the upper bands of a
+/// detuned lute (Freesound 408576). The body modes are estimates.
 const LUTE: Kind = Kind {
     strings: &[
         o(98.0, 0.6, 32.0, 120.0, [20.0, 2.5, 1.6]),
         o(130.81, 0.6, 32.0, 90.0, [20.0, 2.5, 1.7]),
         o(174.61, 0.6, 32.0, 140.0, [30.0, 2.5, 1.8]),
         o(220.0, 0.6, 33.0, 95.0, [35.0, 2.5, 1.9]),
-        o(293.66, 0.6, 35.0, 34.0, [40.0, 2.5, 2.1]),
-        o(392.0, 0.6, 38.0, 13.0, [40.0, 2.5, 2.3]),
+        o(293.66, 0.6, 35.0, 34.0, [35.0, 2.5, 1.65]),
+        o(392.0, 0.6, 38.0, 13.0, [35.0, 2.5, 1.8]),
     ],
     stopped: true,
     body: &[
@@ -796,6 +797,8 @@ const SWING_KEEPS: f32 = 0.97;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plucked {
     arrival: Arrival,
+    /// One new contact texture per release, independent of note length.
+    touch: u32,
     instrument: Instrument,
     rate: f32,
     wires: [Wire; 2],
@@ -819,6 +822,9 @@ pub struct Plucked {
     swing_keeps: f32,
 }
 
+/// Starting word of the contact noise. Kept for the first nylon and harp pluck.
+const FIRST_TOUCH: u32 = 73_922_613;
+
 impl Plucked {
     /// A still string, at a sample rate above 0. Allocates. The first one of a
     /// program also works out how loud each instrument is, which takes some
@@ -839,6 +845,7 @@ impl Plucked {
             body: Body::new(Instrument::NylonGuitar, rate),
             share: USUAL_BODY,
             arrival: Arrival::default(),
+            touch: FIRST_TOUCH,
             pluck: Pluck {
                 age: 1.0,
                 slope: 0.0,
@@ -872,6 +879,7 @@ impl Plucked {
         self.body = Body::new(self.instrument, self.rate);
         self.share = USUAL_BODY;
         self.arrival = Arrival::default();
+        self.touch = FIRST_TOUCH;
         self.pluck = Pluck {
             age: 1.0,
             slope: 0.0,
@@ -908,6 +916,7 @@ impl Plucked {
         self.share = other.share;
         self.pluck = other.pluck;
         self.arrival = other.arrival;
+        self.touch = other.touch;
         self.landing = other.landing;
         self.touched = other.touched;
         self.made = other.made;
@@ -976,7 +985,15 @@ impl Plucked {
         // A string pulled further leaves the finger faster.
         let faster = self.velocity.max(0.05).powf(-0.35);
         let slope = kind.slope(if snap { 1.0 } else { settings.hardness }, hz) * faster;
-        let slope = if settings.instrument == Instrument::NylonGuitar && settings.technique == Technique::Normal {
+        let slope = if settings.instrument == Instrument::SteelGuitar && settings.technique == Technique::Normal {
+            // A soft pick rounds the release more on the low strings.
+            // At full force the pick leaves as fast as before.
+            let soft = 1. - self.velocity;
+            let high = ((hz - 300.) / 150.).clamp(0., 1.);
+            let pick = (1.0 - settings.hardness) / (1.0 - kind.usual[0]);
+            let time = (0.00037 - 0.00016 * high) * soft * soft * pick;
+            slope + time * settings.body.min(USUAL_BODY) / USUAL_BODY
+        } else if settings.instrument == Instrument::NylonGuitar && settings.technique == Technique::Normal {
             slope
                 * (1.
                     - (0.078 + 0.364 * ((hz - 220.) / 130.).clamp(0., 1.)) * settings.body.min(USUAL_BODY) / USUAL_BODY)
@@ -989,6 +1006,9 @@ impl Plucked {
         let pull = (strong(kind.usual[1]) / strong(settings.place)).sqrt().min(1.0);
         self.share = settings.body;
         self.arrival = Arrival::new(settings, hz, self.rate, self.velocity);
+        if self.arrival.contact_seed(self.touch) {
+            self.touch = crate::random::scatter(self.touch).max(1);
+        }
         self.pluck = Pluck {
             age: 0.5,
             slope: slope.max(SHORTEST) * self.rate,

@@ -36,8 +36,9 @@ use crate::filter::flushed;
 use crate::random::Rng;
 use crate::ring::heard;
 use crate::share::{Parting, per_sample, sin_cos};
-use crate::string::{Loss, Make, reading_loss, weights};
+use crate::string::{Loss, Make, round_trip_loss, weights};
 use arm::Arm;
+use contact::{COMES_BACK, HALVED_AT, SLIDING, STICKING, TOUCHES, TWIST_PERIODS};
 use grain::Grain;
 use hand::Hand;
 use std::f32::consts::{PI, TAU};
@@ -45,6 +46,7 @@ use std::sync::OnceLock;
 use wood::{Body, Wood};
 
 mod arm;
+mod contact;
 mod grain;
 mod hand;
 pub mod section;
@@ -248,19 +250,6 @@ const ERHU: Kind = Kind {
     rings: [1.0, 0.4],
 };
 
-/// Friction as a share of the bow's weight: while they stick, at high speed, and
-/// the sliding speed, in m/s, at which half of the difference is gone (Guettler,
-/// 2002).
-const STICKING: f32 = 1.0;
-const SLIDING: f32 = 0.5;
-const HALVED_AT: f32 = 0.1;
-
-/// How far the hair slides, in metres, while the friction changes by two
-/// thirds. Our own number, as the next is.
-const WEARS: f32 = 2e-5;
-/// How long it takes, in seconds, to come back when the hair is at rest.
-const HEALS: f32 = 1e-4;
-
 /// How late the friction's lag makes a bowed string, in seconds: at no weight,
 /// and what each hertz of the pitch takes off again.
 const LATE: [f32; 2] = [5.1e-6, 1.4e-9];
@@ -269,16 +258,6 @@ const LATE: [f32; 2] = [5.1e-6, 1.4e-9];
 /// 41 to 1,900 Hz, at weights from 15% to 55% and two sample rates. It leaves 1
 /// cent (root mean square).
 const LATER: [f32; 2] = [65.5e-6, 5.1e-3];
-
-/// How hard the string is to twist compared with how hard it is to push aside. Between
-/// 2 and 4 on real strings.
-const TWIST: f32 = 3.0;
-
-/// How much of a twist comes back from the ends of the string, and how soon, in
-/// periods of the note. A twist runs several times as fast as the wave, and dies
-/// much sooner. One filter stands for all its ways back.
-const UNTWISTS: f32 = 0.95;
-const TWIST_PERIODS: f32 = 0.1;
 
 /// Where in the clean range the bow gathers speed: 1 is the least.
 const START: f32 = 1.3;
@@ -321,17 +300,6 @@ const ROOM: f32 = 0.1;
 /// The least a tremolo bow changes its speed by, in m/s². A low string would
 /// like a gentler start than there is time for.
 const HURRIES: f32 = 30.0;
-
-/// How long a finger rests on the string before it plucks, in seconds. It takes
-/// half of each wave that passes, so plucks do not pile up.
-const TOUCHES: f32 = 0.006;
-
-/// How far a finger pulls the string, as the speed of the wave it lets go, in
-/// m/s, how long it takes to slip off, and how soon the string is back at its
-/// place, in seconds.
-const PLUCKED: f32 = 1.6;
-const SLIPS_OFF: f32 = 0.0008;
-const COMES_BACK: f32 = 0.3;
 
 /// Where the hand plucks, as a multiple of where the bow would be: over the
 /// fingerboard, nearer the middle of the string (K. Guettler, "Onset-transient
@@ -484,7 +452,9 @@ impl Half {
     }
 
     /// Works out the weights for a delay of `at` samples, at the delay now.
-    #[inline]
+    /// Keep the six weights out of the usual read. It runs twice
+    /// per player and sample, most often with the same weights.
+    #[inline(never)]
     fn point_at(&mut self, at: f32) {
         self.whole = at as usize;
         self.weights = weights(at - self.whole as f32);
@@ -492,7 +462,7 @@ impl Half {
     }
 
     /// The wave that comes back in this sample on its `line`.
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, line: &[f32]) -> f32 {
         if self.step != 0.0 {
             self.delay += self.step;
@@ -686,6 +656,8 @@ struct State {
     hand: Hand,
     /// The friction now, as a share of the bow's weight.
     grip: f32,
+    /// At zero slip the grip recovers at a rate set only by the sample rate.
+    heal: f32,
     /// The twist that comes back to the bow from each side, and how fast it follows.
     twist: f32,
     untwist: f32,
@@ -728,6 +700,10 @@ struct State {
     clear: bool,
     /// The sound through a bridge with a mute on it.
     muted: f32,
+    /// How much the bow rounds the corner of the wave, and its target.
+    round: f32,
+    target_round: f32,
+    follow: f32,
     heavier: f32,
     parting: Parting,
     wait: u32,
@@ -819,6 +795,7 @@ impl State {
             hair: Rng::new(seed),
             hand: Hand::new(seed),
             grip: STICKING,
+            heal: contact::recovery(rate),
             twist: 0.0,
             untwist: 0.0,
             technique: Technique::Detache,
@@ -843,6 +820,9 @@ impl State {
             grain: grained(kind, size, rate),
             clear: false,
             muted: 0.0,
+            round: 0.0,
+            target_round: 0.0,
+            follow: per_sample(0.008, rate),
             heavier: 1.0 - exp(-TAU * MUTED / rate),
             parting: Parting::new(rate),
             wait: 0,
@@ -888,6 +868,25 @@ impl State {
         // The bow cannot come nearer than the few samples a wave is read from, so a
         // very high note is bowed a little farther out, and weighted for it.
         let place = place.max(NEAREST * hz / self.rate);
+        // The force for the same note at the usual settings bears the
+        // same high-note correction. Take the ratio before that correction.
+        if self.technique == Technique::Pizzicato {
+            // A pluck starts without the previous bow's colour, even
+            // before the smoother has had time to settle.
+            self.round = 0.0;
+            self.target_round = 0.0;
+        } else if bowed {
+            let usual = Settings::usual(self.instrument);
+            let near = usual.place.max(NEAREST * hz / self.rate);
+            // Harmonics use a light touch even at full strength.
+            let normal = match self.technique {
+                Technique::Harmonic | Technique::HighHarmonic => self.stroke.weight,
+                _ => 1.0,
+            };
+            let reference = usual.weight * normal * most_weight(usual.speed, near);
+            let force = weight * most_weight(speed.abs(), place);
+            self.target_round = 0.82 * (1.0 - force / reference).clamp(0.0, 1.0);
+        }
         // The friction's lag is a larger part of a short period, so a high note
         // bears less.
         let weight = weight / (1.0 + (hz / BEARS_LESS).powi(2));
@@ -928,7 +927,8 @@ impl State {
                 && (centre / self.lossy[0] - 1.0).abs() < 2e-3
                 && (place / self.lossy[1] - 1.0).abs() < 1e-2
                 && (held - self.lossy[2]).abs() <= 1e-2 * self.lossy[2].abs();
-            if (self.looks >= 8 && !kept) || jumped {
+            let rebuild = (self.looks >= 8 && !kept) || jumped;
+            if rebuild {
                 (self.looks, self.lossy) = (0, rocked);
                 self.untwist = per_sample(TWIST_PERIODS / centre, self.rate);
                 // The loss depends on where the waves are read, and that on the
@@ -936,7 +936,7 @@ impl State {
                 for _ in 0..if jumped { 2 } else { 1 } {
                     let (near, far) = split(late_at(&self.loss, hz));
                     let (near, far) = (weights(near.fract()), weights(far.fract()));
-                    let read = |turn: f32| reading_loss(&near, turn) + reading_loss(&far, turn);
+                    let read = |turn: f32| round_trip_loss(&near, &far, turn);
                     (self.loss, self.keep) = make(centre, rings).losses(self.rate, &read);
                 }
                 self.late = late_at(&self.loss, centre);
@@ -944,7 +944,9 @@ impl State {
             // While the hand rocks, the loss delays every swing as it does the
             // note. On E6 the pitch differs by a fifth of a cent at most at 12
             // cents, and by a cent and a half, 3% of the swing, at 50.
-            let late = if swung == 1.0 {
+            // A rebuild already measured this delay at the centre.
+            // With a still hand the centre is exactly hz.
+            let late = if !rebuild && swung == 1.0 {
                 late_at(&self.loss, hz)
             } else {
                 self.late
@@ -983,57 +985,6 @@ impl State {
         self.level += share * (level - self.level);
     }
 
-    /// What a finger adds to the string, where the wave would be `free`. It rests
-    /// there, pulls, and lets go: a step, as a pulled string springs back, which
-    /// is round as the finger is.
-    #[inline]
-    fn finger(&mut self, free: f32) -> f32 {
-        if self.touching > 0.0 {
-            self.touching -= self.beat;
-            // The string comes back to the finger, from the last pluck's place.
-            self.pulled = flushed(self.pulled * self.home);
-            return self.pulled - 0.5 * free;
-        }
-        if self.slipping > 0.0 {
-            let before = self.slipping;
-            self.slipping = (self.slipping - self.beat / SLIPS_OFF).max(0.0);
-            let round = |x: f32| 0.5 - 0.5 * sin_cos(PI * x).1;
-            self.pulled += PLUCKED * self.pull * (round(before) - round(self.slipping));
-        } else {
-            self.pulled = flushed(self.pulled * self.back);
-        }
-        self.pulled
-    }
-
-    /// What a bow at speed `bow`, weighted with `force`, adds to the speed of the
-    /// string, when the arriving waves alone would move it at `free`.
-    #[inline]
-    fn under_bow(&mut self, bow: f32, force: f32, free: f32) -> f32 {
-        // Pushing the string moves it aside and twists it.
-        let both = TWIST / (1.0 + TWIST);
-        // The twist comes back from both sides.
-        let skin = free + 2.0 * self.twist;
-        let gap = (bow - skin).abs();
-        // The friction holds up to its grip. Past that the hair slides.
-        let push = 0.5 * force / both;
-        // Hair that rests on the string is quiet.
-        let slip = gap - gap.min(push * self.grip);
-        let to = SLIDING + (STICKING - SLIDING) / (1.0 + slip * (1.0 / HALVED_AT));
-        // The grip goes to what this speed leaves, as the hair slides or rests.
-        let worn = (slip * (1.0 / WEARS) + 1.0 / HEALS) * self.beat;
-        self.grip += worn / (1.0 + worn) * (to - self.grip);
-        // The grip of this sample, not of the last one, holds the string.
-        // The hair is rough, but quiet while it rests on the string.
-        let slides = (STICKING - self.grip) * (1.0 / (STICKING - SLIDING));
-        let rough = 1.0 + slides * self.rough * (2.0 * self.hair.draw() - 1.0);
-        let given = gap.min(push * self.grip * rough);
-        let shares = (bow - skin).signum() * both;
-        let given = given * shares;
-        let away = self.twist + given * (1.0 / TWIST);
-        self.twist += self.untwist * (-UNTWISTS * away - self.twist);
-        given
-    }
-
     /// Starts a note at `hz`, pulled by `pull` when it is plucked.
     #[inline]
     fn start(&mut self, settings: &Settings, pull: f32, hz: f32) {
@@ -1070,9 +1021,19 @@ impl State {
         self.wait = 0;
     }
 
-    /// The next sample, with the waves on `lines`.
+    /// Advance the stroke even when the bow's target stays the same.
     #[inline]
-    fn tick(&mut self, [nut, bridge, memory]: &mut [Box<[f32]>; 3], settings: &Settings, play: Play) -> f32 {
+    fn advance(&mut self) {
+        self.age = (self.age + self.beat).min(LONG_AGO);
+        self.tremble += TREMBLES * self.pace * self.beat;
+        if self.tremble >= 1.0 {
+            self.tremble -= 1.0;
+        }
+    }
+
+    /// Start, change or release a stroke and follow the hand when due.
+    #[inline(never)]
+    fn adjust(&mut self, memory: &mut [f32], settings: &Settings, play: Play) -> f32 {
         let &Settings { speed, place, .. } = settings;
         if self.instrument != settings.instrument {
             self.become_one(settings.instrument);
@@ -1081,7 +1042,6 @@ impl State {
             memory.fill(0.0);
             self.clear = false;
         }
-        self.rough = settings.hair * self.roughest;
         if let Some(pull) = play.strike {
             self.start(settings, pull, play.hz);
             self.hand.lands();
@@ -1094,11 +1054,7 @@ impl State {
         let stroke = self
             .technique
             .stroke(self.age, self.tremble, play.gate, self.over, self.draws);
-        self.age = (self.age + self.beat).min(LONG_AGO);
-        self.tremble += TREMBLES * self.pace * self.beat;
-        if self.tremble >= 1.0 {
-            self.tremble -= 1.0;
-        }
+        self.advance();
         if self.stroke.down && !stroke.down {
             // The weight goes on from what the stroke left, and from there to the
             // plain one if the arm moves.
@@ -1155,6 +1111,7 @@ impl State {
             self.look([hz, swung], fastest, weight, place, [playing, bowed]);
         }
         self.wait -= 1;
+
         let most = match self.technique {
             Technique::Tremolo if stroke.down => self.most.max(HURRIES),
             // Only while the bow stops the string. An arm that moves later starts
@@ -1164,7 +1121,40 @@ impl State {
         };
         let bows = self.technique != Technique::Pizzicato;
         let drawn = speed * stroke.speed;
-        let bow = self.arm.tick(drawn, play.arm, stroke.down, settings.turns, most, bows);
+        self.arm.tick(drawn, play.arm, stroke.down, settings.turns, most, bows)
+    }
+
+    /// Draw at the current speed with a steady stroke, or adjust the stroke.
+    #[inline(always)]
+    fn draw(&mut self, memory: &mut [f32], settings: &Settings, play: Play) -> f32 {
+        // A held stroke with constant shape needs only the new speed
+        // and arm position between looks. Never skip a strike or lift.
+        if self.wait != 0
+            && play.strike.is_none()
+            && play.gate
+            && self.stroke.down
+            && matches!(
+                self.technique,
+                Technique::Detache | Technique::Legato | Technique::Harmonic | Technique::HighHarmonic
+            )
+            && self.instrument == settings.instrument
+            && !self.clear
+        {
+            self.advance();
+            self.over = 0.0;
+            self.wait -= 1;
+            self.arm
+                .tick(settings.speed, play.arm, true, settings.turns, self.most, true)
+        } else {
+            self.adjust(memory, settings, play)
+        }
+    }
+
+    /// The next sample, with the waves on `lines`.
+    #[inline]
+    fn tick(&mut self, [nut, bridge, memory]: &mut [Box<[f32]>; 3], settings: &Settings, play: Play) -> f32 {
+        let bow = self.draw(memory, settings, play);
+        self.rough = settings.hair * self.roughest;
         self.turned = false;
         if bow.abs() > GOES && bow.signum() != self.goes {
             self.turned = self.goes != 0.0;
@@ -1179,17 +1169,25 @@ impl State {
         }
         let from_nut = -self.nut.read(nut);
         let at_bridge = self.bridge.read(bridge);
+        // The body and the returning wave both start at the bridge.
+        // Let the body run independently of the friction calculation.
+        let sound = self.wood.mixed(at_bridge * self.level, settings.body);
+        let sound = self.grain.tick(memory, sound, settings.body);
+        // A heavy bridge passes less of what is fast.
+        self.muted = flushed(self.muted + self.heavier * (sound - self.muted));
+        // Force is the strongest predictor of brightness (Schoonderwaldt,
+        // Acta Acustica 95, 2009). Approximate the rounder corner outside
+        // the loop so the added phase delay cannot detune the string.
+        // Leave the low end alone. The shares combine as two losses.
+        self.round = flushed(self.round + self.follow * (self.target_round - self.round));
+        let dark = settings.mute + (1.0 - settings.mute) * self.round;
         let from_bridge = -self.loss.tick(at_bridge * self.keep, &mut self.lost);
         let free = from_nut + from_bridge;
         let adds = self.under_bow(bow, self.force * self.arm.on, free) + self.finger(free);
         self.nut.write(nut, from_bridge + adds);
         self.bridge.write(bridge, from_nut + adds);
         self.highest = self.highest.max(at_bridge.abs());
-        let sound = self.wood.mixed(at_bridge * self.level, settings.body);
-        let sound = self.grain.tick(memory, sound, settings.body);
-        // A heavy bridge passes less of what is fast.
-        self.muted = flushed(self.muted + self.heavier * (sound - self.muted));
-        self.parting.tick(sound + settings.mute * (self.muted - sound))
+        self.parting.tick(sound + dark * (self.muted - sound))
     }
 }
 

@@ -3,7 +3,7 @@
 Acoustic instruments that Kudelma calculates as they are played: strings, reeds, pipes, bars, bells, drums, and more. No recordings.
 
 - **Kind:** living specification.
-- **Status:** Outcome, limits, and way of working Agreed by Brylie, 2026-12-15. The recipe of each instrument and the final architecture are open on purpose ([Who decides what](#who-decides-what)). The struck, plucked, shaken, and bowed families have modules. Eighteen [wind instruments](wind-instruments.md) have a module each.
+- **Status:** Outcome, limits, and way of working Agreed by Brylie, 2026-12-15. The recipe of each instrument and the final architecture are open on purpose ([Who decides what](#who-decides-what)). The struck, plucked, shaken, and bowed families have modules. The twelve solo strings and eighteen [wind instruments](wind-instruments.md) have a module each.
 - **Use case and requirements:** UC13, FR-LIB-32, NFR-PERF-09.
 - **Decisions behind it:** [ADR-0087](../adr/0087-build-from-published-methods-free-of-known-patents.md) (published methods), [ADR-0018](../adr/0018-clean-room-module-development.md) (clean room), [ADR-0035](../adr/0035-pure-dsp-algorithms-in-loom-dsp.md) (algorithms apart from modules).
 - **What to build, and in which order:** the [instrument catalogue](../product/instrument-catalogue.md).
@@ -42,13 +42,13 @@ The numbers come from what the prototypes already reach, with room for what is m
 | Limit | Value | Today's sketches |
 |---|---|---|
 | Cost of one voice with its body | Under 0.3% of real time | 0.07% to 0.29% |
-| Cost of 64 voices | Under 16% of real time | Single instruments 3% to 15.8%. 64 players in sections: 16.7% when 128 play, and about 18% when 512 play, which is over ([why](bowed-string.md#acceptance-criteria)). |
-| Memory of one voice | Under 64 KB | Up to 17 KB for a wind player, including the reflection from a brass bell. Other instruments 1 to 20 KB. |
+| Cost of 64 voices | Under 16% of real time | Single instruments 3% to 15.81%. Eight sections of eight players cost 15.23% to 15.53% ([measurements](../research/2027-01-01-steel-and-bow.md#string-section)). |
+| Memory of one voice | Under 64 KB | Up to 17 KB for a wind player, including the reflection from a brass bell. A solo bow uses 28 KB. Other instruments use 1 to 20 KB. |
 | Data one family adds to the program | Under 100 KB | None |
 | Pitch, over the instrument's normal range, at its normal settings | Within 5 cents | Struck, plucked, and bowed: 0 to 4 cents. The 18 winds stay within 4.3 cents on the soft and loud notes in the default report. With other seeds and longer holds the wind study measures up to 4.91 cents. |
 | Time a normal attack needs to speak | Under 100 ms from middle C up. Lower notes may take longer, as real ones do. | From middle C up, struck, plucked, and bowed: 0 to 25 ms, and each player of a section 65 ms. Blown: up to 95 ms. Lower bowed notes: up to 215 ms. |
 | Random controls for 20 s | No value that is not finite, and no sample at the lab's limit | Finite. The modal resonator reaches the limit. No wind instrument does. |
-| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Struck, plucked, and shaken: within 4 cents, and 2.3 dB in each octave. Bowed: within 4.2 cents and 3.3 dB. Blown: within 4.2 cents and 1.4 dB. |
+| Sample rates | The same pitch and nearly the same sound at 44.1, 48, and 96 kHz | Struck, plucked, and shaken: within 4 cents, and 2.3 dB in each octave. Bowed strings stay within 4.75 cents. The top violin note at 96 kHz differs by [5.0 dB in the 2 kHz octave](../research/2026-12-31-string-dynamics.md#tuning-and-headroom), above the 1.5 dB tolerance. Blown: within 4.2 cents and 1.4 dB. |
 
 The wind measurements cover the normal keys at soft and loud settings. See [clarinets](../research/2026-12-28-clarinets.md), [air jets](../research/2026-12-28-air-jets.md), [other reeds](../research/2026-12-28-cones-and-reeds.md) and [brass](../research/2026-12-28-lips-and-bells.md). The [held notes study](../research/2026-12-29-held-wind-notes.md) compares all 18 players. The [study of moving harmonics](../research/2026-12-29-moving-wind-harmonics.md), the [trumpet pressure study](../research/2026-12-29-trumpet-pressure.md#checks), the [study of nine other players](../research/2026-12-29-breath-and-harmonics.md#checks) and the [long clarinet holds](../research/2026-12-30-held-clarinets.md#checks) give the current wind measurements.
 
