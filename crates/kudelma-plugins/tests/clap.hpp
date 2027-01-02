@@ -5,6 +5,7 @@ struct ClapEvents {
         clap_event_note_t note;
         clap_event_midi_t midi;
         clap_event_param_value_t param;
+        clap_event_transport_t transport;
     };
     std::vector<Packet> packets;
     clap_input_events_t in{
@@ -43,13 +44,24 @@ struct ClapEvents {
                     b.midi.data[1] = p.data;
                     b.midi.data[2] = uint8_t(p.v);
                 }
+                b.midi.data[0] |= uint8_t(p.channel);
                 break;
             }
             default:
+#ifdef KP_PLAYER
+                REQUIRE(p.kind == Kind::strike || p.kind == Kind::lift);
+                b.midi = {};
+                b.midi.header = head(sizeof(b.midi), CLAP_EVENT_MIDI);
+                b.midi.data[0] = uint8_t((p.kind == Kind::strike ? 0x90 : 0x80) | p.channel);
+                b.midi.data[1] = uint8_t(p.data);
+                b.midi.data[2] = p.kind == Kind::strike ? uint8_t(std::clamp(std::lround(float(p.v)*127.f),1L,127L)) : 0;
+#else
                 b.note = {};
                 b.note.header = head(sizeof(b.note),p.kind == Kind::strike ? CLAP_EVENT_NOTE_ON :
                                      p.kind == Kind::cut ? CLAP_EVENT_NOTE_CHOKE : CLAP_EVENT_NOTE_OFF);
+                b.note.channel = p.channel;
                 b.note.key = p.data; b.note.note_id = p.id; b.note.velocity = p.v;
+#endif
         }
         packets.push_back(b);
     }
@@ -60,6 +72,7 @@ struct Clap : Gestures {
     std::vector<int32_t> ended;
     bool full = false;
     static Gestures &get(const clap_host_t *h) { return *static_cast<Gestures *>(h->host_data); }
+    clap_host_state_t dirty{[](const clap_host_t *h) { get(h).dirtyCount++; }};
     clap_host_params_t controller{
         [](const clap_host_t *h, clap_param_rescan_flags flags) {
             REQUIRE(flags & CLAP_PARAM_RESCAN_VALUES);
@@ -104,11 +117,12 @@ struct Clap : Gestures {
         nullptr, nullptr, nullptr
     };
     clap_host_t host{
-        CLAP_VERSION, static_cast<Gestures *>(this), "Kudelma test host", brand, site, piano::version,
+        CLAP_VERSION, static_cast<Gestures *>(this), "Kudelma test host", brand, site, kudelma::version,
         [](const clap_host_t *h, const char *type) -> const void * {
 #ifdef __linux__
             if (Text(type) == CLAP_EXT_TIMER_SUPPORT) return &static_cast<Clap &>(get(h)).timers;
 #endif
+            if (Text(type) == CLAP_EXT_STATE) return &static_cast<Clap &>(get(h)).dirty;
             if (Text(type) == CLAP_EXT_GUI) return &static_cast<Clap &>(get(h)).windowHost;
             return Text(type) == CLAP_EXT_PARAMS ? &static_cast<Clap &>(get(h)).controller : nullptr;
         },
@@ -138,6 +152,7 @@ struct Clap : Gestures {
     const clap_plugin_gui_t *gui;
     const clap_plugin_state_t *states;
     bool running = false;
+    const clap_event_transport_t *clock = nullptr;
     clap_process_status status = CLAP_PROCESS_CONTINUE;
 
     explicit Clap(void *h, const char *package) {
@@ -146,15 +161,21 @@ struct Clap : Gestures {
         auto f = static_cast<const clap_plugin_factory_t *>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
         REQUIRE(f && f->get_plugin_count(f) == 1);
         auto d = f->get_plugin_descriptor(f,0);
-        REQUIRE(d && Text(d->name) == product);
-        REQUIRE(d->version && Text(d->version) == piano::version);
+        REQUIRE(d && Text(d->name) == product && Text(d->id) == identifier);
+        REQUIRE(d->version && Text(d->version) == kudelma::version);
         p = f->create_plugin(f,&host,d->id);
         REQUIRE(p && p->init(p));
         params = static_cast<const clap_plugin_params_t *>(p->get_extension(p,CLAP_EXT_PARAMS));
         gui = static_cast<const clap_plugin_gui_t *>(p->get_extension(p,CLAP_EXT_GUI));
         states = static_cast<const clap_plugin_state_t *>(p->get_extension(p,CLAP_EXT_STATE));
-        REQUIRE(params && gui && states && params->count(p) == piano::count);
-        for (uint32_t i = 0; i < piano::count; ++i) {
+        REQUIRE(params && gui && states && params->count(p) == kudelma::count);
+        auto ports = static_cast<const clap_plugin_note_ports_t *>(p->get_extension(p,CLAP_EXT_NOTE_PORTS));
+        clap_note_port_info_t input{};
+        REQUIRE(ports && ports->count(p,true) == 1 && ports->count(p,false) == 0);
+        REQUIRE(ports->get(p,0,true,&input) && input.preferred_dialect == CLAP_NOTE_DIALECT_MIDI);
+        REQUIRE(input.supported_dialects == (player ? CLAP_NOTE_DIALECT_MIDI :
+                    (CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI)));
+        for (uint32_t i = 0; i < kudelma::count; ++i) {
             clap_param_info_t info{};
             REQUIRE(params->get_info(p,i,&info));
             REQUIRE(Text(info.name) == names[i] && info.id == i);
@@ -194,7 +215,7 @@ struct Clap : Gestures {
         REQUIRE(states->save(p,&sink) && mem.cursor == mem.chunk.size());
         return mem.chunk;
     }
-    bool load(Chunk b, size_t limit = sizeof(Chunk)) {
+    bool load(Chunk b, size_t limit = SIZE_MAX) {
         Memory mem{b,0,limit};
         clap_istream_t source{&mem, [](const clap_istream_t *i,void *data,uint64_t n) -> int64_t {
             return static_cast<Memory *>(i->ctx)->transfer(data,n,false);
@@ -202,8 +223,15 @@ struct Clap : Gestures {
         return states->load(p,&source);
     }
     template<class T>
-    void render(Sound &dest, uint32_t frame, uint32_t frames, Points events, TimeSample *micros = nullptr) {
+    void render(Sound &dest, uint32_t frame, uint32_t frames, Points events, TimeSample *micros = nullptr,
+                const clap_event_transport_t *change = nullptr) {
         ClapEvents q;
+        if (change) {
+            REQUIRE(events.empty());
+            ClapEvents::Packet packet{};
+            packet.transport = *change;
+            q.packets.push_back(packet);
+        }
         for (auto p : events) q.add(p,frame);
         Bus<T> bus(frames);
         clap_audio_buffer_t stereo{};
@@ -211,6 +239,7 @@ struct Clap : Gestures {
         else stereo.data64 = bus.channels;
         stereo.channel_count = 2;
         clap_process_t process{};
+        process.transport = clock;
         process.steady_time = frame;
         process.frames_count = frames;
         process.audio_outputs = &stereo;

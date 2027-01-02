@@ -1,5 +1,5 @@
 // Kudelma's adapter for the MIT CLAP interface. No wrapper framework.
-#include "piano.hpp"
+#include "instrument.hpp"
 #include <clap/entry.h>
 #include <clap/factory/plugin-factory.h>
 #include <clap/plugin-features.h>
@@ -14,7 +14,7 @@
 #endif
 
 namespace {
-using namespace piano;
+using namespace kudelma;
 #if defined(__linux__)
 constexpr auto windowAPI = CLAP_WINDOW_API_X11;
 void *parentHandle(const clap_window_t &w) { return reinterpret_cast<void *>(uintptr_t(w.x11)); }
@@ -32,14 +32,13 @@ using Out = const clap_output_events_t *;
 using Head = clap_event_header_t;
 using Note = clap_event_note_t;
 using Value = clap_event_param_value_t;
-constexpr char identifier[] = "org.kudelma.pianos";
 constexpr const char *features[] = {
     CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER,
     CLAP_PLUGIN_FEATURE_STEREO, nullptr
 };
 constexpr clap_plugin_descriptor_t descriptor{
     CLAP_VERSION, identifier, product, brand, site, "", "", version,
-    "A concert grand and an upright with continuous pedals.", features
+    description, features
 };
 constexpr unsigned start = 1, change = 2, finish = 4;
 static_assert(std::atomic<unsigned>::is_always_lock_free);
@@ -51,7 +50,7 @@ struct Token {
 };
 
 /// One instance with no process-time ownership shared with another instance.
-struct PianoClap final : Instrument {
+struct ClapInstrument final : Instrument {
     clap_plugin_t api{};
     const clap_host_t *host;
     const clap_host_params_t *parameters = nullptr;
@@ -63,16 +62,18 @@ struct PianoClap final : Instrument {
     const clap_host_timer_support_t *timers = nullptr;
     clap_id timer = CLAP_INVALID_ID;
 #endif
+#ifndef KP_PLAYER
     std::array<Token, 128> tokens{};
     // The host can run out of event space on a dense re-strike. Two
     // full MIDI keyboards fit here without allocating on the audio thread.
     std::array<Note, 256> deferred{};
     size_t read = 0, pending = 0;
-    std::array<std::atomic<unsigned>, piano::count> gestures{};
     uint32_t quiet = 0;
+#endif
+    std::array<std::atomic<unsigned>, kudelma::count> gestures{};
 
-    explicit PianoClap(const clap_host_t *h) : host(h) {}
-    ~PianoClap() override { destroyEditor(); }
+    explicit ClapInstrument(const clap_host_t *h) : host(h) {}
+    ~ClapInstrument() override { destroyEditor(); }
 
     bool hasEditor() const {
 #ifdef __linux__
@@ -169,7 +170,7 @@ struct PianoClap final : Instrument {
     /// Emit gesture events in order. Retain unsent events for a later callback.
     void send(Out out) {
         if (!out || !out->try_push) return;
-        for (uint32_t id = 0; id < piano::count; ++id) {
+        for (uint32_t id = 0; id < kudelma::count; ++id) {
             unsigned mask = gestures[id].exchange(0, std::memory_order_acq_rel);
             for (unsigned bit : {start, change, finish}) {
                 if (!(mask & bit)) continue;
@@ -197,6 +198,15 @@ struct PianoClap final : Instrument {
         }
     }
 
+    /// Only the piano tracks the lifetime of individual host voices.
+    void clearNotes() {
+#ifndef KP_PLAYER
+        tokens = {};
+        read = pending = quiet = 0;
+#endif
+    }
+
+#ifndef KP_PLAYER
     /// Retry a bounded number of outstanding releases at the next block
     /// boundary. A full host list must never block a new acoustic strike.
     void retry(Out out) {
@@ -229,23 +239,28 @@ struct PianoClap final : Instrument {
         }
         t = {};
     }
+#endif
 
     /// Raw MIDI has a distinct velocity-zero convention from CLAP notes.
-    void midi(const uint8_t *d, uint32_t time, Out out) {
+    void midi(const uint8_t *d, [[maybe_unused]] uint32_t time, [[maybe_unused]] Out out) {
         auto ch = int16_t(d[0] & 15);
         auto key = int16_t(d[1] & 127);
         float value = float(d[2] & 127) / 127.f;
         switch (d[0] & 0xf0) {
             case 0x80: kp_note(engine, state, off, key, ch, -1, 0.f); break;
             case 0x90:
+#ifndef KP_PLAYER
                 if (value > 0) endNote(key, time, out, true);
+#endif
                 kp_note(engine, state, value > 0 ? on : off, key, ch, -1, value);
                 break;
-            case 0xb0: kp_controller(engine, state, key, value); break;
+            case 0xa0: if (player) kp_controller(engine, state, uint16_t(130 + key), value, uint8_t(ch)); break;
+            case 0xb0: kp_controller(engine, state, key, value, uint8_t(ch)); break;
+            case 0xd0: if (player) kp_controller(engine, state, 129, float(key) / 127.f, uint8_t(ch)); break;
             case 0xe0: {
                 int word = key | (int(d[2] & 127) << 7);
                 float bend = (word - 8192) / (word < 8192 ? 8192.f : 8191.f);
-                kp_controller(engine, state, 128, 0.5f + 0.5f * bend);
+                kp_controller(engine, state, 128, 0.5f + 0.5f * bend, uint8_t(ch));
                 break;
             }
         }
@@ -259,14 +274,43 @@ struct PianoClap final : Instrument {
             kp_set(state, v.param_id, v.value);
     }
 
+#ifdef KP_PLAYER
+    /// The block and any in-block transport change describe the next sample.
+    void transport(const clap_event_transport_t *t) {
+        const auto flags = t ? t->flags : 0;
+        const bool tempo = flags & CLAP_TRANSPORT_HAS_TEMPO;
+        const bool meter = flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+        kp_transport(engine, t != nullptr, (flags & CLAP_TRANSPORT_IS_PLAYING) != 0,
+            tempo ? t->tempo : NAN,
+            (flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) ? double(t->song_pos_beats) / CLAP_BEATTIME_FACTOR : NAN,
+            meter ? t->tsig_num : 0, meter ? t->tsig_denom : 0, tempo ? t->tempo_inc : 0.);
+    }
+
+    /// Loading another document changes state even if its dials match.
+    void replaced() override {
+        if (parameters && parameters->rescan) parameters->rescan(host, CLAP_PARAM_RESCAN_VALUES);
+        if (host->get_extension) {
+            auto stateHost = static_cast<const clap_host_state_t *>(host->get_extension(host, CLAP_EXT_STATE));
+            if (stateHost && stateHost->mark_dirty) stateHost->mark_dirty(host);
+        }
+    }
+#endif
+
     /// Handle one event between two sample spans.
     void receive(const Head &h, uint32_t time, Out out) {
+#ifdef KP_PLAYER
+        if (h.type == CLAP_EVENT_TRANSPORT && h.size >= sizeof(clap_event_transport_t)) {
+            transport(reinterpret_cast<const clap_event_transport_t *>(&h));
+            return;
+        }
+#endif
         if (h.type == CLAP_EVENT_PARAM_VALUE) { control(h); return; }
         if (h.type == CLAP_EVENT_MIDI && h.size >= sizeof(clap_event_midi_t)) {
             auto &m = reinterpret_cast<const clap_event_midi_t &>(h);
             if (!m.port_index) midi(m.data, time, out);
             return;
         }
+#ifndef KP_PLAYER
         if (h.size < sizeof(Note) || h.type > CLAP_EVENT_NOTE_CHOKE) return;
         auto &n = reinterpret_cast<const Note &>(h);
         if (n.channel < -1 || n.channel >= 16 || n.port_index < -1 || n.port_index > 0 ||
@@ -280,6 +324,7 @@ struct PianoClap final : Instrument {
             kp_note(engine, state, h.type == CLAP_EVENT_NOTE_OFF ? off : choke,
                     n.key, n.channel, n.note_id, 0.f);
         }
+#endif
     }
 
     /// Render to the next ordered event. No allocation, locks or host UI calls.
@@ -289,7 +334,11 @@ struct PianoClap final : Instrument {
         if (bus.channel_count != 2 || (!bus.data32 && !bus.data64)) return CLAP_PROCESS_ERROR;
         bus.constant_mask = 0;
         kp_begin(engine, state);
+#ifdef KP_PLAYER
+        transport(p.transport);
+#else
         retry(p.out_events);
+#endif
         send(p.out_events);
         uint32_t pos = 0;
         bool audible = false;
@@ -307,6 +356,10 @@ struct PianoClap final : Instrument {
             receive(*h, pos, p.out_events);
         }
         advance(p.frames_count);
+#ifdef KP_PLAYER
+        // A patch may become audible after an arbitrarily long rest.
+        return CLAP_PROCESS_CONTINUE;
+#else
         if (p.frames_count) {
             for (uint32_t key = 0; key < tokens.size(); ++key)
                 endNote(key, p.frames_count - 1, p.out_events);
@@ -316,11 +369,12 @@ struct PianoClap final : Instrument {
         if (audible || n || pending || kp_motion(engine)) quiet = 0;
         else quiet = std::min(uint32_t(rate), quiet + p.frames_count);
         return quiet > rate * 0.15 ? CLAP_PROCESS_SLEEP : CLAP_PROCESS_CONTINUE;
+#endif
     }
 };
 
 /// Resolve the object attached at factory creation.
-PianoClap &self(Plugin p) { return *static_cast<PianoClap *>(p->plugin_data); }
+ClapInstrument &self(Plugin p) { return *static_cast<ClapInstrument *>(p->plugin_data); }
 
 /// One stereo output with either host precision.
 const clap_plugin_audio_ports_t audioPorts{
@@ -343,8 +397,11 @@ const clap_plugin_note_ports_t notePorts{
     [](Plugin, uint32_t index, bool input, clap_note_port_info_t *info) {
         if (index || !input || !info) return false;
         *info = {};
-        copy(info->name, "Keyboard and pedals");
-        info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+        copy(info->name, player ? "MIDI input" : "Keyboard and pedals");
+        // A patch can mix notes and share tails across the whole graph.
+        // It cannot end or choke a single native voice after that mix.
+        info->supported_dialects = CLAP_NOTE_DIALECT_MIDI;
+        if (!player) info->supported_dialects |= CLAP_NOTE_DIALECT_CLAP;
         info->preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
         return true;
     }
@@ -352,9 +409,9 @@ const clap_plugin_note_ports_t notePorts{
 
 /// Parameters and state use the same normalised values.
 const clap_plugin_params_t params{
-    [](Plugin) -> uint32_t { return piano::count; },
+    [](Plugin) -> uint32_t { return kudelma::count; },
     [](Plugin, uint32_t i, clap_param_info_t *info) {
-        if (!info || i >= piano::count) return false;
+        if (!info || i >= kudelma::count) return false;
         *info = {};
         info->id = i;
         copy(info->name, kp_name(i));
@@ -366,7 +423,7 @@ const clap_plugin_params_t params{
         return true;
     },
     [](Plugin p, clap_id id, double *value) {
-        if (!value || id >= piano::count) return false;
+        if (!value || id >= kudelma::count) return false;
         *value = kp_get(self(p).state, id);
         return true;
     },
@@ -480,7 +537,7 @@ const clap_plugin_factory_t factory{
     [](const clap_plugin_factory_t *, uint32_t i) { return i == 0 ? &descriptor : nullptr; },
     [](const clap_plugin_factory_t *, const clap_host_t *h, const char *id) -> Plugin {
         if (!id || Text(id) != identifier || !h || !clap_version_is_compatible(h->clap_version)) return nullptr;
-        auto x = new (std::nothrow) PianoClap(h);
+        auto x = new (std::nothrow) ClapInstrument(h);
         if (!x) return nullptr;
         x->api = {
             &descriptor, x,
@@ -488,9 +545,7 @@ const clap_plugin_factory_t factory{
             [](Plugin p) { delete &self(p); },
             [](Plugin p, double rate, uint32_t min, uint32_t max) {
                 auto &unit = self(p);
-                unit.tokens = {};
-                unit.read = unit.pending = 0;
-                unit.quiet = 0;
+                unit.clearNotes();
                 return min > 0 && max >= min && unit.activate(rate);
             },
             [](Plugin p) { self(p).deactivate(); },
@@ -498,9 +553,7 @@ const clap_plugin_factory_t factory{
             [](Plugin) {},
             [](Plugin p) {
                 auto &unit = self(p);
-                unit.tokens = {};
-                unit.read = unit.pending = 0;
-                unit.quiet = 0;
+                unit.clearNotes();
                 if (unit.engine) kp_reset(unit.engine, unit.state);
             },
             [](Plugin p, const clap_process_t *block) -> clap_process_status {
@@ -520,6 +573,6 @@ extern "C" CLAP_EXPORT const clap_plugin_entry_t clap_entry{
     [](const char *) { return true; },
     []() {},
     [](const char *id) -> const void * {
-        return id && piano::Text(id) == CLAP_PLUGIN_FACTORY_ID ? &factory : nullptr;
+        return id && kudelma::Text(id) == CLAP_PLUGIN_FACTORY_ID ? &factory : nullptr;
     }
 };
