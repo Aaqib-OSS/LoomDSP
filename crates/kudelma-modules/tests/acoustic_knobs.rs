@@ -114,6 +114,14 @@ const DRUMS: Family = &[
 /// The clap, the hat, and the cymbals.
 const CLAP_AND_CYMBALS: Family = &[&acoustic::CLAP, &acoustic::HAT, &acoustic::CRASH, &acoustic::RIDE];
 
+/// Short strokes on wood and metal.
+const WOOD_AND_METAL: Family = &[
+    &acoustic::AGOGO,
+    &acoustic::COWBELL,
+    &acoustic::CLAVES,
+    &acoustic::WOODBLOCK,
+];
+
 /// Bowed strings.
 const BOWED: Family = &[
     &acoustic::BOWED_STRING,
@@ -139,6 +147,7 @@ kudelma_test::in_cases!(
         plucked = PLUCKED,
         drums = DRUMS,
         clap_and_cymbals = CLAP_AND_CYMBALS,
+        wood_and_metal = WOOD_AND_METAL,
         bowed = BOWED,
     }
 );
